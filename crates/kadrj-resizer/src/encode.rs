@@ -23,19 +23,20 @@ pub fn encode_image_to_path(
     settings: &ResizerSettings,
     locale: MessageLocale,
 ) -> Result<(), Box<dyn Error>> {
+    let fs_path = to_fs_path(path);
     let quality = settings.quality.clamp(1, 100);
     let has_alpha = img.color().has_alpha();
 
     match settings.format {
         OutputFormat::Jpg => {
             let flat = flatten_to_rgb_white(img);
-            let file = File::create(path)?;
+            let file = File::create(&fs_path)?;
             let mut writer = BufWriter::new(file);
             encode_jpeg_rgb(&flat, &mut writer, quality)?;
             writer.flush()?;
         }
         OutputFormat::Png => {
-            let file = File::create(path)?;
+            let file = File::create(&fs_path)?;
             let mut writer = BufWriter::new(file);
             let encoder = PngEncoder::new(&mut writer);
             if has_alpha {
@@ -72,10 +73,10 @@ pub fn encode_image_to_path(
                     )
                     .into());
             }
-            fs::write(path, bytes)?;
+            fs::write(&fs_path, bytes)?;
         }
         OutputFormat::Avif => {
-            let file = File::create(path)?;
+            let file = File::create(&fs_path)?;
             let mut writer = BufWriter::new(file);
             let encoder =
                 AvifEncoder::new_with_speed_quality(&mut writer, AVIF_ENCODE_SPEED, quality);
@@ -223,5 +224,22 @@ mod tests {
         let solid = DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb([30, 120, 210])));
         assert!(save_image_atomic(&solid, &webp_path, &webp_cfg, MessageLocale::En).unwrap() > 0);
         assert!(webp_path.is_file());
+    }
+
+    #[test]
+    fn save_image_atomic_writes_avif() {
+        let dir = TempDir::new("avif");
+        let avif_path = dir.path().join("out.avif");
+        let solid = DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 16, Rgb([30, 120, 210])));
+        let avif_cfg = ResizerSettings {
+            format: OutputFormat::Avif,
+            quality: 80,
+            ..ResizerSettings::default()
+        };
+
+        let written = save_image_atomic(&solid, &avif_path, &avif_cfg, MessageLocale::En).unwrap();
+        assert!(written > 12);
+        let bytes = fs::read(&avif_path).unwrap();
+        assert_eq!(&bytes[4..8], b"ftyp");
     }
 }

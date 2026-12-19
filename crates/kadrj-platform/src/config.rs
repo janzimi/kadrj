@@ -360,7 +360,9 @@ impl KadrjConfig {
                     None => {
                         let backup_path = backup_unreadable_file(path);
                         let default_cfg = Self::default();
-                        let _ = default_cfg.save_to(path);
+                        if backup_path.is_some() {
+                            let _ = default_cfg.save_to(path);
+                        }
                         ConfigLoadReport {
                             config: default_cfg,
                             source: ConfigLoadSource::BackedUpCorrupted { backup_path },

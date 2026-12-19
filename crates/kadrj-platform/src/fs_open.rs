@@ -61,8 +61,9 @@ fn extract_https_host(url: &str) -> Result<String, OpenError> {
     };
 
     if host.is_empty()
-        || host.starts_with('.')
-        || host.ends_with('.')
+        || host
+            .split('.')
+            .any(|label| label.is_empty() || label.starts_with('-') || label.ends_with('-'))
         || !host
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.')
@@ -152,14 +153,21 @@ fn shell_open_target(target: &OsStr) -> Result<(), OpenError> {
 fn shell_open_target(target: &OsStr) -> Result<(), OpenError> {
     use std::process::{Command, Stdio};
 
-    Command::new("xdg-open")
+    let mut child = Command::new("xdg-open")
         .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map(|_| ())
-        .map_err(|err| OpenError::LaunchFailed(err.to_string()))
+        .map_err(|err| OpenError::LaunchFailed(err.to_string()))?;
+
+    let _ = std::thread::Builder::new()
+        .name("kadrj-xdg-open-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+
+    Ok(())
 }
 
 pub fn open_url_with_whitelist(url: &str, allowed_hosts: &[&str]) -> Result<(), OpenError> {
@@ -241,6 +249,14 @@ mod tests {
         ));
         assert!(matches!(
             validate_allowed_url("https://github.com@evil.example/payload"),
+            Err(OpenError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            validate_allowed_url("https://a..github.com/janzimi/kadrj"),
+            Err(OpenError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            validate_allowed_url("https://-bad.github.com/janzimi/kadrj"),
             Err(OpenError::InvalidUrl(_))
         ));
         assert!(matches!(

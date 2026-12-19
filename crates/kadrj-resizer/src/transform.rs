@@ -48,22 +48,35 @@ pub struct ImageTransform {
 impl ImageTransform {
     #[must_use]
     pub const fn is_identity(self) -> bool {
-        self.rotation.is_identity() && !self.flip_horizontal && !self.flip_vertical
+        (self.rotation.is_identity() && !self.flip_horizontal && !self.flip_vertical)
+            || (matches!(self.rotation, QuarterTurns::Deg180)
+                && self.flip_horizontal
+                && self.flip_vertical)
     }
 }
 
 #[must_use]
 pub fn apply_transform(img: DynamicImage, transform: ImageTransform) -> DynamicImage {
-    let mut out = match transform.rotation {
+    let (rotation, flip_h, flip_v) = if transform.flip_horizontal && transform.flip_vertical {
+        (transform.rotation.rotate_cw().rotate_cw(), false, false)
+    } else {
+        (
+            transform.rotation,
+            transform.flip_horizontal,
+            transform.flip_vertical,
+        )
+    };
+
+    let mut out = match rotation {
         QuarterTurns::Deg0 => img,
         QuarterTurns::Deg90 => img.rotate90(),
         QuarterTurns::Deg180 => img.rotate180(),
         QuarterTurns::Deg270 => img.rotate270(),
     };
-    if transform.flip_horizontal {
+    if flip_h {
         out = out.fliph();
     }
-    if transform.flip_vertical {
+    if flip_v {
         out = out.flipv();
     }
     out
@@ -112,5 +125,33 @@ mod tests {
         .to_rgb8();
         assert_eq!(flipped.dimensions(), (4, 2));
         assert_eq!(flipped.get_pixel(3, 1).0, [255, 0, 0]);
+
+        let rot90_double_flip = ImageTransform {
+            rotation: QuarterTurns::Deg90,
+            flip_horizontal: true,
+            flip_vertical: true,
+        };
+        let combined = apply_transform(
+            DynamicImage::ImageRgb8(RgbImage::from_fn(4, 2, |x, y| {
+                if x == 0 && y == 0 {
+                    Rgb([255, 0, 0])
+                } else {
+                    Rgb([0, 0, 0])
+                }
+            })),
+            rot90_double_flip,
+        )
+        .to_rgb8();
+        assert_eq!(combined.dimensions(), (2, 4));
+        assert_eq!(combined.get_pixel(0, 3).0, [255, 0, 0]);
+
+        assert!(
+            ImageTransform {
+                rotation: QuarterTurns::Deg180,
+                flip_horizontal: true,
+                flip_vertical: true,
+            }
+            .is_identity()
+        );
     }
 }

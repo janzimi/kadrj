@@ -190,13 +190,17 @@ pub fn setting_row_item<'a, Message: 'a>(
 
     if accent_bar {
         let bar_color = ui.palette.accent.to_iced();
+        let bar_width = ui.tokens.control.accent_bar_width;
         row![
-            container(Space::new().width(Length::Fixed(3.0)).height(Length::Fill)).style(
-                move |_| container::Style {
-                    background: Some(Background::Color(bar_color)),
-                    ..container::Style::default()
-                }
-            ),
+            container(
+                Space::new()
+                    .width(Length::Fixed(bar_width))
+                    .height(Length::Fill)
+            )
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bar_color)),
+                ..container::Style::default()
+            }),
             inner,
         ]
         .width(Length::Fill)

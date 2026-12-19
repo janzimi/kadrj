@@ -1,0 +1,31 @@
+* text=auto eol=lf
+
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.svg text eol=lf
+*.sh text eol=lf
+*.spec text eol=lf
+*.desktop text eol=lf
+*.ps1 text eol=lf
+*.iss text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.avif binary
+*.heic binary
+*.tif binary
+*.tiff binary
+*.ico binary
+*.pdf binary
+*.dll binary
+*.so binary
+*.exe binary
+*.zip binary
+*.tar.xz binary

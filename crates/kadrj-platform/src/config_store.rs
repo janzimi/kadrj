@@ -99,8 +99,10 @@ struct StoreState {
     persisted_revision: u64,
     dirty: bool,
     deadline: Option<Instant>,
-    flush_requested: bool,
+    flush_seq: u64,
+    handled_flush_seq: u64,
     shutdown: bool,
+    shutdown_attempted: bool,
     worker_exited: bool,
     last_error: Option<String>,
     writes_completed: u64,
@@ -118,37 +120,63 @@ impl StoreShared {
     }
 }
 
-fn next_write_task(shared: &Arc<StoreShared>) -> Option<(PathBuf, KadrjConfig, u64)> {
+struct WriteTask {
+    path: PathBuf,
+    snapshot: KadrjConfig,
+    revision: u64,
+    flush_seq: u64,
+}
+
+struct WorkerExitGuard<'a>(&'a StoreShared);
+
+impl Drop for WorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.0.lock_state();
+        guard.worker_exited = true;
+        self.0.flushed.notify_all();
+    }
+}
+
+fn next_write_task(shared: &StoreShared) -> Option<WriteTask> {
     let mut guard = shared.lock_state();
     loop {
-        if guard.dirty {
-            let due_now = guard.flush_requested
-                || guard.shutdown
-                || guard
-                    .deadline
-                    .is_none_or(|deadline| Instant::now() >= deadline);
-            if due_now {
-                return Some((
-                    guard.path.clone(),
-                    guard.latest_config.clone(),
-                    guard.latest_revision,
-                ));
+        let flush_pending = guard.flush_seq > guard.handled_flush_seq;
+        let deadline_due = guard
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        let shutdown_final = guard.shutdown && guard.dirty && !guard.shutdown_attempted;
+
+        if guard.dirty && (flush_pending || deadline_due || shutdown_final) {
+            if guard.shutdown {
+                guard.shutdown_attempted = true;
             }
-            if let Some(deadline) = guard.deadline {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let (next_guard, _) = shared
-                    .wake
-                    .wait_timeout(guard, remaining)
-                    .unwrap_or_else(PoisonError::into_inner);
-                guard = next_guard;
-                continue;
-            }
+            return Some(WriteTask {
+                path: guard.path.clone(),
+                snapshot: guard.latest_config.clone(),
+                revision: guard.latest_revision,
+                flush_seq: guard.flush_seq,
+            });
+        }
+
+        if flush_pending {
+            guard.handled_flush_seq = guard.flush_seq;
+            shared.flushed.notify_all();
         }
 
         if guard.shutdown {
-            guard.worker_exited = true;
-            shared.flushed.notify_all();
             return None;
+        }
+
+        if guard.dirty
+            && let Some(deadline) = guard.deadline
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let (next_guard, _) = shared
+                .wake
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+            continue;
         }
 
         guard = shared
@@ -158,26 +186,31 @@ fn next_write_task(shared: &Arc<StoreShared>) -> Option<(PathBuf, KadrjConfig, u
     }
 }
 
-fn worker_loop(shared: &Arc<StoreShared>) {
-    while let Some((path, snapshot, revision)) = next_write_task(shared) {
-        let save_result = snapshot.save_to(&path);
+fn worker_loop(shared: &StoreShared) {
+    let _exit_guard = WorkerExitGuard(shared);
+
+    while let Some(task) = next_write_task(shared) {
+        let save_result = task.snapshot.save_to(&task.path);
 
         let mut guard = shared.lock_state();
         match save_result {
             Ok(()) => {
                 guard.last_error = None;
                 guard.writes_completed = guard.writes_completed.saturating_add(1);
+                guard.persisted_revision = guard.persisted_revision.max(task.revision);
+                if guard.latest_revision == task.revision {
+                    guard.dirty = false;
+                    guard.deadline = None;
+                }
             }
             Err(err) => {
                 guard.last_error = Some(err.to_string());
+                if guard.latest_revision == task.revision {
+                    guard.deadline = None;
+                }
             }
         }
-        guard.persisted_revision = guard.persisted_revision.max(revision);
-        if guard.latest_revision == revision {
-            guard.dirty = false;
-            guard.deadline = None;
-            guard.flush_requested = false;
-        }
+        guard.handled_flush_seq = guard.handled_flush_seq.max(task.flush_seq);
         shared.flushed.notify_all();
     }
 }
@@ -209,8 +242,10 @@ impl ConfigStore {
                 persisted_revision: 0,
                 dirty: false,
                 deadline: None,
-                flush_requested: false,
+                flush_seq: 0,
+                handled_flush_seq: 0,
                 shutdown: false,
+                shutdown_attempted: false,
                 worker_exited: false,
                 last_error: None,
                 writes_completed: 0,
@@ -298,20 +333,28 @@ impl ConfigStore {
             drop(guard);
             let res = snapshot.save_to(&path);
             let mut after = self.shared.lock_state();
-            if res.is_ok() {
-                after.persisted_revision = after.persisted_revision.max(target_revision);
-                after.writes_completed = after.writes_completed.saturating_add(1);
-                after.dirty = false;
-                after.deadline = None;
-                after.last_error = None;
+            match &res {
+                Ok(()) => {
+                    after.persisted_revision = after.persisted_revision.max(target_revision);
+                    after.writes_completed = after.writes_completed.saturating_add(1);
+                    if after.latest_revision == target_revision {
+                        after.dirty = false;
+                        after.deadline = None;
+                    }
+                    after.last_error = None;
+                }
+                Err(err) => {
+                    after.last_error = Some(err.to_string());
+                }
             }
             return res;
         }
 
         if guard.dirty || guard.persisted_revision < target_revision {
-            guard.flush_requested = true;
+            guard.flush_seq = guard.flush_seq.saturating_add(1);
+            let target_seq = guard.flush_seq;
             self.shared.wake.notify_one();
-            while guard.persisted_revision < target_revision && !guard.worker_exited {
+            while guard.handled_flush_seq < target_seq && !guard.worker_exited {
                 guard = self
                     .shared
                     .flushed
@@ -337,7 +380,6 @@ impl Drop for ConfigStore {
         {
             let mut guard = self.shared.lock_state();
             guard.shutdown = true;
-            guard.flush_requested = true;
             self.shared.wake.notify_all();
         }
         if let Some(handle) = self.worker.take() {
@@ -506,5 +548,49 @@ mod tests {
         let disk = ConfigStore::load_from_disk(&cfg_path).config;
         assert!(disk.hint_dismissed);
         assert_eq!(disk.ui_scale_percent, 125);
+    }
+
+    #[test]
+    fn failed_write_keeps_dirty_and_retries_on_flush() {
+        let dir = TempDir::new("retry_after_error");
+        let cfg_path = dir.path().join("config.json");
+        fs::create_dir(&cfg_path).unwrap();
+
+        let store = ConfigStore::with_debounce(
+            cfg_path.clone(),
+            KadrjConfig::default(),
+            Duration::from_secs(10),
+        );
+        store.update(|cfg| cfg.ui_scale_percent = 130);
+
+        assert!(store.flush().is_err());
+        assert_eq!(store.persisted_revision(), 0);
+        assert_eq!(store.writes_completed(), 0);
+
+        fs::remove_dir(&cfg_path).unwrap();
+        store.flush().unwrap();
+        assert_eq!(store.persisted_revision(), 1);
+        assert_eq!(store.writes_completed(), 1);
+
+        let disk = ConfigStore::load_from_disk(&cfg_path).config;
+        assert_eq!(disk.ui_scale_percent, 130);
+    }
+
+    #[test]
+    fn drop_does_not_hang_when_final_save_fails() {
+        let dir = TempDir::new("drop_save_error");
+        let cfg_path = dir.path().join("config.json");
+        fs::create_dir(&cfg_path).unwrap();
+
+        let started = Instant::now();
+        {
+            let store = ConfigStore::with_debounce(
+                cfg_path.clone(),
+                KadrjConfig::default(),
+                Duration::from_secs(10),
+            );
+            store.update(|cfg| cfg.hint_dismissed = true);
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

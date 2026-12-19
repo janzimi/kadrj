@@ -1,5 +1,7 @@
 //! Built-in 24x24 linear SVG icon registry with theme-tinted `iced::widget::svg` rendering.
 
+use std::sync::LazyLock;
+
 use iced::widget::svg;
 use iced::{Color, Length};
 
@@ -56,8 +58,9 @@ const SVG_COPY: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const SVG_REFRESH: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5v5h-5M4 19v-5h5"/><path d="M18.8 10A7.5 7.5 0 0 0 6.3 6.7L4 9m16 6l-2.3 2.3A7.5 7.5 0 0 1 5.2 14"/></svg>"##;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
 pub enum IconName {
-    Sun,
+    Sun = 0,
     Moon,
     Monitor,
     Settings,
@@ -148,10 +151,19 @@ impl IconName {
     }
 
     #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    #[must_use]
     pub fn handle(self) -> svg::Handle {
-        svg::Handle::from_memory(self.svg_bytes())
+        ICON_HANDLES[self.index()].clone()
     }
 }
+
+static ICON_HANDLES: LazyLock<[svg::Handle; IconName::ALL.len()]> = LazyLock::new(|| {
+    std::array::from_fn(|idx| svg::Handle::from_memory(IconName::ALL[idx].svg_bytes()))
+});
 
 #[must_use]
 pub fn icon<'a>(name: IconName, size: f32, color: Color) -> svg::Svg<'a> {
@@ -170,7 +182,8 @@ mod tests {
     #[test]
     fn all_builtin_icons_are_valid_unique_24x24_svgs() {
         let mut seen = HashSet::new();
-        for &entry in IconName::ALL {
+        for (idx, &entry) in IconName::ALL.iter().enumerate() {
+            assert_eq!(entry.index(), idx);
             let bytes = entry.svg_bytes();
             let text = std::str::from_utf8(bytes).expect("icon SVG must be valid UTF-8");
             assert!(

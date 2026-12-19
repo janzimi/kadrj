@@ -1,20 +1,31 @@
 //! Reusable Iced widgets styled via `ThemePalette` and `UiTokens`.
 
-pub mod controls;
+pub mod button;
 pub mod overlays;
+pub mod segmented;
+pub mod slider;
+pub mod split_button;
+pub mod stepper;
 pub mod surface;
+pub mod text_field;
+pub mod theme_preview;
+pub mod toggle;
 
 use crate::palette::ThemePalette;
 use crate::tokens::UiTokens;
 
-pub use controls::{
-    ButtonTone, SegmentedOption, ThemePreviewMode, action_button, icon_button, numeric_stepper,
-    segmented_control, split_button, theme_preview_card, toggle_switch,
-};
+pub use button::{ButtonTone, action_button, icon_button};
 pub use overlays::{ToastTone, modal_dialog, toast_card};
+pub use segmented::{SegmentedOption, segmented_control};
+pub use slider::ui_slider;
+pub use split_button::split_button;
+pub use stepper::numeric_stepper;
 pub use surface::{
     card, divider, nav_item, section_card, setting_row, setting_row_item, settings_group,
 };
+pub use text_field::text_field;
+pub use theme_preview::{ThemePreviewMode, theme_preview_card};
+pub use toggle::toggle_switch;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UiTheme {

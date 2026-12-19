@@ -10,5 +10,3 @@ crate-type = ["cdylib", "rlib"]
 
 [lints]
 workspace = true
-
-[target.'cfg(windows)'.dependencies]

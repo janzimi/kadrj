@@ -3,20 +3,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{
-    Row, Space, button, column, container, row, scrollable, stack, text, text_input,
-};
+use iced::widget::{Row, Space, button, column, container, row, scrollable, stack, text};
 use iced::{Background, Border, Element, Length, Padding, Theme};
 use kadrj_platform::{
-    ConfigStore, DarkVariant, KadrjConfig, LanguageMode, StartupConfigLoader, SystemPrefs,
-    SystemTheme, ThemePreference, detect_system_prefs,
+    ConfigStore, DarkVariant, KadrjConfig, LanguageMode, STARTUP_WAIT, StartupConfigLoader,
+    SystemPrefs, SystemTheme, ThemePreference, detect_system_prefs,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, IconName, MAX_UI_SCALE_PERCENT,
     MIN_UI_SCALE_PERCENT, SegmentedOption, Srgb, ThemePalette, ThemePreviewMode, ThemeVariant,
     ToastTone, UiTheme, UiTokens, action_button, icon, modal_dialog, nav_item, numeric_stepper,
-    segmented_control, setting_row_item, settings_group, split_button, theme_preview_card,
-    toast_card, toggle_switch,
+    segmented_control, setting_row_item, settings_group, split_button, text_field,
+    theme_preview_card, toast_card, toggle_switch, ui_slider,
 };
 use rust_i18n::t;
 
@@ -40,6 +38,7 @@ enum Message {
     SetLanguage(LanguageMode),
     SelectAccentPreset(String),
     AccentHexInput(String),
+    SetTint(u8),
     StepTint(i16),
     TintInput(String),
     StepScale(i16),
@@ -53,7 +52,9 @@ enum Message {
 
 struct ShowcaseApp {
     section: NavSection,
-    store: ConfigStore,
+    pending_loader: Option<StartupConfigLoader>,
+    store: Option<ConfigStore>,
+    user_modified: bool,
     config: KadrjConfig,
     system_prefs: SystemPrefs,
     accent_input: String,
@@ -66,7 +67,14 @@ struct ShowcaseApp {
 impl ShowcaseApp {
     fn boot() -> Self {
         let mut loader = StartupConfigLoader::spawn();
-        let config = loader.wait_startup();
+        let (config, store, pending_loader) = if let Some(report) = loader.wait_for(STARTUP_WAIT) {
+            let disk_config = report.config.clone();
+            let store = ConfigStore::open(disk_config.clone());
+            (disk_config, Some(store), None)
+        } else {
+            (KadrjConfig::default(), None, Some(loader))
+        };
+
         let system_prefs = detect_system_prefs();
         apply_locale(config.language);
 
@@ -76,11 +84,12 @@ impl ShowcaseApp {
             .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
         let scale_input = config.ui_scale_percent.to_string();
         let tint_input = config.background_tint.to_string();
-        let store = ConfigStore::open(config.clone());
 
         Self {
             section: NavSection::Appearance,
+            pending_loader,
             store,
+            user_modified: false,
             config,
             system_prefs,
             accent_input,
@@ -88,6 +97,35 @@ impl ShowcaseApp {
             tint_input,
             active_toast: None,
             dialog_open: false,
+        }
+    }
+
+    fn apply_loaded_config(&mut self, loaded: KadrjConfig) {
+        apply_locale(loaded.language);
+        self.accent_input = loaded
+            .accent_color
+            .clone()
+            .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
+        self.scale_input = loaded.ui_scale_percent.to_string();
+        self.tint_input = loaded.background_tint.to_string();
+        self.store = Some(ConfigStore::open(loaded.clone()));
+        self.config = loaded;
+    }
+
+    fn sync_pending_loader(&mut self) {
+        let Some(loader) = self.pending_loader.as_mut() else {
+            return;
+        };
+        let Some(disk_config) = loader.try_poll().map(|report| report.config.clone()) else {
+            return;
+        };
+        self.pending_loader = None;
+        if self.user_modified {
+            let store = ConfigStore::open(self.config.clone());
+            let _ = store.schedule_save(self.config.clone());
+            self.store = Some(store);
+        } else {
+            self.apply_loaded_config(disk_config);
         }
     }
 
@@ -114,8 +152,17 @@ impl ShowcaseApp {
         UiTheme::new(palette, tokens)
     }
 
-    fn persist(&self) {
-        let _ = self.store.schedule_save(self.config.clone());
+    fn persist(&mut self) {
+        self.user_modified = true;
+        if self.store.is_none() {
+            if let Some(mut loader) = self.pending_loader.take() {
+                let _ = loader.wait_blocking();
+            }
+            self.store = Some(ConfigStore::open(self.config.clone()));
+        }
+        if let Some(store) = &self.store {
+            let _ = store.schedule_save(self.config.clone());
+        }
     }
 
     fn app_title(_state: &Self) -> String {
@@ -128,6 +175,7 @@ impl ShowcaseApp {
     }
 
     fn update(&mut self, message: Message) {
+        self.sync_pending_loader();
         match message {
             Message::SelectSection(sec) => self.section = sec,
             Message::SetTheme(pref) => {
@@ -154,6 +202,12 @@ impl ShowcaseApp {
                     self.config.accent_color = Some(parsed.to_hex());
                     self.persist();
                 }
+            }
+            Message::SetTint(val) => {
+                let clamped = val.min(100);
+                self.config.background_tint = clamped;
+                self.tint_input = clamped.to_string();
+                self.persist();
             }
             Message::StepTint(delta) => {
                 let next = (i16::from(self.config.background_tint) + delta).clamp(0, 100) as u8;
@@ -239,16 +293,20 @@ impl ShowcaseApp {
     fn view_accent_picker(&self, ui: &UiTheme) -> Element<'_, Message> {
         let pal = ui.palette;
         let swatch_size = ui.tokens.scaled(24.0);
+        let active_hex = self
+            .config
+            .accent_color
+            .as_deref()
+            .map_or_else(|| DEFAULT_ACCENT.to_hex(), str::to_owned);
+        let active_ring = ui.tokens.control.focus_ring_width;
+        let normal_ring = ui.tokens.control.border_width;
+
         let mut swatches = Row::new()
             .spacing(ui.tokens.spacing.sm)
             .align_y(Vertical::Center);
 
         for preset in ACCENT_PRESETS {
-            let is_active = self
-                .config
-                .accent_color
-                .as_deref()
-                .is_some_and(|hex| hex.eq_ignore_ascii_case(preset.hex));
+            let is_active = active_hex.eq_ignore_ascii_case(preset.hex);
             let fill = preset.color.to_iced();
             let ring_color = if is_active {
                 pal.text_primary.to_iced()
@@ -275,7 +333,7 @@ impl ShowcaseApp {
                 background: Some(Background::Color(fill)),
                 border: Border {
                     color: ring_color,
-                    width: if is_active { 2.0 } else { 1.0 },
+                    width: if is_active { active_ring } else { normal_ring },
                     radius: (swatch_size / 2.0).into(),
                 },
                 ..button::Style::default()
@@ -283,26 +341,14 @@ impl ShowcaseApp {
             swatches = swatches.push(swatch);
         }
 
-        let border_width = ui.tokens.control.border_width;
-        let radius = ui.tokens.radius.sm;
-        let hex_input = text_input("#2D72E8", &self.accent_input)
-            .on_input(Message::AccentHexInput)
-            .font(ui.tokens.fonts.tabular)
-            .size(ui.tokens.text.caption)
-            .width(Length::Fixed(ui.tokens.scaled(84.0)))
-            .padding(Padding::from([ui.tokens.spacing.xs, ui.tokens.spacing.sm]))
-            .style(move |theme, status| {
-                let mut style = text_input::default(theme, status);
-                style.background = Background::Color(pal.surface_sunken.to_iced());
-                style.value = pal.text_primary.to_iced();
-                style.placeholder = pal.text_muted.to_iced();
-                style.border = Border {
-                    color: pal.border.to_iced(),
-                    width: border_width,
-                    radius: radius.into(),
-                };
-                style
-            });
+        let hex_input = text_field(
+            ui,
+            "#2D72E8",
+            &self.accent_input,
+            Length::Fixed(ui.tokens.scaled(88.0)),
+            ui.tokens.fonts.tabular,
+            Message::AccentHexInput,
+        );
 
         row![swatches, hex_input]
             .spacing(ui.tokens.spacing.md)
@@ -336,14 +382,18 @@ impl ShowcaseApp {
         ]
         .spacing(ui.tokens.spacing.sm);
 
+        let icon_slot_width = ui.tokens.scaled(22.0);
         let theme_block = container(
             column![
                 row![
-                    icon(
+                    container(icon(
                         IconName::Moon,
                         ui.tokens.control.icon_md,
                         ui.palette.text_secondary.to_iced(),
-                    ),
+                    ))
+                    .width(Length::Fixed(icon_slot_width))
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
                     text(t!("row.theme").into_owned())
                         .size(ui.tokens.text.body)
                         .color(ui.palette.text_primary.to_iced()),
@@ -354,7 +404,7 @@ impl ShowcaseApp {
                     top: ui.tokens.spacing.sm,
                     right: 0.0,
                     bottom: 0.0,
-                    left: ui.tokens.scaled(34.0),
+                    left: icon_slot_width + ui.tokens.spacing.md,
                 }),
             ]
             .spacing(ui.tokens.spacing.xs),
@@ -460,7 +510,7 @@ impl ShowcaseApp {
                     toggle_switch(
                         ui,
                         self.config.show_notifications,
-                        Message::ToggleNotifications,
+                        Some(Message::ToggleNotifications),
                     ),
                 ),
             ],
@@ -510,6 +560,7 @@ impl ShowcaseApp {
                 ButtonTone::Danger,
                 Some(Message::ShowToast(ToastTone::Danger)),
             ),
+            action_button(ui, t!("btn.disabled"), None, ButtonTone::Secondary, None),
         ]
         .spacing(ui.tokens.spacing.sm);
 
@@ -539,6 +590,23 @@ impl ShowcaseApp {
         ]
         .spacing(ui.tokens.spacing.sm);
 
+        let tint_slider_row = row![
+            container(ui_slider(
+                ui,
+                0..=100u8,
+                self.config.background_tint,
+                1,
+                Message::SetTint,
+            ))
+            .width(Length::Fixed(ui.tokens.scaled(180.0))),
+            text(format!("{}%", self.config.background_tint))
+                .size(ui.tokens.text.caption)
+                .font(ui.tokens.fonts.tabular)
+                .color(ui.palette.text_secondary.to_iced()),
+        ]
+        .spacing(ui.tokens.spacing.sm)
+        .align_y(Vertical::Center);
+
         let motion_status = if self.system_prefs.reduced_motion {
             t!("status.reduced_motion_on")
         } else {
@@ -555,6 +623,14 @@ impl ShowcaseApp {
                 container(overlay_row)
                     .padding(ui.tokens.control.row_padding)
                     .into(),
+                setting_row_item(
+                    ui,
+                    Some(IconName::Sliders),
+                    t!("row.tint"),
+                    Some(t!("row.tint_desc").into_owned()),
+                    false,
+                    tint_slider_row,
+                ),
                 container(
                     text(motion_status.into_owned())
                         .size(ui.tokens.text.caption)
@@ -587,7 +663,7 @@ impl ShowcaseApp {
                     "KadrJ",
                     Some(t!("about.desc").into_owned()),
                     false,
-                    text("v0.0.1")
+                    text(concat!("v", env!("CARGO_PKG_VERSION")))
                         .size(ui.tokens.text.caption)
                         .font(ui.tokens.fonts.tabular)
                         .color(ui.palette.text_muted.to_iced()),
@@ -626,7 +702,7 @@ impl ShowcaseApp {
         };
 
         let main_pane = scrollable(
-            container(container(page_content).max_width(760))
+            container(container(page_content).max_width(ui.tokens.control.content_max_width))
                 .width(Length::Fill)
                 .padding(Padding::from([ui.tokens.spacing.xl, ui.tokens.spacing.xxl])),
         )

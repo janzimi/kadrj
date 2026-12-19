@@ -232,6 +232,24 @@ pub fn capture_window_placement(
     maximized: bool,
     previous: Option<&SavedWindowPlacement>,
 ) -> SavedWindowPlacement {
+    if maximized && let Some(prev) = previous {
+        let prev_scale = sanitize_scale(prev.scale_factor);
+        let min_phys_width = logical_to_physical(MIN_WINDOW_LOGICAL_WIDTH, prev_scale);
+        let min_phys_height = logical_to_physical(MIN_WINDOW_LOGICAL_HEIGHT, prev_scale);
+        return SavedWindowPlacement {
+            device_rect: PhysicalRect::new(
+                prev.device_rect.left,
+                prev.device_rect.top,
+                prev.device_rect.width.max(min_phys_width),
+                prev.device_rect.height.max(min_phys_height),
+            ),
+            logical_width: prev.logical_width.max(MIN_WINDOW_LOGICAL_WIDTH),
+            logical_height: prev.logical_height.max(MIN_WINDOW_LOGICAL_HEIGHT),
+            scale_factor: prev_scale,
+            maximized: true,
+        };
+    }
+
     let scale = sanitize_scale(scale_factor);
     let raw_logical_width =
         physical_to_logical(device_rect.width.max(1), scale).max(MIN_WINDOW_LOGICAL_WIDTH);
@@ -323,16 +341,22 @@ fn resolve_scaled_sizes(
     let saved_scale = sanitize_scale(saved.scale_factor);
     let saved_logical_width = saved.logical_width.max(MIN_WINDOW_LOGICAL_WIDTH);
     let saved_logical_height = saved.logical_height.max(MIN_WINDOW_LOGICAL_HEIGHT);
+    let min_phys_width = logical_to_physical(MIN_WINDOW_LOGICAL_WIDTH, target_scale);
+    let min_phys_height = logical_to_physical(MIN_WINDOW_LOGICAL_HEIGHT, target_scale);
 
-    let desired_phys_width = if same_scale(saved_scale, target_scale) {
-        saved.device_rect.width.max(1)
+    let desired_phys_width = if same_scale(saved_scale, target_scale)
+        && saved.device_rect.width >= min_phys_width
+    {
+        saved.device_rect.width
     } else {
-        logical_to_physical(saved_logical_width, target_scale)
+        logical_to_physical(saved_logical_width, target_scale).max(min_phys_width)
     };
-    let desired_phys_height = if same_scale(saved_scale, target_scale) {
-        saved.device_rect.height.max(1)
+    let desired_phys_height = if same_scale(saved_scale, target_scale)
+        && saved.device_rect.height >= min_phys_height
+    {
+        saved.device_rect.height
     } else {
-        logical_to_physical(saved_logical_height, target_scale)
+        logical_to_physical(saved_logical_height, target_scale).max(min_phys_height)
     };
 
     let (phys_width, phys_height) = work_rect
@@ -422,8 +446,8 @@ pub fn restore_window_placement(
 #[cfg(test)]
 mod tests {
     use super::{
-        DisplayBackend, MonitorWorkArea, PhysicalRect, capture_window_placement,
-        detect_display_backend_from_env, restore_window_placement,
+        DisplayBackend, MonitorWorkArea, PhysicalRect, SavedWindowPlacement,
+        capture_window_placement, detect_display_backend_from_env, restore_window_placement,
     };
 
     #[test]
@@ -589,5 +613,38 @@ mod tests {
             detect_display_backend_from_env(x11),
             DisplayBackend::Standard
         );
+    }
+
+    #[test]
+    fn maximizing_preserves_previous_normal_rect() {
+        let normal =
+            capture_window_placement(PhysicalRect::new(120, 80, 1024, 680), 1.25, false, None);
+        let maximized = capture_window_placement(
+            PhysicalRect::new(0, 0, 2560, 1400),
+            1.25,
+            true,
+            Some(&normal),
+        );
+
+        assert!(maximized.maximized);
+        assert_eq!(maximized.device_rect, normal.device_rect);
+        assert_eq!(maximized.logical_width, normal.logical_width);
+        assert_eq!(maximized.logical_height, normal.logical_height);
+    }
+
+    #[test]
+    fn zero_device_rect_with_empty_monitors_enforces_minimum_window_size() {
+        let malformed = SavedWindowPlacement {
+            device_rect: PhysicalRect::new(0, 0, 0, 0),
+            logical_width: 0,
+            logical_height: 0,
+            scale_factor: 1.0,
+            maximized: false,
+        };
+
+        let restored = restore_window_placement(Some(&malformed), &[], DisplayBackend::Standard);
+        assert_eq!(restored.position, None);
+        assert_eq!(restored.physical_size, (320, 240));
+        assert_eq!(restored.logical_size, (320, 240));
     }
 }

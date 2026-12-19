@@ -48,7 +48,7 @@ pub fn compute_target_dimensions(
 #[must_use]
 pub fn resize_rgb_fast(img: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
     let (src_w, src_h) = img.dimensions();
-    if src_w == dst_w && src_h == dst_h {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || (src_w == dst_w && src_h == dst_h) {
         return img.clone();
     }
     if let Ok(src) = ImageRef::new(src_w, src_h, img.as_raw(), PixelType::U8x3) {
@@ -66,7 +66,7 @@ pub fn resize_rgb_fast(img: &RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
 #[must_use]
 pub fn resize_rgba_fast(img: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
     let (src_w, src_h) = img.dimensions();
-    if src_w == dst_w && src_h == dst_h {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || (src_w == dst_w && src_h == dst_h) {
         return img.clone();
     }
     // fast_image_resize 6 applies mul_div_alpha automatically for U8x4 with default options.
@@ -85,7 +85,7 @@ pub fn resize_rgba_fast(img: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
 #[must_use]
 pub fn resize_gray_fast(img: &GrayImage, dst_w: u32, dst_h: u32) -> GrayImage {
     let (src_w, src_h) = img.dimensions();
-    if src_w == dst_w && src_h == dst_h {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || (src_w == dst_w && src_h == dst_h) {
         return img.clone();
     }
     if let Ok(src) = ImageRef::new(src_w, src_h, img.as_raw(), PixelType::U8) {
@@ -196,5 +196,17 @@ mod tests {
             compute_target_dimensions(400, 800, 1000, ResizeMode::MaxSide, false),
             (500, 1000)
         );
+    }
+
+    #[test]
+    fn fast_resize_helpers_ignore_zero_dimensions() {
+        let rgb = RgbImage::from_pixel(16, 12, Rgb([10, 20, 30]));
+        assert_eq!(resize_rgb_fast(&rgb, 0, 12).dimensions(), (16, 12));
+
+        let rgba = RgbaImage::from_pixel(16, 12, Rgba([10, 20, 30, 255]));
+        assert_eq!(resize_rgba_fast(&rgba, 16, 0).dimensions(), (16, 12));
+
+        let gray = GrayImage::from_pixel(16, 12, Luma([100]));
+        assert_eq!(resize_gray_fast(&gray, 0, 0).dimensions(), (16, 12));
     }
 }

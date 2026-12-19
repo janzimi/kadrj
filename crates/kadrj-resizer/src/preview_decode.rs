@@ -91,6 +91,7 @@ mod tests {
 
     use image::{Rgb, RgbImage};
 
+    use crate::jpeg_opt::encode_jpeg_rgb_to_vec;
     use crate::settings::MessageLocale;
 
     use super::{decode_preview_image, read_image_dimensions};
@@ -142,5 +143,34 @@ mod tests {
 
         let unchanged = decode_preview_image(&path, 512, MessageLocale::En).unwrap();
         assert_eq!((unchanged.width(), unchanged.height()), (320, 160));
+    }
+
+    #[test]
+    fn read_image_dimensions_applies_exif_axis_swap_and_guards_heif_fallback() {
+        let dir = TempDir::new("exif_ftyp");
+        let rotated_path = dir.path().join("rotated.jpg");
+        let raw_jpeg =
+            encode_jpeg_rgb_to_vec(&RgbImage::from_pixel(32, 16, Rgb([10, 20, 30])), 90).unwrap();
+        assert_eq!(&raw_jpeg[..2], &[0xFF, 0xD8]);
+
+        let exif_app1: [u8; 36] = [
+            0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0, 0, b'M', b'M', 0, 0x2A, 0, 0, 0, 8,
+            0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut with_exif = Vec::with_capacity(raw_jpeg.len() + exif_app1.len());
+        with_exif.extend_from_slice(&raw_jpeg[..2]);
+        with_exif.extend_from_slice(&exif_app1);
+        with_exif.extend_from_slice(&raw_jpeg[2..]);
+        fs::write(&rotated_path, with_exif).unwrap();
+
+        assert_eq!(
+            read_image_dimensions(&rotated_path, MessageLocale::En).unwrap(),
+            (16, 32)
+        );
+
+        let broken_path = dir.path().join("broken.jpg");
+        fs::write(&broken_path, b"not a valid jpeg").unwrap();
+        let err = read_image_dimensions(&broken_path, MessageLocale::En).unwrap_err();
+        assert!(!err.to_string().contains("HEIC:"));
     }
 }

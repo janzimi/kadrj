@@ -1,5 +1,5 @@
 //! Scalable design tokens (`80–150%`), typography, spacing, radii, control metrics,
-//! tabular numeric font defaults, and `reduced_motion`-aware animation timings.
+//! elevation shadows, tabular numeric font defaults, and `reduced_motion`-aware timings.
 
 use std::time::Duration;
 
@@ -10,9 +10,10 @@ pub const MIN_UI_SCALE_PERCENT: u16 = 80;
 pub const MAX_UI_SCALE_PERCENT: u16 = 150;
 pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100;
 
+const MENU_MOTION_MS: u64 = 80;
 const FAST_MOTION_MS: u64 = 120;
-const NORMAL_MOTION_MS: u64 = 180;
-const SLOW_MOTION_MS: u64 = 260;
+const BASE_MOTION_MS: u64 = 180;
+const EXIT_MOTION_MS: u64 = 120;
 const TOAST_AUTO_DISMISS_MS: u64 = 4_000;
 
 #[must_use]
@@ -70,20 +71,32 @@ pub struct ControlMetrics {
     pub icon_lg: f32,
     pub border_width: f32,
     pub focus_ring_width: f32,
+    pub accent_bar_width: f32,
     pub toggle_width: f32,
     pub toggle_height: f32,
+    pub toggle_padding: f32,
     pub card_padding: Padding,
     pub row_padding: Padding,
+    pub content_max_width: f32,
     pub dialog_max_width: f32,
     pub toast_width: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElevationTokens {
+    pub toast_offset_y: f32,
+    pub toast_blur: f32,
+    pub dialog_offset_y: f32,
+    pub dialog_blur: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MotionTokens {
     pub reduced: bool,
+    pub menu: Duration,
     pub fast: Duration,
-    pub normal: Duration,
-    pub slow: Duration,
+    pub base: Duration,
+    pub exit: Duration,
     pub toast_dismiss: Duration,
 }
 
@@ -93,17 +106,19 @@ impl MotionTokens {
         if reduced {
             Self {
                 reduced: true,
+                menu: Duration::ZERO,
                 fast: Duration::ZERO,
-                normal: Duration::ZERO,
-                slow: Duration::ZERO,
+                base: Duration::ZERO,
+                exit: Duration::ZERO,
                 toast_dismiss: Duration::from_millis(TOAST_AUTO_DISMISS_MS),
             }
         } else {
             Self {
                 reduced: false,
+                menu: Duration::from_millis(MENU_MOTION_MS),
                 fast: Duration::from_millis(FAST_MOTION_MS),
-                normal: Duration::from_millis(NORMAL_MOTION_MS),
-                slow: Duration::from_millis(SLOW_MOTION_MS),
+                base: Duration::from_millis(BASE_MOTION_MS),
+                exit: Duration::from_millis(EXIT_MOTION_MS),
                 toast_dismiss: Duration::from_millis(TOAST_AUTO_DISMISS_MS),
             }
         }
@@ -130,7 +145,6 @@ impl Default for FontTokens {
                 stretch: Stretch::Normal,
                 style: Style::Normal,
             },
-            // Monospace guarantees equal-width tabular digits (`tnum`) in steppers and counters.
             tabular: Font::MONOSPACE,
         }
     }
@@ -144,6 +158,7 @@ pub struct UiTokens {
     pub radius: RadiusTokens,
     pub text: TypographyTokens,
     pub control: ControlMetrics,
+    pub elevation: ElevationTokens,
     pub motion: MotionTokens,
     pub fonts: FontTokens,
 }
@@ -192,12 +207,22 @@ impl UiTokens {
             icon_lg: scale_px_whole(20.0, factor),
             border_width: if factor >= 1.35 { 1.5 } else { 1.0 },
             focus_ring_width: scale_px_whole(2.0, factor),
+            accent_bar_width: scale_px_whole(3.0, factor),
             toggle_width: scale_px_whole(38.0, factor),
             toggle_height: scale_px_whole(20.0, factor),
+            toggle_padding: scale_px_whole(2.0, factor),
             card_padding: Padding::from([spacing.md, spacing.lg]),
             row_padding: Padding::from([spacing.md, spacing.lg]),
+            content_max_width: scale_px_whole(760.0, factor),
             dialog_max_width: scale_px_whole(460.0, factor),
             toast_width: scale_px_whole(340.0, factor),
+        };
+
+        let elevation = ElevationTokens {
+            toast_offset_y: scale_px_whole(6.0, factor),
+            toast_blur: scale_px_whole(18.0, factor),
+            dialog_offset_y: scale_px_whole(12.0, factor),
+            dialog_blur: scale_px_whole(28.0, factor),
         };
 
         Self {
@@ -207,6 +232,7 @@ impl UiTokens {
             radius,
             text,
             control,
+            elevation,
             motion: MotionTokens::new(reduced_motion),
             fonts: FontTokens::default(),
         }
@@ -261,15 +287,17 @@ mod tests {
     fn reduced_motion_zeroes_ui_transition_durations() {
         let animated = MotionTokens::new(false);
         assert!(!animated.reduced);
-        assert!(animated.fast > Duration::ZERO);
-        assert!(animated.normal > animated.fast);
-        assert!(animated.slow > animated.normal);
+        assert_eq!(animated.menu, Duration::from_millis(80));
+        assert_eq!(animated.fast, Duration::from_millis(120));
+        assert_eq!(animated.base, Duration::from_millis(180));
+        assert_eq!(animated.exit, Duration::from_millis(120));
 
         let instant = MotionTokens::new(true);
         assert!(instant.reduced);
+        assert_eq!(instant.menu, Duration::ZERO);
         assert_eq!(instant.fast, Duration::ZERO);
-        assert_eq!(instant.normal, Duration::ZERO);
-        assert_eq!(instant.slow, Duration::ZERO);
+        assert_eq!(instant.base, Duration::ZERO);
+        assert_eq!(instant.exit, Duration::ZERO);
         assert!(instant.toast_dismiss > Duration::ZERO);
     }
 

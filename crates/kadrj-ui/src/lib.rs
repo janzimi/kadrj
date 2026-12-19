@@ -13,15 +13,15 @@ pub use palette::{
     ThemeVariant, best_text_on_accent, raw_palette,
 };
 pub use tokens::{
-    ControlMetrics, DEFAULT_UI_SCALE_PERCENT, FontTokens, MAX_UI_SCALE_PERCENT,
+    ControlMetrics, DEFAULT_UI_SCALE_PERCENT, ElevationTokens, FontTokens, MAX_UI_SCALE_PERCENT,
     MIN_UI_SCALE_PERCENT, MotionTokens, RadiusTokens, SpacingTokens, TypographyTokens, UiTokens,
     clamp_scale_percent,
 };
 pub use widgets::{
     ButtonTone, SegmentedOption, ThemePreviewMode, ToastTone, UiTheme, action_button, card,
     divider, icon_button, modal_dialog, nav_item, numeric_stepper, section_card, segmented_control,
-    setting_row, setting_row_item, settings_group, split_button, theme_preview_card, toast_card,
-    toggle_switch,
+    setting_row, setting_row_item, settings_group, split_button, text_field, theme_preview_card,
+    toast_card, toggle_switch, ui_slider,
 };
 
 pub const CRATE_NAME: &str = "kadrj-ui";

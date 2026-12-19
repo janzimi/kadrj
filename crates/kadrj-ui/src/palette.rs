@@ -7,10 +7,10 @@ use crate::oklch::{Oklch, Srgb, WCAG_AA_NORMAL, WCAG_UI_COMPONENT, contrast_rati
 
 const ON_ACCENT_LIGHT: Srgb = Srgb::WHITE;
 const ON_ACCENT_DARK: Srgb = Srgb::from_rgb8(17, 19, 24);
-const HOVER_SURFACE_MIX: f32 = 0.12;
-const PRESSED_SURFACE_MIX: f32 = 0.22;
-const NEUTRAL_HOVER_MIX: f32 = 0.06;
-const NEUTRAL_PRESSED_MIX: f32 = 0.12;
+const ACCENT_HOVER_DL: f32 = 0.045;
+const ACCENT_PRESSED_DL: f32 = 0.090;
+const NEUTRAL_HOVER_DL: f32 = 0.025;
+const NEUTRAL_PRESSED_DL: f32 = 0.050;
 const LIGHTNESS_SEARCH_STEPS: u16 = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,9 +105,9 @@ pub const LIGHT: RawPalette = RawPalette {
     text_primary: Srgb::from_rgb8(26, 26, 26),
     text_secondary: Srgb::from_rgb8(72, 72, 72),
     text_muted: Srgb::from_rgb8(92, 92, 92),
-    danger: Srgb::from_rgb8(188, 36, 36),
+    danger: Srgb::from_rgb8(180, 32, 32),
     warning: Srgb::from_rgb8(146, 82, 0),
-    success: Srgb::from_rgb8(26, 118, 52),
+    success: Srgb::from_rgb8(22, 108, 46),
     overlay_surface: Srgb::from_rgb8(32, 32, 32),
     overlay_border: Srgb::from_rgb8(62, 62, 62),
     overlay_text: Srgb::from_rgb8(245, 245, 245),
@@ -178,6 +178,14 @@ pub struct ThemePalette {
     pub overlay_border: Srgb,
     pub overlay_text: Srgb,
     pub overlay_text_muted: Srgb,
+    pub overlay_info: Srgb,
+    pub overlay_success: Srgb,
+    pub overlay_warning: Srgb,
+    pub overlay_danger: Srgb,
+    pub shadow_color: Srgb,
+    pub scrim_alpha: f32,
+    pub toast_shadow_alpha: f32,
+    pub dialog_shadow_alpha: f32,
 }
 
 #[must_use]
@@ -217,25 +225,116 @@ fn tint_surface(
     Oklch::new(adjusted_l, chroma, accent_lch.hue_deg).to_srgb_gamut_mapped()
 }
 
-fn adjust_accent_fill(user_accent: Srgb, surface: Srgb, variant: ThemeVariant) -> (Srgb, Srgb) {
-    let (direct_text, direct_text_contrast) = best_text_on_accent(user_accent);
-    let direct_surface_contrast = contrast_ratio(user_accent, surface);
-    if direct_text_contrast >= WCAG_AA_NORMAL && direct_surface_contrast >= WCAG_UI_COMPONENT {
-        return (user_accent, direct_text);
+fn shift_surface_lightness(base: Srgb, delta_l: f32) -> Srgb {
+    let lch = base.to_oklch();
+    Oklch::new(
+        (lch.lightness + delta_l).clamp(0.05, 0.985),
+        lch.chroma,
+        lch.hue_deg,
+    )
+    .to_srgb_gamut_mapped()
+}
+
+fn derive_accent_states(accent: Srgb, accent_text: Srgb) -> (Srgb, Srgb) {
+    let lch = accent.to_oklch();
+    let prefer_darken = accent_text == ON_ACCENT_LIGHT;
+
+    let darken = || {
+        (
+            Oklch::new(
+                (lch.lightness - ACCENT_HOVER_DL).clamp(0.0, 1.0),
+                lch.chroma,
+                lch.hue_deg,
+            )
+            .to_srgb_gamut_mapped(),
+            Oklch::new(
+                (lch.lightness - ACCENT_PRESSED_DL).clamp(0.0, 1.0),
+                lch.chroma,
+                lch.hue_deg,
+            )
+            .to_srgb_gamut_mapped(),
+        )
+    };
+    let lighten = || {
+        let hover_l = if lch.lightness < 0.18 {
+            (lch.lightness + ACCENT_HOVER_DL).max(0.22)
+        } else {
+            (lch.lightness + ACCENT_HOVER_DL).min(1.0)
+        };
+        let pressed_l = if lch.lightness < 0.18 {
+            (hover_l + ACCENT_HOVER_DL).max(0.28)
+        } else {
+            (lch.lightness + ACCENT_PRESSED_DL).min(1.0)
+        };
+        (
+            Oklch::new(hover_l, lch.chroma, lch.hue_deg).to_srgb_gamut_mapped(),
+            Oklch::new(pressed_l, lch.chroma, lch.hue_deg).to_srgb_gamut_mapped(),
+        )
+    };
+
+    if prefer_darken {
+        if lch.lightness >= 0.18 {
+            darken()
+        } else {
+            lighten()
+        }
+    } else if lch.lightness <= 0.88 {
+        lighten()
+    } else {
+        darken()
+    }
+}
+
+fn accent_states_meet_wcag(
+    accent: Srgb,
+    hover: Srgb,
+    pressed: Srgb,
+    accent_text: Srgb,
+    surfaces: &[Srgb],
+) -> bool {
+    if hover.to_rgb8() == accent.to_rgb8() || pressed.to_rgb8() == hover.to_rgb8() {
+        return false;
+    }
+    for state in [accent, hover, pressed] {
+        if contrast_ratio(state, accent_text) < WCAG_AA_NORMAL {
+            return false;
+        }
+        if surfaces
+            .iter()
+            .any(|surf| contrast_ratio(state, *surf) < WCAG_UI_COMPONENT)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn adjust_accent_fill(
+    user_accent: Srgb,
+    surfaces: &[Srgb],
+    variant: ThemeVariant,
+) -> (Srgb, Srgb, Srgb, Srgb) {
+    let (direct_text, _) = best_text_on_accent(user_accent);
+    let (direct_hover, direct_pressed) = derive_accent_states(user_accent, direct_text);
+    if accent_states_meet_wcag(
+        user_accent,
+        direct_hover,
+        direct_pressed,
+        direct_text,
+        surfaces,
+    ) {
+        return (user_accent, direct_hover, direct_pressed, direct_text);
     }
 
     let source = user_accent.to_oklch();
-    let mut best_match: Option<(f32, Srgb, Srgb)> = None;
+    let mut best_match: Option<(f32, Srgb, Srgb, Srgb, Srgb)> = None;
 
     for step in 0..=LIGHTNESS_SEARCH_STEPS {
         let cand_l = f32::from(step) / f32::from(LIGHTNESS_SEARCH_STEPS);
         let candidate = Oklch::new(cand_l, source.chroma, source.hue_deg).to_srgb_gamut_mapped();
-        let surface_contrast = contrast_ratio(candidate, surface);
-        if surface_contrast < WCAG_UI_COMPONENT {
-            continue;
-        }
-        let (text_color, text_contrast) = best_text_on_accent(candidate);
-        if text_contrast < WCAG_AA_NORMAL {
+        let (text_color, _) = best_text_on_accent(candidate);
+        let (hover, pressed) = derive_accent_states(candidate, text_color);
+        if !accent_states_meet_wcag(candidate, hover, pressed, text_color, surfaces) {
             continue;
         }
 
@@ -246,17 +345,19 @@ fn adjust_accent_fill(user_accent: Srgb, surface: Srgb, variant: ThemeVariant) -
             (1.0 - cand_l) * 1e-4
         };
         let score = distance + bias;
-        if best_match.is_none_or(|(best_score, _, _)| score < best_score) {
-            best_match = Some((score, candidate, text_color));
+        if best_match.is_none_or(|(best_score, _, _, _, _)| score < best_score) {
+            best_match = Some((score, candidate, hover, pressed, text_color));
         }
     }
 
-    if let Some((_, fill, text)) = best_match {
-        (fill, text)
+    if let Some((_, fill, hover, pressed, text)) = best_match {
+        (fill, hover, pressed, text)
     } else if variant.is_light() {
-        (ON_ACCENT_DARK, ON_ACCENT_LIGHT)
+        let (hover, pressed) = derive_accent_states(ON_ACCENT_DARK, ON_ACCENT_LIGHT);
+        (ON_ACCENT_DARK, hover, pressed, ON_ACCENT_LIGHT)
     } else {
-        (ON_ACCENT_LIGHT, ON_ACCENT_DARK)
+        let (hover, pressed) = derive_accent_states(ON_ACCENT_LIGHT, ON_ACCENT_DARK);
+        (ON_ACCENT_LIGHT, hover, pressed, ON_ACCENT_DARK)
     }
 }
 
@@ -332,15 +433,37 @@ impl ThemePalette {
             tint_surface(raw.overlay_surface, accent_lch, clamped_tint, 0.022, 0.0);
         let overlay_border = tint_surface(raw.overlay_border, accent_lch, clamped_tint, 0.020, 0.0);
 
-        let (accent, accent_text) = adjust_accent_fill(user_accent, surface, variant);
-        let accent_hover = accent.mix_toward(surface, HOVER_SURFACE_MIX);
-        let accent_pressed = accent.mix_toward(surface, PRESSED_SURFACE_MIX);
+        let (surface_hover, surface_pressed) = if variant.is_light() {
+            (
+                shift_surface_lightness(surface, -NEUTRAL_HOVER_DL),
+                shift_surface_lightness(surface, -NEUTRAL_PRESSED_DL),
+            )
+        } else {
+            (
+                shift_surface_lightness(surface, NEUTRAL_HOVER_DL),
+                shift_surface_lightness(surface, NEUTRAL_PRESSED_DL),
+            )
+        };
 
-        let surfaces = [canvas, surface, surface_raised, surface_sunken];
-        let accent_fg = adjust_accent_fg(user_accent, &surfaces, variant);
+        let (accent, accent_hover, accent_pressed, accent_text) =
+            adjust_accent_fill(user_accent, &[surface, surface_sunken], variant);
 
-        let surface_hover = surface.mix_toward(raw.text_primary, NEUTRAL_HOVER_MIX);
-        let surface_pressed = surface.mix_toward(raw.text_primary, NEUTRAL_PRESSED_MIX);
+        let all_surfaces = [
+            canvas,
+            surface,
+            surface_raised,
+            surface_sunken,
+            surface_hover,
+            surface_pressed,
+        ];
+        let accent_fg = adjust_accent_fg(user_accent, &all_surfaces, variant);
+        let overlay_info = adjust_accent_fg(user_accent, &[overlay_surface], ThemeVariant::Dark);
+
+        let (scrim_alpha, toast_shadow_alpha, dialog_shadow_alpha) = if variant.is_light() {
+            (0.36, 0.24, 0.30)
+        } else {
+            (0.52, 0.34, 0.46)
+        };
 
         Self {
             variant,
@@ -367,6 +490,14 @@ impl ThemePalette {
             overlay_border,
             overlay_text: raw.overlay_text,
             overlay_text_muted: raw.overlay_text_muted,
+            overlay_info,
+            overlay_success: DARK.success,
+            overlay_warning: DARK.warning,
+            overlay_danger: DARK.danger,
+            shadow_color: Srgb::BLACK,
+            scrim_alpha,
+            toast_shadow_alpha,
+            dialog_shadow_alpha,
         }
     }
 
@@ -411,6 +542,8 @@ mod tests {
             ("surface", palette.surface),
             ("surface_raised", palette.surface_raised),
             ("surface_sunken", palette.surface_sunken),
+            ("surface_hover", palette.surface_hover),
+            ("surface_pressed", palette.surface_pressed),
         ];
 
         for (surf_name, surf_color) in surfaces {
@@ -431,16 +564,44 @@ mod tests {
             }
         }
 
-        let overlay_primary = contrast_ratio(palette.overlay_text, palette.overlay_surface);
-        let overlay_muted = contrast_ratio(palette.overlay_text_muted, palette.overlay_surface);
-        assert!(
-            overlay_primary >= WCAG_AA_NORMAL,
-            "{label}: overlay_text contrast {overlay_primary:.2}"
-        );
-        assert!(
-            overlay_muted >= WCAG_AA_NORMAL,
-            "{label}: overlay_text_muted contrast {overlay_muted:.2}"
-        );
+        for (item_name, item_color) in [
+            ("overlay_text", palette.overlay_text),
+            ("overlay_text_muted", palette.overlay_text_muted),
+            ("overlay_info", palette.overlay_info),
+            ("overlay_success", palette.overlay_success),
+            ("overlay_warning", palette.overlay_warning),
+            ("overlay_danger", palette.overlay_danger),
+        ] {
+            let ratio = contrast_ratio(item_color, palette.overlay_surface);
+            assert!(
+                ratio >= WCAG_AA_NORMAL,
+                "{label}: {item_name} on overlay_surface has contrast {ratio:.2}"
+            );
+        }
+    }
+
+    fn assert_accent_states_wcag(palette: &ThemePalette, label: &str) {
+        for (state_name, state_color) in [
+            ("accent", palette.accent),
+            ("accent_hover", palette.accent_hover),
+            ("accent_pressed", palette.accent_pressed),
+        ] {
+            let text_ratio = contrast_ratio(state_color, palette.accent_text);
+            assert!(
+                text_ratio >= WCAG_AA_NORMAL,
+                "{label}: {state_name} vs accent_text contrast {text_ratio:.2}"
+            );
+            for (surf_name, surf_color) in [
+                ("surface", palette.surface),
+                ("surface_sunken", palette.surface_sunken),
+            ] {
+                let surf_ratio = contrast_ratio(state_color, surf_color);
+                assert!(
+                    surf_ratio >= WCAG_UI_COMPONENT,
+                    "{label}: {state_name} vs {surf_name} contrast {surf_ratio:.2}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -451,18 +612,7 @@ mod tests {
                     let palette = ThemePalette::build(variant, preset.color, tint);
                     let label = format!("{variant:?}/{}/tint={tint}", preset.id);
                     assert_surface_text_wcag(&palette, &label);
-
-                    let accent_text_ratio = contrast_ratio(palette.accent, palette.accent_text);
-                    assert!(
-                        accent_text_ratio >= WCAG_AA_NORMAL,
-                        "{label}: accent_text contrast {accent_text_ratio:.2}"
-                    );
-
-                    let accent_surf_ratio = contrast_ratio(palette.accent, palette.surface);
-                    assert!(
-                        accent_surf_ratio >= WCAG_UI_COMPONENT,
-                        "{label}: accent on surface contrast {accent_surf_ratio:.2}"
-                    );
+                    assert_accent_states_wcag(&palette, &label);
                 }
             }
         }
@@ -490,35 +640,32 @@ mod tests {
                     let palette = ThemePalette::build(variant, color, tint);
                     let label = format!("{variant:?}/{name}/tint={tint}");
                     assert_surface_text_wcag(&palette, &label);
-
-                    let text_ratio = contrast_ratio(palette.accent, palette.accent_text);
-                    assert!(
-                        text_ratio >= WCAG_AA_NORMAL,
-                        "{label}: accent_text contrast {text_ratio:.2}"
-                    );
-                    let surf_ratio = contrast_ratio(palette.accent, palette.surface);
-                    assert!(
-                        surf_ratio >= WCAG_UI_COMPONENT,
-                        "{label}: accent vs surface contrast {surf_ratio:.2}"
-                    );
+                    assert_accent_states_wcag(&palette, &label);
                 }
             }
         }
     }
 
     #[test]
-    fn hover_and_pressed_shift_monotonically_toward_surface_with_opaque_alpha() {
+    fn hover_and_pressed_shift_monotonically_with_opaque_alpha() {
         for variant in ALL_VARIANTS {
             let palette = ThemePalette::build(variant, DEFAULT_ACCENT, 40);
             assert!((palette.accent_hover.to_iced().a - 1.0).abs() < f32::EPSILON);
             assert!((palette.accent_pressed.to_iced().a - 1.0).abs() < f32::EPSILON);
+            assert_ne!(palette.accent.to_rgb8(), palette.accent_hover.to_rgb8());
+            assert_ne!(
+                palette.accent_hover.to_rgb8(),
+                palette.accent_pressed.to_rgb8()
+            );
 
-            let base_dist = contrast_ratio(palette.accent, palette.surface);
-            let hover_dist = contrast_ratio(palette.accent_hover, palette.surface);
-            let pressed_dist = contrast_ratio(palette.accent_pressed, palette.surface);
+            let base_l = palette.accent.to_oklch().lightness;
+            let hover_l = palette.accent_hover.to_oklch().lightness;
+            let pressed_l = palette.accent_pressed.to_oklch().lightness;
+            let step1 = hover_l - base_l;
+            let step2 = pressed_l - hover_l;
             assert!(
-                base_dist > hover_dist && hover_dist > pressed_dist,
-                "{variant:?}: expected base ({base_dist:.2}) > hover ({hover_dist:.2}) > pressed ({pressed_dist:.2})"
+                step1 * step2 > 0.0,
+                "{variant:?}: expected monotonic lightness shift, got {base_l:.3} -> {hover_l:.3} -> {pressed_l:.3}"
             );
         }
     }

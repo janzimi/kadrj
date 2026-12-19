@@ -1,12 +1,12 @@
 //! Overlay widgets: toast notifications and modal dialogs.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Column, Space, column, container, row, text};
+use iced::widget::{Column, Space, button, column, container, opaque, row, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 
 use crate::icons::{IconName, icon};
 use crate::widgets::UiTheme;
-use crate::widgets::controls::{ButtonTone, icon_button};
+use crate::widgets::button::{ButtonTone, icon_button};
 use crate::widgets::surface::divider;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,12 +30,53 @@ impl ToastTone {
     #[must_use]
     pub fn accent_color(self, ui: &UiTheme) -> Color {
         match self {
-            Self::Info => ui.palette.accent_fg.to_iced(),
-            Self::Success => ui.palette.success.to_iced(),
-            Self::Warning => ui.palette.warning.to_iced(),
-            Self::Danger => ui.palette.danger.to_iced(),
+            Self::Info => ui.palette.overlay_info.to_iced(),
+            Self::Success => ui.palette.overlay_success.to_iced(),
+            Self::Warning => ui.palette.overlay_warning.to_iced(),
+            Self::Danger => ui.palette.overlay_danger.to_iced(),
         }
     }
+}
+
+fn overlay_close_button<'a, Message: Clone + 'a>(
+    ui: &UiTheme,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let pal = ui.palette;
+    let side = ui.tokens.control.height_sm;
+    let radius = ui.tokens.radius.md;
+    let fg = pal.overlay_text_muted.to_iced();
+    let fg_hover = pal.overlay_text.to_iced();
+    let hover_bg = pal.overlay_border.to_iced();
+    let pressed_bg = pal.overlay_border.mix_toward(pal.overlay_text, 0.14).to_iced();
+
+    button(
+        container(icon(IconName::Close, ui.tokens.control.icon_sm, fg))
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .padding(0)
+    .on_press(on_press)
+    .style(move |_theme, status| {
+        let (bg, text_color) = match status {
+            button::Status::Hovered => (hover_bg, fg_hover),
+            button::Status::Pressed => (pressed_bg, fg_hover),
+            _ => (Color::TRANSPARENT, fg),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
 }
 
 #[must_use]
@@ -47,6 +88,7 @@ pub fn toast_card<'a, Message: Clone + 'a>(
     on_dismiss: Option<Message>,
 ) -> Element<'a, Message> {
     let pal = ui.palette;
+    let elev = ui.tokens.elevation;
     let tone_color = tone.accent_color(ui);
 
     let mut copy = Column::new().spacing(ui.tokens.spacing.xxs).push(
@@ -73,18 +115,14 @@ pub fn toast_card<'a, Message: Clone + 'a>(
     .align_y(Vertical::Center);
 
     if let Some(dismiss_msg) = on_dismiss {
-        line = line.push(icon_button(
-            ui,
-            IconName::Close,
-            ButtonTone::Ghost,
-            Some(dismiss_msg),
-        ));
+        line = line.push(overlay_close_button(ui, dismiss_msg));
     }
 
     let bg = pal.overlay_surface.to_iced();
     let border_color = pal.overlay_border.to_iced();
     let border_width = ui.tokens.control.border_width;
     let radius = ui.tokens.radius.lg;
+    let shadow_color = pal.shadow_color.to_iced_alpha(pal.toast_shadow_alpha);
 
     container(line)
         .width(Length::Fixed(ui.tokens.control.toast_width))
@@ -97,9 +135,9 @@ pub fn toast_card<'a, Message: Clone + 'a>(
                 radius: radius.into(),
             },
             shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.32),
-                offset: Vector::new(0.0, 6.0),
-                blur_radius: 18.0,
+                color: shadow_color,
+                offset: Vector::new(0.0, elev.toast_offset_y),
+                blur_radius: elev.toast_blur,
             },
             ..container::Style::default()
         })
@@ -115,6 +153,7 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     on_close: Option<Message>,
 ) -> Element<'a, Message> {
     let pal = ui.palette;
+    let elev = ui.tokens.elevation;
 
     let mut header = row![
         container(
@@ -152,6 +191,8 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     let border_color = pal.border_strong.to_iced();
     let border_width = ui.tokens.control.border_width;
     let radius = ui.tokens.radius.lg;
+    let shadow_color = pal.shadow_color.to_iced_alpha(pal.dialog_shadow_alpha);
+    let scrim_color = pal.shadow_color.to_iced_alpha(pal.scrim_alpha);
 
     let dialog_box = container(panel_content)
         .max_width(ui.tokens.control.dialog_max_width)
@@ -165,24 +206,25 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
                 radius: radius.into(),
             },
             shadow: Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
-                offset: Vector::new(0.0, 12.0),
-                blur_radius: 28.0,
+                color: shadow_color,
+                offset: Vector::new(0.0, elev.dialog_offset_y),
+                blur_radius: elev.dialog_blur,
             },
             ..container::Style::default()
         });
 
-    container(dialog_box)
+    let backdrop = container(dialog_box)
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Horizontal::Center)
         .align_y(Vertical::Center)
         .padding(ui.tokens.spacing.xl)
-        .style(|_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.52))),
+        .style(move |_| container::Style {
+            background: Some(Background::Color(scrim_color)),
             ..container::Style::default()
-        })
-        .into()
+        });
+
+    opaque(backdrop)
 }
 
 #[cfg(test)]
@@ -195,17 +237,19 @@ mod tests {
 
     #[test]
     fn toast_tones_map_to_distinct_semantic_colors() {
-        let ui = UiTheme::new(
-            ThemePalette::build(ThemeVariant::Dark, DEFAULT_ACCENT, 0),
-            UiTokens::default(),
-        );
-        let info = ToastTone::Info.accent_color(&ui);
-        let success = ToastTone::Success.accent_color(&ui);
-        let warning = ToastTone::Warning.accent_color(&ui);
-        let danger = ToastTone::Danger.accent_color(&ui);
+        for variant in [ThemeVariant::Light, ThemeVariant::Dark, ThemeVariant::Gray] {
+            let ui = UiTheme::new(
+                ThemePalette::build(variant, DEFAULT_ACCENT, 0),
+                UiTokens::default(),
+            );
+            let info = ToastTone::Info.accent_color(&ui);
+            let success = ToastTone::Success.accent_color(&ui);
+            let warning = ToastTone::Warning.accent_color(&ui);
+            let danger = ToastTone::Danger.accent_color(&ui);
 
-        assert_ne!(info, success);
-        assert_ne!(success, warning);
-        assert_ne!(warning, danger);
+            assert_ne!(info, success);
+            assert_ne!(success, warning);
+            assert_ne!(warning, danger);
+        }
     }
 }
