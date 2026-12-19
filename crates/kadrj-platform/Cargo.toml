@@ -9,3 +9,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+directories.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

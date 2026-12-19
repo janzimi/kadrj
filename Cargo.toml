@@ -29,8 +29,16 @@ kadrj-viewer = { path = "crates/kadrj-viewer" }
 iced = { version = "0.14", features = ["wgpu", "tiny-skia", "svg", "image"] }
 
 # Base utilities
+directories = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 # Image & PDF processing (kadrj-resizer / kadrj-pdf)
 fast_image_resize = "6"
