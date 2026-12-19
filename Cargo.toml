@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kadrj-platform",
+    "crates/kadrj-ui",
+    "crates/kadrj-resizer",
+    "crates/kadrj-pdf",
+    "crates/kadrj-viewer",
+    "crates/kadrj",
+    "crates/kadrj-worker",
+    "crates/kadrj-win-shell",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100.0"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+# Internal crates
+kadrj-platform = { path = "crates/kadrj-platform" }
+kadrj-ui = { path = "crates/kadrj-ui" }
+kadrj-resizer = { path = "crates/kadrj-resizer" }
+kadrj-pdf = { path = "crates/kadrj-pdf" }
+kadrj-viewer = { path = "crates/kadrj-viewer" }
+
+# GUI (strictly restricted to kadrj-ui and kadrj)
+iced = { version = "0.14", features = ["wgpu", "tiny-skia", "svg", "image"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+mod_module_files = "deny"
+multiple_unsafe_ops_per_block = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+undocumented_unsafe_blocks = "deny"
+# Practical relaxations for GUI layout and pixel math
+cast_possible_truncation = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+struct_excessive_bools = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+# Keep unwind so decoder panics in worker threads can be isolated via panic::catch_unwind.
+panic = "unwind"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

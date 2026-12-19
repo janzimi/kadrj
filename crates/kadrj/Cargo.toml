@@ -1,0 +1,16 @@
+[package]
+name = "kadrj"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iced.workspace = true
+kadrj-platform.workspace = true
+kadrj-resizer.workspace = true
+kadrj-ui.workspace = true
+kadrj-viewer.workspace = true
