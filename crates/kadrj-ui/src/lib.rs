@@ -1,4 +1,28 @@
-//! Pure Iced design system for KadrJ: palettes, OKLCH accents, tokens, icons, and base widgets.
+//! Pure Iced design system for KadrJ: palettes, `OKLCH` accents, tokens, icons, and base widgets.
+
+pub mod icons;
+pub mod oklch;
+pub mod palette;
+pub mod tokens;
+pub mod widgets;
+
+pub use icons::{IconName, icon};
+pub use oklch::{Oklch, Srgb, WCAG_AA_NORMAL, WCAG_UI_COMPONENT, contrast_ratio};
+pub use palette::{
+    ACCENT_PRESETS, AccentPreset, DARK, DEFAULT_ACCENT, GRAY, LIGHT, RawPalette, ThemePalette,
+    ThemeVariant, best_text_on_accent, raw_palette,
+};
+pub use tokens::{
+    ControlMetrics, DEFAULT_UI_SCALE_PERCENT, FontTokens, MAX_UI_SCALE_PERCENT,
+    MIN_UI_SCALE_PERCENT, MotionTokens, RadiusTokens, SpacingTokens, TypographyTokens, UiTokens,
+    clamp_scale_percent,
+};
+pub use widgets::{
+    ButtonTone, SegmentedOption, ThemePreviewMode, ToastTone, UiTheme, action_button, card,
+    divider, icon_button, modal_dialog, nav_item, numeric_stepper, section_card, segmented_control,
+    setting_row, setting_row_item, settings_group, split_button, theme_preview_card, toast_card,
+    toggle_switch,
+};
 
 pub const CRATE_NAME: &str = "kadrj-ui";
 

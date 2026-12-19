@@ -11,6 +11,5 @@ workspace = true
 [dependencies]
 iced.workspace = true
 kadrj-platform.workspace = true
-kadrj-resizer.workspace = true
 kadrj-ui.workspace = true
-kadrj-viewer.workspace = true
+rust-i18n.workspace = true

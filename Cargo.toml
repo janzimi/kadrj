@@ -23,13 +23,13 @@ kadrj-platform = { path = "crates/kadrj-platform" }
 kadrj-ui = { path = "crates/kadrj-ui" }
 kadrj-resizer = { path = "crates/kadrj-resizer" }
 kadrj-pdf = { path = "crates/kadrj-pdf" }
-kadrj-viewer = { path = "crates/kadrj-viewer" }
 
 # GUI (strictly restricted to kadrj-ui and kadrj)
 iced = { version = "0.14", features = ["wgpu", "tiny-skia", "svg", "image"] }
 
 # Base utilities
 directories = "6"
+rust-i18n = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows = { version = "0.62", features = [
