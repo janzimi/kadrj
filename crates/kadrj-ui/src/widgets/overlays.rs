@@ -158,7 +158,7 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     let mut header = row![
         container(
             text(title.into())
-                .size(ui.tokens.text.title)
+                .size(ui.tokens.text.section)
                 .font(ui.tokens.fonts.semibold)
                 .color(pal.text_primary.to_iced()),
         )
@@ -197,7 +197,7 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     let dialog_box = container(panel_content)
         .max_width(ui.tokens.control.dialog_max_width)
         .width(Length::Fill)
-        .padding(ui.tokens.control.card_padding)
+        .padding(ui.tokens.scaled(20.0))
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {

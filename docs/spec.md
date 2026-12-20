@@ -2,8 +2,8 @@
 
 **Версия документа:** 1.0  
 **Стек:** Rust (`rustc 1.100.0`, edition 2024), GUI — `Iced` (`wgpu` + `tiny-skia`)  
-**Лицензия:** GNU AGPL-3.0 (с сохранением `NOTICE` и `THIRD_PARTY_NOTICES.md`)  
-**Целевые ОС:** Windows 10 (1809+), Windows 11 (Проводник + Arke), Альт Образование 11.2 (KDE Plasma 6.7.5), Debian 13 Trixie (KDE Plasma 6), X11 и Wayland  
+**Лицензия:** GNU AGPL-3.0 (с сохранением `LICENSE` и `THIRD_PARTY_NOTICES.md`)  
+**Целевые ОС:** Windows 10 (1809+), Windows 11 (Проводник + Arke), Альт Образование 11.2 (KDE Plasma 6.7.5), Debian 13 Trixie (KDE Plasma 6), X11 и Wayland 
 **Минимальное железо:** Intel Core i5-8250U (UHD 620) / AMD Ryzen 5 3500 и выше, от **4 ГБ ОЗУ**
 
 ---
@@ -36,7 +36,7 @@
 
 ## 2. Лицензия и замещение `ImageResizerJ`
 
-- **Лицензия:** **GNU AGPL-3.0** в связи с прямым переиспользованием SVG-иконок и дизайн-токенов из `Arke`. В репозитории и релизах сохраняются `LICENSE`, `NOTICE` (с указанием изменений по разделу 5 AGPL-3.0) и `THIRD_PARTY_NOTICES.md`. Проект `ImageResizerJ` остаётся под MIT в режиме поддержки.
+- **Лицензия:** **GNU AGPL-3.0**. Дизайн-система `kadrj-ui` и локальные SVG-иконки (`crates/kadrj-ui/assets/icons/*.svg`) реализованы самостоятельно на `Iced` в визуальной эстетике `Arke` без прямого заимствования ассетов; в репозитории и релизах сохраняются `LICENSE` и `THIRD_PARTY_NOTICES.md` (при будущем переносе файлов `Arke` дополнительно оформляется `NOTICE` по разделу 5 AGPL-3.0). Проект `ImageResizerJ` остаётся под MIT в режиме поддержки.
 - **Полное замещение при установке KadrJ:**
   - Установщик **KadrJ** обнаруживает и удаляет установленный `ImageResizerJ`.
   - Все 17 параметров из `config.json` (`ProjectDirs` `ImageResizerJ`) автоматически мигрируются в конфиг **KadrJ**.

@@ -10,11 +10,11 @@ use kadrj_platform::{
     SystemPrefs, SystemTheme, ThemePreference, detect_system_prefs,
 };
 use kadrj_ui::{
-    ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, IconName, MAX_UI_SCALE_PERCENT,
+    ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, DropdownOption, IconName, MAX_UI_SCALE_PERCENT,
     MIN_UI_SCALE_PERCENT, SegmentedOption, Srgb, ThemePalette, ThemePreviewMode, ThemeVariant,
-    ToastTone, UiTheme, UiTokens, action_button, icon, modal_dialog, nav_item, numeric_stepper,
-    segmented_control, setting_row_item, settings_group, split_button, text_field,
-    theme_preview_card, toast_card, toggle_switch, ui_slider,
+    ToastTone, UiTheme, UiTokens, action_button, custom_accent_swatch, dropdown, hue_strip, icon,
+    modal_dialog, nav_item, numeric_stepper, segmented_control, setting_row_item, settings_group,
+    split_button, text_field, theme_preview_card, toast_card, toggle_switch, ui_slider,
 };
 use rust_i18n::t;
 
@@ -37,6 +37,8 @@ enum Message {
     SetDarkVariant(DarkVariant),
     SetLanguage(LanguageMode),
     SelectAccentPreset(String),
+    ToggleCustomAccent,
+    PickCustomAccent(Srgb),
     AccentHexInput(String),
     SetTint(u8),
     StepTint(i16),
@@ -57,6 +59,7 @@ struct ShowcaseApp {
     user_modified: bool,
     config: KadrjConfig,
     system_prefs: SystemPrefs,
+    custom_accent_open: bool,
     accent_input: String,
     scale_input: String,
     tint_input: String,
@@ -82,6 +85,7 @@ impl ShowcaseApp {
             .accent_color
             .clone()
             .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
+        let custom_accent_open = is_custom_hex_color(config.accent_color.as_deref());
         let scale_input = config.ui_scale_percent.to_string();
         let tint_input = config.background_tint.to_string();
 
@@ -92,6 +96,7 @@ impl ShowcaseApp {
             user_modified: false,
             config,
             system_prefs,
+            custom_accent_open,
             accent_input,
             scale_input,
             tint_input,
@@ -102,6 +107,7 @@ impl ShowcaseApp {
 
     fn apply_loaded_config(&mut self, loaded: KadrjConfig) {
         apply_locale(loaded.language);
+        self.custom_accent_open = is_custom_hex_color(loaded.accent_color.as_deref());
         self.accent_input = loaded
             .accent_color
             .clone()
@@ -192,6 +198,17 @@ impl ShowcaseApp {
                 self.persist();
             }
             Message::SelectAccentPreset(hex) => {
+                self.custom_accent_open = false;
+                self.accent_input.clone_from(&hex);
+                self.config.accent_color = Some(hex);
+                self.persist();
+            }
+            Message::ToggleCustomAccent => {
+                self.custom_accent_open = !self.custom_accent_open;
+            }
+            Message::PickCustomAccent(color) => {
+                let hex = color.to_hex();
+                self.custom_accent_open = true;
                 self.accent_input.clone_from(&hex);
                 self.config.accent_color = Some(hex);
                 self.persist();
@@ -252,7 +269,7 @@ impl ShowcaseApp {
     }
 
     fn view_sidebar(&self, ui: &UiTheme) -> Element<'_, Message> {
-        let sidebar_bg = ui.palette.canvas.to_iced();
+        let sidebar_bg = ui.palette.sidebar_bg.to_iced();
         let nav_list = column![
             nav_item(
                 ui,
@@ -341,22 +358,41 @@ impl ShowcaseApp {
             swatches = swatches.push(swatch);
         }
 
-        let hex_input = text_field(
+        let custom_selected = is_custom_hex_color(self.config.accent_color.as_deref());
+        swatches = swatches.push(custom_accent_swatch(
             ui,
-            "#2D72E8",
-            &self.accent_input,
-            Length::Fixed(ui.tokens.scaled(88.0)),
-            ui.tokens.fonts.tabular,
-            Message::AccentHexInput,
-        );
+            self.custom_accent_open || custom_selected,
+            Message::ToggleCustomAccent,
+        ));
 
-        row![swatches, hex_input]
-            .spacing(ui.tokens.spacing.md)
-            .align_y(Vertical::Center)
-            .into()
+        let mut picker = column![swatches].spacing(ui.tokens.spacing.sm);
+
+        if self.custom_accent_open {
+            let hex_input = text_field(
+                ui,
+                "#2D72E8",
+                &self.accent_input,
+                Length::Fixed(ui.tokens.scaled(88.0)),
+                ui.tokens.fonts.mono,
+                Message::AccentHexInput,
+            );
+            let custom_panel = row![
+                text(t!("accent.custom").into_owned())
+                    .size(ui.tokens.text.caption)
+                    .color(pal.text_muted.to_iced()),
+                hue_strip(ui, Message::PickCustomAccent),
+                hex_input,
+            ]
+            .spacing(ui.tokens.spacing.sm)
+            .align_y(Vertical::Center);
+
+            picker = picker.push(custom_panel);
+        }
+
+        picker.into()
     }
 
-    fn view_theme_group(&self, ui: &UiTheme) -> Element<'_, Message> {
+    fn view_theme_block(&self, ui: &UiTheme) -> Element<'_, Message> {
         let theme_cards = row![
             theme_preview_card(
                 ui,
@@ -383,7 +419,7 @@ impl ShowcaseApp {
         .spacing(ui.tokens.spacing.sm);
 
         let icon_slot_width = ui.tokens.scaled(22.0);
-        let theme_block = container(
+        let block = container(
             column![
                 row![
                     container(icon(
@@ -409,8 +445,66 @@ impl ShowcaseApp {
             ]
             .spacing(ui.tokens.spacing.xs),
         )
+        .width(Length::Fill)
         .padding(ui.tokens.control.row_padding);
 
+        wrap_accent_bar(
+            ui,
+            self.config.theme != ThemePreference::System,
+            block.into(),
+        )
+    }
+
+    fn view_accent_block(&self, ui: &UiTheme) -> Element<'_, Message> {
+        let icon_slot_width = ui.tokens.scaled(22.0);
+        let default_hex = DEFAULT_ACCENT.to_hex();
+        let is_custom_accent = self
+            .config
+            .accent_color
+            .as_deref()
+            .is_some_and(|hex| !hex.eq_ignore_ascii_case(&default_hex));
+
+        let header = row![
+            container(icon(
+                IconName::Sliders,
+                ui.tokens.control.icon_md,
+                ui.palette.text_secondary.to_iced(),
+            ))
+            .width(Length::Fixed(icon_slot_width))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+            column![
+                text(t!("row.accent").into_owned())
+                    .size(ui.tokens.text.body)
+                    .color(ui.palette.text_primary.to_iced()),
+                text(t!("row.accent_desc").into_owned())
+                    .size(ui.tokens.text.caption)
+                    .color(ui.palette.text_muted.to_iced()),
+            ]
+            .spacing(ui.tokens.spacing.xxs),
+        ]
+        .spacing(ui.tokens.spacing.md)
+        .align_y(Vertical::Center);
+
+        let block = container(
+            column![
+                header,
+                container(self.view_accent_picker(ui)).padding(Padding {
+                    top: ui.tokens.spacing.sm,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: icon_slot_width + ui.tokens.spacing.md,
+                }),
+            ]
+            .spacing(ui.tokens.spacing.xs),
+        )
+        .width(Length::Fill)
+        .padding(ui.tokens.control.row_padding);
+
+        wrap_accent_bar(ui, is_custom_accent, block.into())
+    }
+
+    fn view_theme_group(&self, ui: &UiTheme) -> Element<'_, Message> {
         let dark_opts = [
             SegmentedOption::new(DarkVariant::Dark, t!("variant.dark")),
             SegmentedOption::new(DarkVariant::Gray, t!("variant.gray")),
@@ -429,7 +523,7 @@ impl ShowcaseApp {
             ui,
             Some(t!("group.theme_color").into_owned()),
             vec![
-                theme_block.into(),
+                self.view_theme_block(ui),
                 setting_row_item(
                     ui,
                     Some(IconName::Monitor),
@@ -443,14 +537,7 @@ impl ShowcaseApp {
                         Message::SetDarkVariant,
                     ),
                 ),
-                setting_row_item(
-                    ui,
-                    Some(IconName::Sliders),
-                    t!("row.accent"),
-                    Some(t!("row.accent_desc").into_owned()),
-                    self.config.accent_color.is_some(),
-                    self.view_accent_picker(ui),
-                ),
+                self.view_accent_block(ui),
                 setting_row_item(
                     ui,
                     Some(IconName::Sun),
@@ -464,10 +551,10 @@ impl ShowcaseApp {
     }
 
     fn view_scale_group(&self, ui: &UiTheme) -> Element<'_, Message> {
-        let lang_opts = [
-            SegmentedOption::new(LanguageMode::Auto, t!("lang.auto")),
-            SegmentedOption::new(LanguageMode::Ru, t!("lang.ru")),
-            SegmentedOption::new(LanguageMode::En, t!("lang.en")),
+        let lang_opts = vec![
+            DropdownOption::new(LanguageMode::Auto, t!("lang.auto")),
+            DropdownOption::new(LanguageMode::Ru, t!("lang.ru")),
+            DropdownOption::new(LanguageMode::En, t!("lang.en")),
         ];
 
         let scale_stepper = numeric_stepper(
@@ -499,7 +586,13 @@ impl ShowcaseApp {
                     t!("row.language"),
                     Some(t!("row.language_desc").into_owned()),
                     self.config.language != LanguageMode::Auto,
-                    segmented_control(ui, &lang_opts, &self.config.language, Message::SetLanguage),
+                    dropdown(
+                        ui,
+                        lang_opts,
+                        Some(&self.config.language),
+                        Length::Fixed(ui.tokens.scaled(160.0)),
+                        Message::SetLanguage,
+                    ),
                 ),
                 setting_row_item(
                     ui,
@@ -693,7 +786,7 @@ impl ShowcaseApp {
     fn view(&self) -> Element<'_, Message> {
         let ui = self.ui_theme();
         let canvas = ui.palette.canvas.to_iced();
-        let border_color = ui.palette.border.to_iced();
+        let divider_color = ui.palette.divider.to_iced();
 
         let page_content = match self.section {
             NavSection::Appearance => self.view_appearance_page(&ui),
@@ -715,7 +808,7 @@ impl ShowcaseApp {
                 .height(Length::Fill),
         )
         .style(move |_| container::Style {
-            background: Some(Background::Color(border_color)),
+            background: Some(Background::Color(divider_color)),
             ..container::Style::default()
         });
 
@@ -778,6 +871,52 @@ impl ShowcaseApp {
 
         layers.into()
     }
+}
+
+fn wrap_accent_bar<'a, Message: 'a>(
+    ui: &UiTheme,
+    modified: bool,
+    content: Element<'a, Message>,
+) -> Element<'a, Message> {
+    if !modified {
+        return content;
+    }
+    let bar_color = ui.palette.accent.to_iced();
+    let bar_width = ui.tokens.control.accent_bar_width;
+    let bar_radius = bar_width / 2.0;
+    let bar = container(
+        Space::new()
+            .width(Length::Fixed(bar_width))
+            .height(Length::Fill),
+    )
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bar_color)),
+        border: Border {
+            radius: iced::border::Radius {
+                top_left: 0.0,
+                top_right: bar_radius,
+                bottom_right: bar_radius,
+                bottom_left: 0.0,
+            },
+            ..Border::default()
+        },
+        ..container::Style::default()
+    });
+    let bar_overlay = container(bar)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding::from([ui.tokens.spacing.xs, 0.0]))
+        .align_x(Horizontal::Left);
+    stack![content, bar_overlay].width(Length::Fill).into()
+}
+
+fn is_custom_hex_color(accent_hex: Option<&str>) -> bool {
+    let Some(hex) = accent_hex else {
+        return false;
+    };
+    !ACCENT_PRESETS
+        .iter()
+        .any(|preset| preset.hex.eq_ignore_ascii_case(hex))
 }
 
 fn apply_locale(mode: LanguageMode) {

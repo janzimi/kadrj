@@ -1,6 +1,8 @@
 //! Reusable Iced widgets styled via `ThemePalette` and `UiTokens`.
 
 pub mod button;
+pub mod dropdown;
+pub mod hue_strip;
 pub mod overlays;
 pub mod segmented;
 pub mod slider;
@@ -15,6 +17,8 @@ use crate::palette::ThemePalette;
 use crate::tokens::UiTokens;
 
 pub use button::{ButtonTone, action_button, icon_button};
+pub use dropdown::{DropdownOption, dropdown};
+pub use hue_strip::{custom_accent_swatch, hue_strip};
 pub use overlays::{ToastTone, modal_dialog, toast_card};
 pub use segmented::{SegmentedOption, segmented_control};
 pub use slider::ui_slider;

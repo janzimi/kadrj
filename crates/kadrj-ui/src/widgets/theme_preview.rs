@@ -1,6 +1,7 @@
 //! Theme selector preview cards (`Light`, `Dark`, `System`) built from palette and scale tokens.
 
 use iced::alignment::Horizontal;
+use iced::border::Radius;
 use iced::widget::{Row, Space, button, column, container, row, text};
 use iced::{Background, Border, Color, Element, Length, Padding};
 
@@ -12,6 +13,14 @@ pub enum ThemePreviewMode {
     Light,
     Dark,
     System,
+}
+
+#[derive(Clone, Copy)]
+struct PreviewHalfSpec {
+    is_light: bool,
+    show_sidebar: bool,
+    show_pill: bool,
+    outer_radius: Radius,
 }
 
 fn preview_bar<'a, Message: 'a>(
@@ -34,54 +43,61 @@ fn preview_bar<'a, Message: 'a>(
 
 fn preview_window_half<'a, Message: 'a>(
     ui: &UiTheme,
-    is_light: bool,
+    spec: PreviewHalfSpec,
     accent: Color,
-    show_sidebar: bool,
-    show_pill: bool,
 ) -> Element<'a, Message> {
-    let raw = if is_light { LIGHT } else { DARK };
-    let bg = raw.canvas.to_iced();
+    let raw = if spec.is_light { LIGHT } else { DARK };
+    let frame_bg = raw.sidebar_bg.to_iced();
+    let paper_bg = raw.surface.to_iced();
+    let paper_border = raw.border.to_iced();
     let line_strong = raw.text_muted.to_iced();
     let line_soft = raw.border_strong.to_iced();
     let bar_radius = ui.tokens.scaled(2.0);
+    let paper_radius = ui.tokens.radius.xs;
 
     let mut inner = Row::new()
-        .spacing(ui.tokens.scaled(6.0))
+        .spacing(ui.tokens.scaled(5.0))
         .height(Length::Fill)
         .width(Length::Fill);
 
-    if show_sidebar {
+    if spec.show_sidebar {
         let side_lines = column![
             preview_bar(
-                Length::Fixed(ui.tokens.scaled(14.0)),
+                Length::Fixed(ui.tokens.scaled(12.0)),
                 ui.tokens.scaled(3.0),
                 bar_radius,
                 line_strong,
             ),
             preview_bar(
-                Length::Fixed(ui.tokens.scaled(10.0)),
-                ui.tokens.scaled(3.0),
+                Length::Fixed(ui.tokens.scaled(9.0)),
+                ui.tokens.scaled(2.5),
                 bar_radius,
                 line_soft,
             ),
         ]
-        .spacing(ui.tokens.spacing.xs);
+        .spacing(ui.tokens.spacing.xs)
+        .padding(Padding {
+            top: ui.tokens.spacing.xs,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
         inner = inner.push(side_lines);
     }
 
     let mut content_col = column![
-        preview_bar(Length::Fill, ui.tokens.scaled(4.0), bar_radius, line_strong),
-        preview_bar(Length::Fill, ui.tokens.scaled(3.0), bar_radius, line_soft),
+        preview_bar(Length::Fill, ui.tokens.scaled(3.5), bar_radius, line_strong),
+        preview_bar(Length::Fill, ui.tokens.scaled(2.5), bar_radius, line_soft),
     ]
-    .spacing(ui.tokens.scaled(5.0))
+    .spacing(ui.tokens.spacing.xs)
     .width(Length::Fill);
 
-    if show_pill {
+    if spec.show_pill {
         content_col = content_col.push(
             container(preview_bar(
                 Length::Fixed(ui.tokens.scaled(14.0)),
-                ui.tokens.scaled(6.0),
-                ui.tokens.scaled(3.0),
+                ui.tokens.scaled(5.0),
+                ui.tokens.scaled(2.5),
                 accent,
             ))
             .width(Length::Fill)
@@ -89,17 +105,114 @@ fn preview_window_half<'a, Message: 'a>(
         );
     }
 
-    inner = inner.push(content_col);
+    let paper = container(content_col)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(ui.tokens.scaled(6.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(paper_bg)),
+            border: Border {
+                color: paper_border,
+                width: 1.0,
+                radius: paper_radius.into(),
+            },
+            ..container::Style::default()
+        });
+
+    inner = inner.push(paper);
+
+    let half_padding = if spec.show_sidebar {
+        Padding {
+            top: ui.tokens.scaled(6.0),
+            right: ui.tokens.scaled(6.0),
+            bottom: ui.tokens.scaled(5.0),
+            left: ui.tokens.scaled(6.0),
+        }
+    } else {
+        Padding {
+            top: ui.tokens.scaled(6.0),
+            right: ui.tokens.scaled(6.0),
+            bottom: ui.tokens.scaled(5.0),
+            left: ui.tokens.scaled(4.0),
+        }
+    };
 
     container(inner)
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(ui.tokens.spacing.sm)
+        .padding(half_padding)
         .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
+            background: Some(Background::Color(frame_bg)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: spec.outer_radius,
+            },
             ..container::Style::default()
         })
         .into()
+}
+
+fn build_preview<'a, Message: 'a>(
+    ui: &UiTheme,
+    mode: ThemePreviewMode,
+    accent: Color,
+    inner_radius: f32,
+) -> Element<'a, Message> {
+    let top_radius = |left, right| Radius {
+        top_left: left,
+        top_right: right,
+        bottom_right: 0.0,
+        bottom_left: 0.0,
+    };
+
+    match mode {
+        ThemePreviewMode::Light => preview_window_half(
+            ui,
+            PreviewHalfSpec {
+                is_light: true,
+                show_sidebar: true,
+                show_pill: true,
+                outer_radius: top_radius(inner_radius, inner_radius),
+            },
+            accent,
+        ),
+        ThemePreviewMode::Dark => preview_window_half(
+            ui,
+            PreviewHalfSpec {
+                is_light: false,
+                show_sidebar: true,
+                show_pill: true,
+                outer_radius: top_radius(inner_radius, inner_radius),
+            },
+            accent,
+        ),
+        ThemePreviewMode::System => row![
+            preview_window_half(
+                ui,
+                PreviewHalfSpec {
+                    is_light: true,
+                    show_sidebar: true,
+                    show_pill: false,
+                    outer_radius: top_radius(inner_radius, 0.0),
+                },
+                accent,
+            ),
+            preview_window_half(
+                ui,
+                PreviewHalfSpec {
+                    is_light: false,
+                    show_sidebar: false,
+                    show_pill: true,
+                    outer_radius: top_radius(0.0, inner_radius),
+                },
+                accent,
+            ),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into(),
+    }
 }
 
 #[must_use]
@@ -112,27 +225,31 @@ pub fn theme_preview_card<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let pal = ui.palette;
     let accent = pal.accent.to_iced();
-    let radius = ui.tokens.radius.lg;
-    let card_width = ui.tokens.scaled(116.0);
+    let card_radius = ui.tokens.radius.md;
+    let card_width = ui.tokens.scaled(118.0);
     let preview_height = ui.tokens.scaled(64.0);
-    let selected_border = ui.tokens.control.focus_ring_width;
     let normal_border = ui.tokens.control.border_width;
-
-    let preview: Element<'a, Message> = match mode {
-        ThemePreviewMode::Light => preview_window_half(ui, true, accent, true, true),
-        ThemePreviewMode::Dark => preview_window_half(ui, false, accent, true, true),
-        ThemePreviewMode::System => row![
-            preview_window_half(ui, true, accent, true, false),
-            preview_window_half(ui, false, accent, false, true),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into(),
+    let border_thickness = if selected {
+        ui.tokens.control.focus_ring_width
+    } else {
+        normal_border
     };
+    let inner_radius = (card_radius - border_thickness).max(0.0);
 
-    let preview_box = container(preview)
+    let preview_box = container(build_preview(ui, mode, accent, inner_radius))
         .width(Length::Fixed(card_width))
         .height(Length::Fixed(preview_height));
+
+    let seam_color = pal.divider.to_iced();
+    let seam = container(
+        Space::new()
+            .width(Length::Fill)
+            .height(Length::Fixed(normal_border)),
+    )
+    .style(move |_| container::Style {
+        background: Some(Background::Color(seam_color)),
+        ..container::Style::default()
+    });
 
     let caption = container(
         text(label.into())
@@ -147,7 +264,7 @@ pub fn theme_preview_card<'a, Message: Clone + 'a>(
     .padding(Padding::from([ui.tokens.spacing.xs, ui.tokens.spacing.sm]))
     .align_x(Horizontal::Center);
 
-    let card_body = column![preview_box, caption].width(Length::Fixed(card_width));
+    let card_body = column![preview_box, seam, caption].width(Length::Fixed(card_width));
 
     button(card_body)
         .padding(0)
@@ -165,12 +282,8 @@ pub fn theme_preview_card<'a, Message: Clone + 'a>(
                 text_color: pal.text_primary.to_iced(),
                 border: Border {
                     color: border_color,
-                    width: if selected {
-                        selected_border
-                    } else {
-                        normal_border
-                    },
-                    radius: radius.into(),
+                    width: border_thickness,
+                    radius: card_radius.into(),
                 },
                 ..button::Style::default()
             }

@@ -1,8 +1,8 @@
-//! Segmented option selector with optional leading icons.
+//! Segmented option selector with a raised neutral thumb (`outer - padding = inner`).
 
 use iced::alignment::Vertical;
 use iced::widget::{Row, button, container, text};
-use iced::{Background, Border, Color, Element, Length, Padding};
+use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 
 use crate::icons::{IconName, icon};
 use crate::widgets::UiTheme;
@@ -46,6 +46,15 @@ where
     let pal = ui.palette;
     let item_radius = ui.tokens.radius.sm;
     let item_height = ui.tokens.control.height_sm;
+    let border_width = ui.tokens.control.border_width;
+    let thumb_shadow = Shadow {
+        color: pal
+            .shadow_color
+            .to_iced_alpha(if pal.variant.is_light() { 0.08 } else { 0.28 }),
+        offset: Vector::new(0.0, 1.0),
+        blur_radius: 2.0,
+    };
+
     let mut items = Row::new()
         .spacing(ui.tokens.spacing.xxs)
         .align_y(Vertical::Center);
@@ -53,7 +62,7 @@ where
     for opt in options {
         let is_selected = opt.value == *selected;
         let fg = if is_selected {
-            pal.accent_text.to_iced()
+            pal.text_primary.to_iced()
         } else {
             pal.text_secondary.to_iced()
         };
@@ -64,13 +73,11 @@ where
         if let Some(icon_name) = opt.icon {
             content = content.push(icon(icon_name, ui.tokens.control.icon_sm, fg));
         }
-        content = content.push(text(opt.label.clone()).size(ui.tokens.text.caption).font(
-            if is_selected {
-                ui.tokens.fonts.semibold
-            } else {
-                ui.tokens.fonts.medium
-            },
-        ));
+        content = content.push(
+            text(opt.label.clone())
+                .size(ui.tokens.text.caption)
+                .font(ui.tokens.fonts.regular),
+        );
 
         let btn = button(
             container(content)
@@ -80,37 +87,46 @@ where
         .padding(Padding::from([0.0, ui.tokens.spacing.sm]))
         .on_press(on_select(opt.value.clone()))
         .style(move |_theme, status| {
-            let bg = if is_selected {
-                match status {
-                    button::Status::Hovered => pal.accent_hover.to_iced(),
-                    button::Status::Pressed => pal.accent_pressed.to_iced(),
-                    _ => pal.accent.to_iced(),
+            if is_selected {
+                button::Style {
+                    background: Some(Background::Color(pal.segment_thumb.to_iced())),
+                    text_color: pal.text_primary.to_iced(),
+                    border: Border {
+                        color: pal.border.to_iced(),
+                        width: border_width,
+                        radius: item_radius.into(),
+                    },
+                    shadow: thumb_shadow,
+                    ..button::Style::default()
                 }
             } else {
-                match status {
-                    button::Status::Hovered => pal.surface_hover.to_iced(),
-                    button::Status::Pressed => pal.surface_pressed.to_iced(),
-                    _ => Color::TRANSPARENT,
+                let (bg, text_color) = match status {
+                    button::Status::Hovered => {
+                        (pal.surface_hover.to_iced(), pal.text_primary.to_iced())
+                    }
+                    button::Status::Pressed => {
+                        (pal.surface_pressed.to_iced(), pal.text_primary.to_iced())
+                    }
+                    _ => (Color::TRANSPARENT, pal.text_secondary.to_iced()),
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color,
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: item_radius.into(),
+                    },
+                    ..button::Style::default()
                 }
-            };
-            button::Style {
-                background: Some(Background::Color(bg)),
-                text_color: fg,
-                border: Border {
-                    color: Color::TRANSPARENT,
-                    width: 0.0,
-                    radius: item_radius.into(),
-                },
-                ..button::Style::default()
             }
         });
 
         items = items.push(btn);
     }
 
-    let container_bg = pal.surface_sunken.to_iced();
-    let border_color = pal.border.to_iced();
-    let border_width = ui.tokens.control.border_width;
+    let container_bg = pal.segment_track.to_iced();
+    let border_color = pal.divider.to_iced();
     let outer_radius = ui.tokens.radius.md;
 
     container(items)

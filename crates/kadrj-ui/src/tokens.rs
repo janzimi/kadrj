@@ -131,6 +131,7 @@ pub struct FontTokens {
     pub medium: Font,
     pub semibold: Font,
     pub tabular: Font,
+    pub mono: Font,
 }
 
 impl Default for FontTokens {
@@ -145,7 +146,8 @@ impl Default for FontTokens {
                 stretch: Stretch::Normal,
                 style: Style::Normal,
             },
-            tabular: Font::MONOSPACE,
+            tabular: Font::DEFAULT,
+            mono: Font::MONOSPACE,
         }
     }
 }
@@ -181,17 +183,17 @@ impl UiTokens {
 
         let radius = RadiusTokens {
             xs: scale_px_whole(4.0, factor),
-            sm: scale_px_whole(5.0, factor),
-            md: scale_px_whole(6.0, factor),
-            lg: scale_px_whole(8.0, factor),
+            sm: scale_px_whole(6.0, factor),
+            md: scale_px_whole(8.0, factor),
+            lg: scale_px_whole(12.0, factor),
             pill: 999.0,
         };
 
         let text = TypographyTokens {
-            display: scale_px(22.0, factor),
-            title: scale_px(17.0, factor),
-            section: scale_px(14.5, factor),
-            body: scale_px(13.5, factor),
+            display: scale_px(24.0, factor),
+            title: scale_px(20.0, factor),
+            section: scale_px(15.0, factor),
+            body: scale_px(14.0, factor),
             caption: scale_px(12.0, factor),
             micro: scale_px(11.0, factor),
             line_height_tight: 1.2,
@@ -208,13 +210,13 @@ impl UiTokens {
             border_width: if factor >= 1.35 { 1.5 } else { 1.0 },
             focus_ring_width: scale_px_whole(2.0, factor),
             accent_bar_width: scale_px_whole(3.0, factor),
-            toggle_width: scale_px_whole(38.0, factor),
-            toggle_height: scale_px_whole(20.0, factor),
-            toggle_padding: scale_px_whole(2.0, factor),
+            toggle_width: scale_px_whole(44.0, factor),
+            toggle_height: scale_px_whole(24.0, factor),
+            toggle_padding: scale_px_whole(3.0, factor),
             card_padding: Padding::from([spacing.md, spacing.lg]),
             row_padding: Padding::from([spacing.md, spacing.lg]),
             content_max_width: scale_px_whole(760.0, factor),
-            dialog_max_width: scale_px_whole(460.0, factor),
+            dialog_max_width: scale_px_whole(440.0, factor),
             toast_width: scale_px_whole(340.0, factor),
         };
 

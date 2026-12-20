@@ -24,7 +24,7 @@ pub fn toggle_switch<'a, Message: Clone + 'a>(
     } else if checked {
         pal.accent_text.to_iced()
     } else {
-        pal.text_primary.to_iced()
+        pal.text_secondary.to_iced()
     };
 
     let knob = container(
@@ -66,7 +66,7 @@ pub fn toggle_switch<'a, Message: Clone + 'a>(
                     button::Status::Pressed => pal.accent_pressed,
                     _ => pal.accent,
                 };
-                (fill.to_iced(), fill.to_iced())
+                (fill.to_iced(), Color::TRANSPARENT)
             } else {
                 let fill = match status {
                     button::Status::Hovered => pal.surface_hover,

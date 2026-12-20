@@ -5,7 +5,7 @@ This project includes or links against the following third-party components and 
 
 ## Built-in Icon Assets
 
-- `crates/kadrj-ui/src/icons.rs` (`SVG_SETTINGS`): gear icon path derived from
+- `crates/kadrj-ui/assets/icons/settings.svg`: gear icon path derived from
   **Feather Icons** (MIT License) / **Lucide** (ISC License).
 
 ## Native & Runtime Libraries

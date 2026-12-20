@@ -1,7 +1,7 @@
 //! Surface containers: Arke-style cards, grouped setting lists, rows with icons, and sidebar items.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Column, Row, Space, button, column, container, row, text};
+use iced::widget::{Column, Row, Space, button, column, container, row, stack, text};
 use iced::{Background, Border, Color, Element, Length, Padding};
 
 use crate::icons::{IconName, icon};
@@ -9,7 +9,7 @@ use crate::widgets::UiTheme;
 
 #[must_use]
 pub fn divider<'a, Message: 'a>(ui: &UiTheme) -> Element<'a, Message> {
-    let border_color = ui.palette.border.to_iced();
+    let line_color = ui.palette.divider.to_iced();
     let height = ui.tokens.control.border_width;
     container(
         Space::new()
@@ -18,7 +18,7 @@ pub fn divider<'a, Message: 'a>(ui: &UiTheme) -> Element<'a, Message> {
     )
     .width(Length::Fill)
     .style(move |_| container::Style {
-        background: Some(Background::Color(border_color)),
+        background: Some(Background::Color(line_color)),
         ..container::Style::default()
     })
     .into()
@@ -32,7 +32,7 @@ pub fn card<'a, Message: 'a>(
     let surface = ui.palette.surface.to_iced();
     let border_color = ui.palette.border.to_iced();
     let border_width = ui.tokens.control.border_width;
-    let radius = ui.tokens.radius.lg;
+    let radius = ui.tokens.radius.md;
 
     container(content)
         .width(Length::Fill)
@@ -96,7 +96,7 @@ pub fn settings_group<'a, Message: 'a>(
     let surface = ui.palette.surface.to_iced();
     let border_color = ui.palette.border.to_iced();
     let border_width = ui.tokens.control.border_width;
-    let radius = ui.tokens.radius.lg;
+    let radius = ui.tokens.radius.md;
 
     let group_card = container(list)
         .width(Length::Fill)
@@ -191,20 +191,31 @@ pub fn setting_row_item<'a, Message: 'a>(
     if accent_bar {
         let bar_color = ui.palette.accent.to_iced();
         let bar_width = ui.tokens.control.accent_bar_width;
-        row![
-            container(
-                Space::new()
-                    .width(Length::Fixed(bar_width))
-                    .height(Length::Fill)
-            )
-            .style(move |_| container::Style {
-                background: Some(Background::Color(bar_color)),
-                ..container::Style::default()
-            }),
-            inner,
-        ]
-        .width(Length::Fill)
-        .into()
+        let bar_radius = bar_width / 2.0;
+        let bar = container(
+            Space::new()
+                .width(Length::Fixed(bar_width))
+                .height(Length::Fill),
+        )
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bar_color)),
+            border: Border {
+                radius: iced::border::Radius {
+                    top_left: 0.0,
+                    top_right: bar_radius,
+                    bottom_right: bar_radius,
+                    bottom_left: 0.0,
+                },
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+        let bar_overlay = container(bar)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding::from([ui.tokens.spacing.xs, 0.0]))
+            .align_x(Horizontal::Left);
+        stack![inner, bar_overlay].width(Length::Fill).into()
     } else {
         inner.into()
     }
@@ -220,6 +231,7 @@ pub fn nav_item<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let pal = ui.palette;
     let radius = ui.tokens.radius.md;
+    let hover_bg = pal.sidebar_bg.mix_toward(pal.nav_active, 0.6).to_iced();
     let fg = if active {
         pal.text_primary.to_iced()
     } else {
@@ -244,17 +256,22 @@ pub fn nav_item<'a, Message: Clone + 'a>(
     .on_press(on_press)
     .style(move |_theme, status| {
         let bg = if active {
-            pal.surface_raised.to_iced()
+            pal.nav_active.to_iced()
         } else {
             match status {
-                button::Status::Hovered => pal.surface_hover.to_iced(),
-                button::Status::Pressed => pal.surface_pressed.to_iced(),
+                button::Status::Hovered => hover_bg,
+                button::Status::Pressed => pal.nav_active.to_iced(),
                 _ => Color::TRANSPARENT,
             }
         };
+        let text_color = if active || matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            pal.text_primary.to_iced()
+        } else {
+            pal.text_secondary.to_iced()
+        };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: fg,
+            text_color,
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,

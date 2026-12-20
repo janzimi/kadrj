@@ -60,7 +60,7 @@ pub(crate) fn button_colors(
             pal.surface_hover,
             pal.surface_pressed,
             pal.text_primary,
-            pal.border,
+            pal.border_strong,
         ),
         ButtonTone::Danger => (
             pal.surface_raised,
