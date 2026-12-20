@@ -19,10 +19,10 @@ pub use tokens::{
 };
 pub use widgets::{
     ButtonTone, DropdownOption, SegmentedOption, ThemePreviewMode, ToastTone, UiTheme,
-    action_button, card, custom_accent_swatch, divider, dropdown, hue_strip, icon_button,
-    modal_dialog, nav_item, numeric_stepper, section_card, segmented_control, setting_row,
-    setting_row_item, settings_group, split_button, text_field, theme_preview_card, toast_card,
-    toggle_switch, ui_slider,
+    action_button, card, custom_accent_swatch, divider, dropdown, hairline_h, hairline_v,
+    hue_strip, icon_button, modal_dialog, nav_item, numeric_stepper, section_card,
+    segmented_control, setting_row, setting_row_item, settings_group, split_button, text_field,
+    theme_preview_card, toast_card, toggle_switch, toolbar_separator, ui_slider,
 };
 
 pub const CRATE_NAME: &str = "kadrj-ui";

@@ -9,3 +9,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+kadrj-platform.workspace = true
+pdfium-render.workspace = true

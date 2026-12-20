@@ -1,4 +1,28 @@
-//! Isolated PDF rendering, text search/selection, page operations, and PKCS#12 signing engine.
+//! Isolated PDF rendering, virtual layout, and cached page streaming for KadrJ.
+
+pub mod cache;
+pub mod document;
+pub mod layout;
+pub mod runtime;
+
+pub use cache::{
+    PdfCacheEvent, PdfMemoryCache, PdfPageCache, PdfRenderKey, WIDTH_BUCKET_STEP,
+    bucket_render_width,
+};
+pub use document::{
+    DEFAULT_THUMB_WIDTH, MAX_RENDER_DIM, MIN_RENDER_DIM, POINTS_PER_INCH, PdfDocumentInfo,
+    PdfPageMetric, PdfRgbaPage, SCREEN_BASE_DPI, collect_document_info, inspect_pdf_file,
+    inspect_pdf_with_pdfium, pack_rgba_bitmap, render_page_rgba,
+};
+pub use layout::{
+    DEFAULT_PAGE_GAP, DEFAULT_SPREAD_GAP, PdfDocumentLayout, PdfLayoutPage, PdfLayoutRow,
+    build_layout, spread_groups, spread_step_target,
+};
+pub use pdfium_render::prelude::Pdfium;
+pub use runtime::{
+    PdfError, load_pdfium, map_open_error, parse_pdf_header_version, pdfium_search_candidates,
+    read_pdf_bytes,
+};
 
 pub const CRATE_NAME: &str = "kadrj-pdf";
 

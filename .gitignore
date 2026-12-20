@@ -24,3 +24,7 @@ Desktop.ini
 .vscode/
 *.swp
 *~
+*.rej
+*.orig
+_context_bundle.txt
+repomix-output.*

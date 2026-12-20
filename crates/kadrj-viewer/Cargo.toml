@@ -9,5 +9,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+flate2.workspace = true
+image.workspace = true
+jxl-oxide.workspace = true
 kadrj-pdf.workspace = true
+kadrj-platform.workspace = true
 kadrj-resizer.workspace = true
+kamadak-exif.workspace = true
+notify.workspace = true
+resvg.workspace = true
+tiff.workspace = true

@@ -25,6 +25,52 @@ pub fn divider<'a, Message: 'a>(ui: &UiTheme) -> Element<'a, Message> {
 }
 
 #[must_use]
+pub fn hairline_h<'a, Message: 'a>(ui: &UiTheme) -> Element<'a, Message> {
+    let line_color = ui.palette.border.to_iced();
+    container(Space::new().width(Length::Fill).height(Length::Fixed(1.0)))
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(line_color)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+#[must_use]
+pub fn hairline_v<'a, Message: 'a>(ui: &UiTheme) -> Element<'a, Message> {
+    let line_color = ui.palette.border.to_iced();
+    container(Space::new().width(Length::Fixed(1.0)).height(Length::Fill))
+        .width(Length::Fixed(1.0))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(line_color)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
+#[must_use]
+pub fn toolbar_separator<'a, Message: 'a>(ui: &UiTheme, height: f32) -> Element<'a, Message> {
+    let line_color = ui.palette.border_strong.to_iced();
+    let line = container(
+        Space::new()
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(height)),
+    )
+    .width(Length::Fixed(1.0))
+    .height(Length::Fixed(height))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(line_color)),
+        ..container::Style::default()
+    });
+    container(line)
+        .padding(Padding::from([0.0, 4.0]))
+        .align_y(Vertical::Center)
+        .into()
+}
+
+#[must_use]
 pub fn card<'a, Message: 'a>(
     ui: &UiTheme,
     content: impl Into<Element<'a, Message>>,
@@ -264,11 +310,12 @@ pub fn nav_item<'a, Message: Clone + 'a>(
                 _ => Color::TRANSPARENT,
             }
         };
-        let text_color = if active || matches!(status, button::Status::Hovered | button::Status::Pressed) {
-            pal.text_primary.to_iced()
-        } else {
-            pal.text_secondary.to_iced()
-        };
+        let text_color =
+            if active || matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                pal.text_primary.to_iced()
+            } else {
+                pal.text_secondary.to_iced()
+            };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color,

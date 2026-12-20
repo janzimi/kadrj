@@ -25,7 +25,8 @@ pub use slider::ui_slider;
 pub use split_button::split_button;
 pub use stepper::numeric_stepper;
 pub use surface::{
-    card, divider, nav_item, section_card, setting_row, setting_row_item, settings_group,
+    card, divider, hairline_h, hairline_v, nav_item, section_card, setting_row, setting_row_item,
+    settings_group, toolbar_separator,
 };
 pub use text_field::text_field;
 pub use theme_preview::{ThemePreviewMode, theme_preview_card};

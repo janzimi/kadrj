@@ -9,9 +9,15 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+arboard.workspace = true
 directories.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+trash.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { workspace = true, features = ["wayland-data-control"] }
+zbus.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

@@ -1,0 +1,631 @@
+//! Async PDF page render worker with generation-based cancellation, priority queue,
+//! background file-thumbnail queue (single-threaded PDFium), and adaptive RAM budget LRU cache.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+
+use pdfium_render::prelude::Pdfium;
+
+use crate::document::{
+    MIN_RENDER_DIM, PdfDocumentInfo, PdfRgbaPage, collect_document_info, render_page_rgba,
+};
+use crate::runtime::{
+    PdfError, load_pdfium, map_open_error, panic_payload_message, read_pdf_bytes,
+};
+
+pub const WIDTH_BUCKET_STEP: u32 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PdfRenderKey {
+    pub page_index: usize,
+    pub width_bucket: u32,
+    pub is_thumb: bool,
+}
+
+impl PdfRenderKey {
+    #[must_use]
+    pub fn page(page_index: usize, target_width: u32) -> Self {
+        Self {
+            page_index,
+            width_bucket: bucket_render_width(target_width),
+            is_thumb: false,
+        }
+    }
+
+    #[must_use]
+    pub fn thumb(page_index: usize, thumb_width: u32) -> Self {
+        Self {
+            page_index,
+            width_bucket: bucket_render_width(thumb_width),
+            is_thumb: true,
+        }
+    }
+}
+
+#[must_use]
+pub fn bucket_render_width(width: u32) -> u32 {
+    let clamped = width.max(MIN_RENDER_DIM);
+    clamped.div_ceil(WIDTH_BUCKET_STEP) * WIDTH_BUCKET_STEP
+}
+
+#[derive(Debug, Clone)]
+pub enum PdfCacheEvent {
+    DocumentOpened {
+        generation: u64,
+        info: PdfDocumentInfo,
+    },
+    DocumentFailed {
+        generation: u64,
+        path: PathBuf,
+        error: PdfError,
+    },
+    PageReady {
+        generation: u64,
+        key: PdfRenderKey,
+        page: Arc<PdfRgbaPage>,
+    },
+    PageFailed {
+        generation: u64,
+        key: PdfRenderKey,
+        error: PdfError,
+    },
+    FileThumbReady {
+        thumb_generation: u64,
+        path: PathBuf,
+        page: Arc<PdfRgbaPage>,
+    },
+}
+
+struct CachedPdfPage {
+    page: Arc<PdfRgbaPage>,
+    bytes: usize,
+    last_touch: u64,
+}
+
+pub struct PdfMemoryCache {
+    budget_bytes: usize,
+    entries: HashMap<PdfRenderKey, CachedPdfPage>,
+    cached_bytes: usize,
+    touch_seq: u64,
+    pinned: HashSet<PdfRenderKey>,
+}
+
+impl PdfMemoryCache {
+    #[must_use]
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes: budget_bytes.max(1),
+            entries: HashMap::new(),
+            cached_bytes: 0,
+            touch_seq: 0,
+            pinned: HashSet::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    #[must_use]
+    pub const fn cached_bytes(&self) -> usize {
+        self.cached_bytes
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[must_use]
+    pub fn contains(&self, key: &PdfRenderKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    pub fn set_pinned(&mut self, keys: impl IntoIterator<Item = PdfRenderKey>) {
+        self.pinned.clear();
+        self.pinned.extend(keys);
+    }
+
+    pub fn get(&mut self, key: &PdfRenderKey) -> Option<Arc<PdfRgbaPage>> {
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let touch = self.touch_seq;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_touch = touch;
+        Some(Arc::clone(&entry.page))
+    }
+
+    pub fn insert(&mut self, key: PdfRenderKey, page: Arc<PdfRgbaPage>) {
+        let bytes = page.estimated_bytes();
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let touch = self.touch_seq;
+        if let Some(prev) = self.entries.insert(
+            key,
+            CachedPdfPage {
+                page,
+                bytes,
+                last_touch: touch,
+            },
+        ) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(prev.bytes);
+        }
+        self.cached_bytes = self.cached_bytes.saturating_add(bytes);
+        self.evict_to_budget();
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.pinned.clear();
+        self.cached_bytes = 0;
+    }
+
+    fn evict_to_budget(&mut self) {
+        while self.cached_bytes > self.budget_bytes && self.entries.len() > 1 {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(key, _)| !self.pinned.contains(*key))
+                .min_by_key(|(key, item)| (key.is_thumb, item.last_touch))
+                .map(|(key, _)| *key)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .min_by_key(|(_, item)| item.last_touch)
+                        .map(|(key, _)| *key)
+                });
+
+            let Some(victim_key) = victim else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.cached_bytes = self.cached_bytes.saturating_sub(removed.bytes);
+            }
+        }
+    }
+}
+
+struct WorkerState {
+    doc_generation: u64,
+    doc_opening: bool,
+    pending_open: Option<(u64, PathBuf)>,
+    queue: VecDeque<(u64, PdfRenderKey)>,
+    in_flight: Option<PdfRenderKey>,
+    thumb_generation: u64,
+    file_thumb_in_flight: bool,
+    file_thumb_queue: VecDeque<(u64, PathBuf, u32)>,
+    file_thumb_seen: HashSet<PathBuf>,
+    cache: PdfMemoryCache,
+    events: VecDeque<PdfCacheEvent>,
+    shutdown: bool,
+}
+
+struct Shared {
+    state: Mutex<WorkerState>,
+    wake: Condvar,
+}
+
+impl Shared {
+    fn lock_state(&self) -> MutexGuard<'_, WorkerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+enum IdleTask {
+    OpenDocument(u64, PathBuf),
+    FileThumb(u64, PathBuf, u32),
+}
+
+enum SessionTask {
+    RenderPage(PdfRenderKey),
+    FileThumb(u64, PathBuf, u32),
+}
+
+fn wait_for_idle_task(shared: &Shared) -> Option<IdleTask> {
+    let mut guard = shared.lock_state();
+    loop {
+        if guard.shutdown {
+            return None;
+        }
+        if let Some((generation, path)) = guard.pending_open.take() {
+            guard.doc_opening = true;
+            return Some(IdleTask::OpenDocument(generation, path));
+        }
+        while let Some((thumb_gen, path, width)) = guard.file_thumb_queue.pop_front() {
+            if thumb_gen == guard.thumb_generation {
+                guard.file_thumb_in_flight = true;
+                return Some(IdleTask::FileThumb(thumb_gen, path, width));
+            }
+        }
+        guard = shared
+            .wake
+            .wait(guard)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+fn next_session_task(shared: &Shared, active_gen: u64) -> Option<SessionTask> {
+    let mut guard = shared.lock_state();
+    loop {
+        if guard.shutdown || guard.doc_generation != active_gen || guard.pending_open.is_some() {
+            return None;
+        }
+        while let Some((job_gen, key)) = guard.queue.pop_front() {
+            if job_gen != active_gen || guard.cache.contains(&key) {
+                continue;
+            }
+            guard.in_flight = Some(key);
+            return Some(SessionTask::RenderPage(key));
+        }
+        while let Some((thumb_gen, path, width)) = guard.file_thumb_queue.pop_front() {
+            if thumb_gen == guard.thumb_generation {
+                guard.file_thumb_in_flight = true;
+                return Some(SessionTask::FileThumb(thumb_gen, path, width));
+            }
+        }
+        guard = shared
+            .wake
+            .wait(guard)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+fn render_external_file_thumb(
+    shared: &Shared,
+    pdfium: &Pdfium,
+    thumb_generation: u64,
+    path: &Path,
+    width: u32,
+) {
+    let rendered = read_pdf_bytes(path).ok().and_then(|bytes| {
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            let document = pdfium
+                .load_pdf_from_byte_slice(&bytes, None)
+                .map_err(|err| map_open_error(&err))?;
+            render_page_rgba(&document, 0, width)
+        }))
+        .ok()
+        .and_then(Result::ok)
+    });
+
+    let mut guard = shared.lock_state();
+    guard.file_thumb_in_flight = false;
+    if let Some(page) = rendered
+        && guard.thumb_generation == thumb_generation
+    {
+        guard.events.push_back(PdfCacheEvent::FileThumbReady {
+            thumb_generation,
+            path: path.to_path_buf(),
+            page: Arc::new(page),
+        });
+    }
+}
+
+fn run_document_session(shared: &Shared, pdfium: &Pdfium, generation: u64, path: &Path) {
+    let bytes = match read_pdf_bytes(path) {
+        Ok(data) => data,
+        Err(error) => {
+            let mut guard = shared.lock_state();
+            guard.doc_opening = false;
+            guard.events.push_back(PdfCacheEvent::DocumentFailed {
+                generation,
+                path: path.to_path_buf(),
+                error,
+            });
+            return;
+        }
+    };
+
+    let open_result = panic::catch_unwind(AssertUnwindSafe(|| {
+        let document = pdfium
+            .load_pdf_from_byte_slice(&bytes, None)
+            .map_err(|err| map_open_error(&err))?;
+        let info = collect_document_info(&document, path, &bytes)?;
+        Ok::<_, PdfError>((document, info))
+    }));
+
+    let (document, info) = match open_result {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) => {
+            let mut guard = shared.lock_state();
+            guard.doc_opening = false;
+            guard.events.push_back(PdfCacheEvent::DocumentFailed {
+                generation,
+                path: path.to_path_buf(),
+                error,
+            });
+            return;
+        }
+        Err(payload) => {
+            let mut guard = shared.lock_state();
+            guard.doc_opening = false;
+            guard.events.push_back(PdfCacheEvent::DocumentFailed {
+                generation,
+                path: path.to_path_buf(),
+                error: PdfError::Panicked(panic_payload_message(payload.as_ref())),
+            });
+            return;
+        }
+    };
+
+    {
+        let mut guard = shared.lock_state();
+        guard.doc_opening = false;
+        if guard.doc_generation != generation {
+            return;
+        }
+        guard
+            .events
+            .push_back(PdfCacheEvent::DocumentOpened { generation, info });
+    }
+
+    while let Some(task) = next_session_task(shared, generation) {
+        match task {
+            SessionTask::RenderPage(key) => {
+                let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
+                    render_page_rgba(&document, key.page_index, key.width_bucket)
+                }));
+
+                let mut guard = shared.lock_state();
+                guard.in_flight = None;
+                if guard.doc_generation != generation {
+                    break;
+                }
+
+                match render_res {
+                    Ok(Ok(page)) => {
+                        let shared_page = Arc::new(page);
+                        guard.cache.insert(key, Arc::clone(&shared_page));
+                        guard.events.push_back(PdfCacheEvent::PageReady {
+                            generation,
+                            key,
+                            page: shared_page,
+                        });
+                    }
+                    Ok(Err(error)) => {
+                        guard.events.push_back(PdfCacheEvent::PageFailed {
+                            generation,
+                            key,
+                            error,
+                        });
+                    }
+                    Err(payload) => {
+                        guard.events.push_back(PdfCacheEvent::PageFailed {
+                            generation,
+                            key,
+                            error: PdfError::Panicked(panic_payload_message(payload.as_ref())),
+                        });
+                        break;
+                    }
+                }
+            }
+            SessionTask::FileThumb(thumb_gen, thumb_path, width) => {
+                render_external_file_thumb(shared, pdfium, thumb_gen, &thumb_path, width);
+            }
+        }
+    }
+}
+
+fn worker_loop(shared: &Shared) {
+    let mut pdfium_slot: Option<Result<Pdfium, PdfError>> = None;
+
+    while let Some(task) = wait_for_idle_task(shared) {
+        let pdfium_res = pdfium_slot.get_or_insert_with(load_pdfium);
+        match task {
+            IdleTask::OpenDocument(generation, path) => match pdfium_res {
+                Ok(pdfium) => run_document_session(shared, pdfium, generation, &path),
+                Err(error) => {
+                    let mut guard = shared.lock_state();
+                    guard.doc_opening = false;
+                    guard.events.push_back(PdfCacheEvent::DocumentFailed {
+                        generation,
+                        path,
+                        error: error.clone(),
+                    });
+                }
+            },
+            IdleTask::FileThumb(thumb_gen, path, width) => {
+                if let Ok(pdfium) = pdfium_res {
+                    render_external_file_thumb(shared, pdfium, thumb_gen, &path, width);
+                } else {
+                    shared.lock_state().file_thumb_in_flight = false;
+                }
+            }
+        }
+    }
+}
+
+pub struct PdfPageCache {
+    shared: Arc<Shared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PdfPageCache {
+    #[must_use]
+    pub fn spawn(budget_bytes: usize) -> Self {
+        let shared = Arc::new(Shared {
+            state: Mutex::new(WorkerState {
+                doc_generation: 0,
+                doc_opening: false,
+                pending_open: None,
+                queue: VecDeque::new(),
+                in_flight: None,
+                thumb_generation: 0,
+                file_thumb_in_flight: false,
+                file_thumb_queue: VecDeque::new(),
+                file_thumb_seen: HashSet::new(),
+                cache: PdfMemoryCache::new(budget_bytes),
+                events: VecDeque::new(),
+                shutdown: false,
+            }),
+            wake: Condvar::new(),
+        });
+
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("kadrj-pdf-worker".to_string())
+            .spawn(move || worker_loop(&worker_shared))
+            .ok();
+
+        Self { shared, worker }
+    }
+
+    #[must_use]
+    pub fn open_document(&self, path: PathBuf) -> u64 {
+        let mut guard = self.shared.lock_state();
+        guard.doc_generation = guard.doc_generation.saturating_add(1);
+        let generation = guard.doc_generation;
+        guard.pending_open = Some((generation, path));
+        guard.queue.clear();
+        guard.cache.clear();
+        self.shared.wake.notify_one();
+        generation
+    }
+
+    pub fn close_document(&self) {
+        let mut guard = self.shared.lock_state();
+        guard.doc_generation = guard.doc_generation.saturating_add(1);
+        guard.pending_open = None;
+        guard.queue.clear();
+        guard.cache.clear();
+        self.shared.wake.notify_one();
+    }
+
+    #[must_use]
+    pub fn reset_file_thumbs(&self) -> u64 {
+        let mut guard = self.shared.lock_state();
+        guard.thumb_generation = guard.thumb_generation.saturating_add(1);
+        guard.file_thumb_queue.clear();
+        guard.file_thumb_seen.clear();
+        guard.thumb_generation
+    }
+
+    pub fn enqueue_file_thumbs(&self, paths: &[PathBuf], thumb_width: u32) {
+        let width = bucket_render_width(thumb_width);
+        let mut guard = self.shared.lock_state();
+        let thumb_gen = guard.thumb_generation;
+        let mut added = false;
+        for path in paths {
+            if guard.file_thumb_seen.insert(path.clone()) {
+                guard
+                    .file_thumb_queue
+                    .push_back((thumb_gen, path.clone(), width));
+                added = true;
+            }
+        }
+        if added {
+            self.shared.wake.notify_one();
+        }
+    }
+
+    pub fn request_pages(&self, generation: u64, priority_keys: &[PdfRenderKey]) {
+        let mut guard = self.shared.lock_state();
+        if guard.doc_generation != generation {
+            return;
+        }
+        guard.cache.set_pinned(priority_keys.iter().copied());
+        guard.queue.clear();
+        for &key in priority_keys {
+            if !guard.cache.contains(&key) && guard.in_flight != Some(key) {
+                guard.queue.push_back((generation, key));
+            }
+        }
+        self.shared.wake.notify_one();
+    }
+
+    #[must_use]
+    pub fn get_cached(&self, key: PdfRenderKey) -> Option<Arc<PdfRgbaPage>> {
+        self.shared.lock_state().cache.get(&key)
+    }
+
+    #[must_use]
+    pub fn cached_bytes(&self) -> usize {
+        self.shared.lock_state().cache.cached_bytes()
+    }
+
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        let guard = self.shared.lock_state();
+        guard.doc_opening
+            || guard.pending_open.is_some()
+            || guard.in_flight.is_some()
+            || guard.file_thumb_in_flight
+            || !guard.queue.is_empty()
+            || !guard.file_thumb_queue.is_empty()
+            || !guard.events.is_empty()
+    }
+
+    #[must_use]
+    pub fn poll_events(&self) -> Vec<PdfCacheEvent> {
+        self.shared.lock_state().events.drain(..).collect()
+    }
+}
+
+impl Drop for PdfPageCache {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.shared.lock_state();
+            guard.shutdown = true;
+            guard.queue.clear();
+            guard.file_thumb_queue.clear();
+            self.shared.wake.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::document::PdfRgbaPage;
+
+    use super::{PdfMemoryCache, PdfRenderKey, bucket_render_width};
+
+    fn dummy_page(page_index: usize, bytes: usize) -> Arc<PdfRgbaPage> {
+        Arc::new(PdfRgbaPage {
+            page_index,
+            width: 10,
+            height: 10,
+            pixels: vec![255; bytes],
+        })
+    }
+
+    #[test]
+    fn bucket_render_width_rounds_up_to_16px_steps() {
+        assert_eq!(bucket_render_width(1), 16);
+        assert_eq!(bucket_render_width(100), 112);
+        assert_eq!(bucket_render_width(128), 128);
+    }
+
+    #[test]
+    fn memory_cache_evicts_unpinned_pages_to_stay_within_budget() {
+        let mut cache = PdfMemoryCache::new(250);
+        let key0 = PdfRenderKey::page(0, 640);
+        let key1 = PdfRenderKey::page(1, 640);
+        let key2 = PdfRenderKey::page(2, 640);
+
+        cache.set_pinned([key2]);
+        cache.insert(key0, dummy_page(0, 100));
+        cache.insert(key1, dummy_page(1, 100));
+        assert_eq!(cache.cached_bytes(), 200);
+
+        // Touch key0 so key1 becomes the oldest unpinned victim.
+        assert!(cache.get(&key0).is_some());
+        cache.insert(key2, dummy_page(2, 100));
+
+        assert!(cache.cached_bytes() <= 250);
+        assert!(cache.contains(&key2));
+        assert!(cache.contains(&key0));
+        assert!(!cache.contains(&key1));
+    }
+}

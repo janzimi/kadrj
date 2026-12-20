@@ -1,31 +1,65 @@
 //! Cross-platform OS integration, versioned config, and window placement for KadrJ.
 
+pub mod clipboard;
 pub mod config;
 pub mod config_store;
+pub mod fm_sort;
 pub mod fs_open;
 pub mod locale;
 pub mod migrate_legacy;
+pub mod sys_mem;
 pub mod system_prefs;
+pub mod taskbar;
+pub mod trash_ops;
+pub mod viewer_config;
+pub mod win_chrome;
 pub mod window_place;
 
+#[cfg(windows)]
+mod win_com;
+
+pub use clipboard::{
+    ClipboardError, ClipboardRgba, copy_rgba_image, copy_text, paste_rgba_image, paste_text,
+};
 pub use config::{
     CURRENT_CONFIG_VERSION, ConfigLoadReport, ConfigLoadSource, ConfigMigration, KadrjConfig,
     MIGRATIONS, ResizerConfig, ResizerFormat, ResizerResizeMode,
 };
 pub use config_store::{ConfigStore, SAVE_DEBOUNCE, STARTUP_WAIT, StartupConfigLoader};
+pub use fm_sort::{
+    FileManagerSort, FileManagerSortField, map_windows_sort_column, normalize_dir_key,
+    parse_dolphin_directory_ini, query_folder_sort, query_folder_sort_async,
+};
 pub use fs_open::{
     DEFAULT_ALLOWED_URL_HOSTS, OpenError, open_allowed_url, open_local_path,
     open_url_with_whitelist, validate_allowed_url, validate_local_path, validate_url,
 };
 pub use locale::{LanguageMode, ResolvedLanguage, detect_system_language};
 pub use migrate_legacy::{import_legacy_file, legacy_imageresizerj_config_path, parse_legacy_json};
+pub use sys_mem::{
+    BUDGET_HIGH_RAM_BYTES, BUDGET_LOW_RAM_BYTES, BUDGET_MID_RAM_BYTES, BUDGET_UNKNOWN_RAM_BYTES,
+    detect_preloader_budget_bytes, parse_proc_meminfo_mib, recommended_preloader_budget_bytes,
+    total_memory_mib,
+};
 pub use system_prefs::{
     DarkVariant, SystemPrefs, SystemTheme, ThemePreference, detect_reduced_motion,
     detect_system_prefs, detect_system_theme,
 };
+pub use taskbar::{
+    TaskbarProgress, TaskbarState, folder_position_state, normalize_progress, progress_fraction,
+};
+pub use trash_ops::{TrashError, move_to_trash};
+pub use viewer_config::{
+    ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle,
+    DEFAULT_SLIDESHOW_INTERVAL_SECS, DEFAULT_TITLE_TEMPLATE, FallbackSortField,
+    FloatingBarOrientation, KeymapConfig, KeymapPreset, MAX_BINDINGS_PER_ACTION, PdfViewMode,
+    UiLayoutConfig, ViewerConfig, WheelAction,
+};
+pub use win_chrome::{ChromeHitZone, Win32Chrome, Win32ChromeMetrics};
 pub use window_place::{
     DisplayBackend, MonitorWorkArea, PhysicalRect, RestoredWindowPlacement, SavedWindowPlacement,
-    capture_window_placement, detect_display_backend, restore_window_placement,
+    always_on_top_supported, capture_window_placement, detect_display_backend, query_monitors,
+    restore_window_placement,
 };
 
 pub const CRATE_NAME: &str = "kadrj-platform";

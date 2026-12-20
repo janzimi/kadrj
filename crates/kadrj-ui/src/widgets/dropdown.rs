@@ -52,12 +52,8 @@ where
     Message: Clone + 'a,
     F: Fn(T) -> Message + 'a,
 {
-    let selected_option = selected.and_then(|val| {
-        options
-            .iter()
-            .find(|option| &option.value == val)
-            .cloned()
-    });
+    let selected_option =
+        selected.and_then(|val| options.iter().find(|option| &option.value == val).cloned());
 
     let pal = ui.palette;
     let elev = ui.tokens.elevation;
@@ -66,20 +62,13 @@ where
     let border_width = ui.tokens.control.border_width;
     let v_pad = text_field_padding_y(ui);
 
-    let (menu_bg, menu_border, menu_text, menu_hover_bg) = if pal.variant.is_light() {
-        (
-            pal.surface.to_iced(),
-            pal.border.to_iced(),
-            pal.text_primary.to_iced(),
-            pal.nav_active.to_iced(),
-        )
+    let menu_bg = pal.overlay_surface.to_iced();
+    let menu_border = pal.overlay_border.to_iced();
+    let menu_text = pal.overlay_text.to_iced();
+    let menu_hover_bg = if pal.variant.is_light() {
+        pal.nav_active.to_iced()
     } else {
-        (
-            pal.overlay_surface.to_iced(),
-            pal.overlay_border.to_iced(),
-            pal.overlay_text.to_iced(),
-            pal.overlay_border.to_iced(),
-        )
+        pal.overlay_border.to_iced()
     };
     let menu_shadow = Shadow {
         color: pal.shadow_color.to_iced_alpha(pal.toast_shadow_alpha),
@@ -94,8 +83,12 @@ where
         .style(move |theme, status| {
             let mut style = pick_list::default(theme, status);
             let (bg, border_color) = match status {
-                pick_list::Status::Active => (pal.surface_raised.to_iced(), pal.border_strong.to_iced()),
-                pick_list::Status::Hovered => (pal.surface_hover.to_iced(), pal.border_strong.to_iced()),
+                pick_list::Status::Active => {
+                    (pal.surface_raised.to_iced(), pal.border_strong.to_iced())
+                }
+                pick_list::Status::Hovered => {
+                    (pal.surface_hover.to_iced(), pal.border_strong.to_iced())
+                }
                 pick_list::Status::Opened { .. } => {
                     (pal.surface_pressed.to_iced(), pal.accent.to_iced())
                 }

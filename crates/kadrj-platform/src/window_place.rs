@@ -344,20 +344,18 @@ fn resolve_scaled_sizes(
     let min_phys_width = logical_to_physical(MIN_WINDOW_LOGICAL_WIDTH, target_scale);
     let min_phys_height = logical_to_physical(MIN_WINDOW_LOGICAL_HEIGHT, target_scale);
 
-    let desired_phys_width = if same_scale(saved_scale, target_scale)
-        && saved.device_rect.width >= min_phys_width
-    {
-        saved.device_rect.width
-    } else {
-        logical_to_physical(saved_logical_width, target_scale).max(min_phys_width)
-    };
-    let desired_phys_height = if same_scale(saved_scale, target_scale)
-        && saved.device_rect.height >= min_phys_height
-    {
-        saved.device_rect.height
-    } else {
-        logical_to_physical(saved_logical_height, target_scale).max(min_phys_height)
-    };
+    let desired_phys_width =
+        if same_scale(saved_scale, target_scale) && saved.device_rect.width >= min_phys_width {
+            saved.device_rect.width
+        } else {
+            logical_to_physical(saved_logical_width, target_scale).max(min_phys_width)
+        };
+    let desired_phys_height =
+        if same_scale(saved_scale, target_scale) && saved.device_rect.height >= min_phys_height {
+            saved.device_rect.height
+        } else {
+            logical_to_physical(saved_logical_height, target_scale).max(min_phys_height)
+        };
 
     let (phys_width, phys_height) = work_rect
         .map_or((desired_phys_width, desired_phys_height), |rect| {
@@ -443,11 +441,98 @@ pub fn restore_window_placement(
     }
 }
 
+#[must_use]
+pub const fn always_on_top_supported(backend: DisplayBackend) -> bool {
+    !matches!(backend, DisplayBackend::Wayland)
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn enum_monitor_proc(
+    hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    _hdc: windows::Win32::Graphics::Gdi::HDC,
+    _clip: *mut windows::Win32::Foundation::RECT,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::core::BOOL {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+    use windows::core::BOOL;
+
+    let list_ptr = std::ptr::with_exposed_provenance_mut::<Vec<MonitorWorkArea>>(lparam.0 as usize);
+    if list_ptr.is_null() {
+        return BOOL(1);
+    }
+
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+
+    // SAFETY: `info` is valid, aligned, and initialized with `cbSize`.
+    let got_info = unsafe { GetMonitorInfoW(hmonitor, &raw mut info) };
+    if !got_info.as_bool() {
+        return BOOL(1);
+    }
+
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    // SAFETY: Output pointers refer to valid stack locals for a live `HMONITOR`.
+    let dpi_res =
+        unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &raw mut dpi_x, &raw mut dpi_y) };
+    let scale_factor = if dpi_res.is_ok() && dpi_x > 0 {
+        sanitize_scale(f64::from(dpi_x) / 96.0)
+    } else {
+        1.0
+    };
+
+    let work = info.rcWork;
+    let width = u32::try_from(i64::from(work.right) - i64::from(work.left)).unwrap_or(0);
+    let height = u32::try_from(i64::from(work.bottom) - i64::from(work.top)).unwrap_or(0);
+    if width == 0 || height == 0 {
+        return BOOL(1);
+    }
+
+    let area = MonitorWorkArea {
+        work_rect: PhysicalRect::new(work.left, work.top, width, height),
+        scale_factor,
+        is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+    };
+
+    // SAFETY: `list_ptr` was created from `&mut monitors` in `query_monitors` and outlives this synchronous callback.
+    let monitors = unsafe { &mut *list_ptr };
+    monitors.push(area);
+
+    BOOL(1)
+}
+
+#[cfg(windows)]
+#[must_use]
+pub fn query_monitors() -> Vec<MonitorWorkArea> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Gdi::EnumDisplayMonitors;
+
+    let mut monitors = Vec::new();
+    let addr = (&raw mut monitors).expose_provenance();
+
+    // SAFETY: `enum_monitor_proc` runs synchronously while `monitors` is alive and unaliased.
+    let _ =
+        unsafe { EnumDisplayMonitors(None, None, Some(enum_monitor_proc), LPARAM(addr as isize)) };
+
+    monitors
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub const fn query_monitors() -> Vec<MonitorWorkArea> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DisplayBackend, MonitorWorkArea, PhysicalRect, SavedWindowPlacement,
-        capture_window_placement, detect_display_backend_from_env, restore_window_placement,
+        always_on_top_supported, capture_window_placement, detect_display_backend_from_env,
+        restore_window_placement,
     };
 
     #[test]
@@ -646,5 +731,11 @@ mod tests {
         assert_eq!(restored.position, None);
         assert_eq!(restored.physical_size, (320, 240));
         assert_eq!(restored.logical_size, (320, 240));
+    }
+
+    #[test]
+    fn always_on_top_is_supported_on_standard_and_disabled_on_wayland() {
+        assert!(always_on_top_supported(DisplayBackend::Standard));
+        assert!(!always_on_top_supported(DisplayBackend::Wayland));
     }
 }

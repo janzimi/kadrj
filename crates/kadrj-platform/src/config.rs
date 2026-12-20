@@ -15,9 +15,10 @@ use serde_json::{Map, Value};
 use crate::locale::{LanguageMode, ResolvedLanguage};
 use crate::migrate_legacy::{import_legacy_file, legacy_imageresizerj_config_path};
 use crate::system_prefs::{DarkVariant, ThemePreference};
+use crate::viewer_config::{KeymapConfig, UiLayoutConfig, ViewerConfig};
 use crate::window_place::SavedWindowPlacement;
 
-pub const CURRENT_CONFIG_VERSION: u32 = 1;
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
 pub const MIN_UI_SCALE_PERCENT: u16 = 80;
 pub const MAX_UI_SCALE_PERCENT: u16 = 150;
 pub const DEFAULT_UI_SCALE_PERCENT: u16 = 100;
@@ -37,11 +38,22 @@ fn migrate_v0_to_v1(root: &mut Map<String, Value>) {
     root.insert("version".to_string(), Value::from(1u32));
 }
 
-pub const MIGRATIONS: &[ConfigMigration] = &[ConfigMigration {
-    from_version: 0,
-    to_version: 1,
-    apply: migrate_v0_to_v1,
-}];
+fn migrate_v1_to_v2(root: &mut Map<String, Value>) {
+    root.insert("version".to_string(), Value::from(2u32));
+}
+
+pub const MIGRATIONS: &[ConfigMigration] = &[
+    ConfigMigration {
+        from_version: 0,
+        to_version: 1,
+        apply: migrate_v0_to_v1,
+    },
+    ConfigMigration {
+        from_version: 1,
+        to_version: 2,
+        apply: migrate_v1_to_v2,
+    },
+];
 
 pub(crate) fn deserialize_lenient_enum<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -144,6 +156,9 @@ pub struct KadrjConfig {
     pub show_notifications: bool,
     pub hint_dismissed: bool,
     pub window_placement: Option<SavedWindowPlacement>,
+    pub viewer: ViewerConfig,
+    pub ui_layout: UiLayoutConfig,
+    pub keymap: KeymapConfig,
     pub resizer: ResizerConfig,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
@@ -162,6 +177,9 @@ impl Default for KadrjConfig {
             show_notifications: true,
             hint_dismissed: false,
             window_placement: None,
+            viewer: ViewerConfig::default(),
+            ui_layout: UiLayoutConfig::default(),
+            keymap: KeymapConfig::default(),
             resizer: ResizerConfig::default(),
             other: BTreeMap::new(),
         }
@@ -304,6 +322,9 @@ impl KadrjConfig {
             .take()
             .map(|val| val.trim().to_string())
             .filter(|val| !val.is_empty());
+        self.viewer = self.viewer.normalized();
+        self.ui_layout = self.ui_layout.normalized();
+        self.keymap = self.keymap.normalized();
         self.resizer = self.resizer.normalized();
         self
     }
@@ -532,7 +553,7 @@ mod tests {
         let dir = TempDir::new("unknown_keys");
         let cfg_path = dir.path().join("config.json");
         let raw = r#"{
-            "version": 1,
+            "version": 2,
             "theme": "future_neon",
             "dark_variant": "oled_black",
             "language": "de",
@@ -632,5 +653,54 @@ mod tests {
             .collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0], "config.json");
+    }
+
+    #[test]
+    fn v1_schema_migrates_to_v2_preserving_existing_fields_and_adding_viewer_defaults() {
+        let dir = TempDir::new("migrate_v1_v2");
+        let cfg_path = dir.path().join("config.json");
+        let v1_json = r#"{
+            "version": 1,
+            "theme": "dark",
+            "dark_variant": "gray",
+            "ui_scale_percent": 115,
+            "custom_v1_flag": "kept",
+            "resizer": {
+                "format": "webp",
+                "quality": 85
+            }
+        }"#;
+        fs::write(&cfg_path, v1_json).unwrap();
+
+        let report = KadrjConfig::load_or_create_at(&cfg_path, None);
+        assert_eq!(
+            report.source,
+            ConfigLoadSource::MigratedSchema {
+                from_version: 1,
+                to_version: CURRENT_CONFIG_VERSION,
+            }
+        );
+        assert_eq!(report.config.version, CURRENT_CONFIG_VERSION);
+        assert_eq!(report.config.theme, ThemePreference::Dark);
+        assert_eq!(report.config.dark_variant, DarkVariant::Gray);
+        assert_eq!(report.config.ui_scale_percent, 115);
+        assert_eq!(report.config.resizer.format, ResizerFormat::Webp);
+        assert_eq!(report.config.resizer.quality, 85);
+        assert_eq!(
+            report.config.other.get("custom_v1_flag"),
+            Some(&Value::String("kept".to_string()))
+        );
+        assert_eq!(
+            report.config.viewer,
+            crate::viewer_config::ViewerConfig::default()
+        );
+        assert_eq!(
+            report.config.ui_layout,
+            crate::viewer_config::UiLayoutConfig::default()
+        );
+        assert_eq!(
+            report.config.keymap,
+            crate::viewer_config::KeymapConfig::default()
+        );
     }
 }

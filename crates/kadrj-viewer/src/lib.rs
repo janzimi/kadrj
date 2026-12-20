@@ -1,4 +1,53 @@
-//! Headless, unit-testable viewer state: folder catalog, preloader, fitting, editing, and printing.
+//! Headless, unit-testable viewer state: folder catalog, watcher, title formatter, preloader, fitting, keymap, and decoders.
+
+pub mod catalog;
+pub mod decode;
+pub mod fitter;
+pub mod formats;
+pub mod keymap;
+pub mod preloader;
+pub mod title;
+pub mod ui_layout;
+pub mod watcher;
+
+pub use catalog::{
+    CatalogSort, CatalogSortField, FolderCatalog, FolderEntry, NavigationStep, TargetPage,
+    natural_cmp, spread_pairs,
+};
+pub use decode::{
+    AnimatedImage, AnimationFrame, DEFAULT_SVG_MAX_RENDER_SIDE, DecodeError, DecodedMedia,
+    ExifSummary, LazyTiffDocument, MediaProperties, RgbaFrame, TiffPageInfo, VectorDocument,
+    decode_image_path, probe_dimensions, read_properties,
+};
+pub use fitter::{
+    DEFAULT_ZOOM_STEP, FitResult, ImageFitter, MAX_ZOOM_SCALE, MIN_ZOOM_SCALE, ReservedSpace,
+    ViewportSize, ZoomMode, compute_autofit_window_size,
+};
+pub use formats::{
+    ANIMATED_EXTENSIONS, HEIF_EXTENSIONS, MediaKind, PDF_EXTENSIONS, RASTER_EXTENSIONS,
+    RAW_EXTENSIONS, TIFF_EXTENSIONS, VECTOR_EXTENSIONS, classify_extension, classify_path,
+    format_label_from_path, is_supported_path,
+};
+pub use keymap::{
+    ActionId, Binding, BindingScope, InputMode, InputTrigger, Keymap, KeymapConflict, Modifiers,
+    MouseButton, MouseInput, PhysicalKey,
+};
+pub use preloader::{
+    DEFAULT_AHEAD_COUNT, DEFAULT_BEHIND_COUNT, DirectionTracker, PreloadEvent, PreloadOutcome,
+    Preloader, SizedPayload, build_priority_window,
+};
+pub use title::{
+    SizeUnits, TitleContext, TitleToken, format_aspect_ratio, format_file_size, format_title,
+    has_token, toggle_token,
+};
+pub use ui_layout::{
+    QatActionId, SEPARATOR_ITEM, ToolActionId, actions_in_placement, active_qat_actions, block_key,
+    configured_action_placement, default_block_items, effective_action_placement,
+    insert_block_separator, move_block_item, move_bottom_block, move_tool_action_order,
+    ordered_tool_actions, remove_block_separator, reset_action_matrix, reset_bottom_bar_layout,
+    resolved_block_items, set_action_placement, toggle_qat_action,
+};
+pub use watcher::{FolderWatcher, WatchError, WatchEvent, WatchPauseGuard, classify_notify_event};
 
 pub const CRATE_NAME: &str = "kadrj-viewer";
 

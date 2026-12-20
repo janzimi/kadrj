@@ -47,8 +47,16 @@ fn overlay_close_button<'a, Message: Clone + 'a>(
     let radius = ui.tokens.radius.md;
     let fg = pal.overlay_text_muted.to_iced();
     let fg_hover = pal.overlay_text.to_iced();
-    let hover_bg = pal.overlay_border.to_iced();
-    let pressed_bg = pal.overlay_border.mix_toward(pal.overlay_text, 0.14).to_iced();
+    let (hover_bg, pressed_bg) = if pal.variant.is_light() {
+        (pal.surface_hover.to_iced(), pal.surface_pressed.to_iced())
+    } else {
+        (
+            pal.overlay_border.to_iced(),
+            pal.overlay_border
+                .mix_toward(pal.overlay_text, 0.14)
+                .to_iced(),
+        )
+    };
 
     button(
         container(icon(IconName::Close, ui.tokens.control.icon_sm, fg))

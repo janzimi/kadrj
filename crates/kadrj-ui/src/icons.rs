@@ -31,6 +31,27 @@ const SVG_TRASH: &[u8] = include_bytes!("../assets/icons/trash.svg");
 const SVG_SLIDERS: &[u8] = include_bytes!("../assets/icons/sliders.svg");
 const SVG_COPY: &[u8] = include_bytes!("../assets/icons/copy.svg");
 const SVG_REFRESH: &[u8] = include_bytes!("../assets/icons/refresh.svg");
+const SVG_MENU: &[u8] = include_bytes!("../assets/icons/menu.svg");
+const SVG_PIN: &[u8] = include_bytes!("../assets/icons/pin.svg");
+const SVG_MINIMIZE: &[u8] = include_bytes!("../assets/icons/minimize.svg");
+const SVG_MAXIMIZE: &[u8] = include_bytes!("../assets/icons/maximize.svg");
+const SVG_MORE_HORIZONTAL: &[u8] = include_bytes!("../assets/icons/more-horizontal.svg");
+const SVG_SIDEBAR_LEFT: &[u8] = include_bytes!("../assets/icons/sidebar-left.svg");
+const SVG_FULLSCREEN: &[u8] = include_bytes!("../assets/icons/fullscreen.svg");
+const SVG_PLAY: &[u8] = include_bytes!("../assets/icons/play.svg");
+const SVG_PAUSE: &[u8] = include_bytes!("../assets/icons/pause.svg");
+const SVG_PRINTER: &[u8] = include_bytes!("../assets/icons/printer.svg");
+const SVG_PDF_SINGLE: &[u8] = include_bytes!("../assets/icons/pdf-single.svg");
+const SVG_PDF_CONTINUOUS: &[u8] = include_bytes!("../assets/icons/pdf-continuous.svg");
+const SVG_PDF_SPREAD: &[u8] = include_bytes!("../assets/icons/pdf-spread.svg");
+const SVG_PDF_SPREAD_CONTINUOUS: &[u8] =
+    include_bytes!("../assets/icons/pdf-spread-continuous.svg");
+const SVG_CHECKERBOARD: &[u8] = include_bytes!("../assets/icons/checkerboard.svg");
+const SVG_FLIP_HORIZONTAL: &[u8] = include_bytes!("../assets/icons/flip-horizontal.svg");
+const SVG_FULLSCREEN_EXIT: &[u8] = include_bytes!("../assets/icons/fullscreen-exit.svg");
+const SVG_GRIP_VERTICAL: &[u8] = include_bytes!("../assets/icons/grip-vertical.svg");
+const SVG_LAYOUT_ORIENTATION: &[u8] = include_bytes!("../assets/icons/layout-orientation.svg");
+const SVG_SEARCH: &[u8] = include_bytes!("../assets/icons/search.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -61,6 +82,26 @@ pub enum IconName {
     Sliders,
     Copy,
     Refresh,
+    Menu,
+    Pin,
+    Minimize,
+    Maximize,
+    MoreHorizontal,
+    SidebarLeft,
+    Fullscreen,
+    Play,
+    Pause,
+    Printer,
+    PdfSingle,
+    PdfContinuous,
+    PdfSpread,
+    PdfSpreadContinuous,
+    Checkerboard,
+    FlipHorizontal,
+    FullscreenExit,
+    GripVertical,
+    LayoutOrientation,
+    Search,
 }
 
 impl IconName {
@@ -91,6 +132,26 @@ impl IconName {
         Self::Sliders,
         Self::Copy,
         Self::Refresh,
+        Self::Menu,
+        Self::Pin,
+        Self::Minimize,
+        Self::Maximize,
+        Self::MoreHorizontal,
+        Self::SidebarLeft,
+        Self::Fullscreen,
+        Self::Play,
+        Self::Pause,
+        Self::Printer,
+        Self::PdfSingle,
+        Self::PdfContinuous,
+        Self::PdfSpread,
+        Self::PdfSpreadContinuous,
+        Self::Checkerboard,
+        Self::FlipHorizontal,
+        Self::FullscreenExit,
+        Self::GripVertical,
+        Self::LayoutOrientation,
+        Self::Search,
     ];
 
     #[must_use]
@@ -122,6 +183,26 @@ impl IconName {
             Self::Sliders => SVG_SLIDERS,
             Self::Copy => SVG_COPY,
             Self::Refresh => SVG_REFRESH,
+            Self::Menu => SVG_MENU,
+            Self::Pin => SVG_PIN,
+            Self::Minimize => SVG_MINIMIZE,
+            Self::Maximize => SVG_MAXIMIZE,
+            Self::MoreHorizontal => SVG_MORE_HORIZONTAL,
+            Self::SidebarLeft => SVG_SIDEBAR_LEFT,
+            Self::Fullscreen => SVG_FULLSCREEN,
+            Self::Play => SVG_PLAY,
+            Self::Pause => SVG_PAUSE,
+            Self::Printer => SVG_PRINTER,
+            Self::PdfSingle => SVG_PDF_SINGLE,
+            Self::PdfContinuous => SVG_PDF_CONTINUOUS,
+            Self::PdfSpread => SVG_PDF_SPREAD,
+            Self::PdfSpreadContinuous => SVG_PDF_SPREAD_CONTINUOUS,
+            Self::Checkerboard => SVG_CHECKERBOARD,
+            Self::FlipHorizontal => SVG_FLIP_HORIZONTAL,
+            Self::FullscreenExit => SVG_FULLSCREEN_EXIT,
+            Self::GripVertical => SVG_GRIP_VERTICAL,
+            Self::LayoutOrientation => SVG_LAYOUT_ORIENTATION,
+            Self::Search => SVG_SEARCH,
         }
     }
 

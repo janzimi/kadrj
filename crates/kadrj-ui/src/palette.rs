@@ -35,9 +35,14 @@ pub struct AccentPreset {
     pub color: Srgb,
 }
 
-pub const DEFAULT_ACCENT: Srgb = Srgb::from_rgb8(45, 114, 232);
+pub const DEFAULT_ACCENT: Srgb = Srgb::from_rgb8(237, 184, 20);
 
 pub const ACCENT_PRESETS: &[AccentPreset] = &[
+    AccentPreset {
+        id: "gold",
+        hex: "#EDB814",
+        color: Srgb::from_rgb8(237, 184, 20),
+    },
     AccentPreset {
         id: "blue",
         hex: "#2D72E8",
@@ -114,10 +119,10 @@ pub const LIGHT: RawPalette = RawPalette {
     danger: Srgb::from_rgb8(180, 32, 32),
     warning: Srgb::from_rgb8(146, 82, 0),
     success: Srgb::from_rgb8(22, 108, 46),
-    overlay_surface: Srgb::from_rgb8(34, 35, 38),
-    overlay_border: Srgb::from_rgb8(66, 68, 74),
-    overlay_text: Srgb::from_rgb8(245, 245, 245),
-    overlay_text_muted: Srgb::from_rgb8(182, 186, 194),
+    overlay_surface: Srgb::from_rgb8(255, 255, 255),
+    overlay_border: Srgb::from_rgb8(226, 226, 226),
+    overlay_text: Srgb::from_rgb8(27, 27, 27),
+    overlay_text_muted: Srgb::from_rgb8(94, 94, 94),
 };
 
 pub const DARK: RawPalette = RawPalette {
@@ -426,9 +431,14 @@ impl ThemePalette {
         let divider = tint_surface(raw.divider, accent_lch, clamped_tint, 0.016, 0.0);
         let border = tint_surface(raw.border, accent_lch, clamped_tint, 0.018, 0.0);
         let border_strong = tint_surface(raw.border_strong, accent_lch, clamped_tint, 0.020, 0.0);
-        let overlay_surface =
-            tint_surface(raw.overlay_surface, accent_lch, clamped_tint, 0.022, 0.0);
-        let overlay_border = tint_surface(raw.overlay_border, accent_lch, clamped_tint, 0.020, 0.0);
+        let (overlay_surface, overlay_border) = if variant.is_light() {
+            (raw.overlay_surface, raw.overlay_border)
+        } else {
+            (
+                tint_surface(raw.overlay_surface, accent_lch, clamped_tint, 0.022, 0.0),
+                tint_surface(raw.overlay_border, accent_lch, clamped_tint, 0.020, 0.0),
+            )
+        };
 
         let (surface_hover, surface_pressed) = if variant.is_light() {
             (
@@ -463,10 +473,10 @@ impl ThemePalette {
             nav_active,
         ];
         let accent_fg = adjust_accent_fg(user_accent, &all_surfaces, variant);
-        let overlay_info = adjust_accent_fg(user_accent, &[overlay_surface], ThemeVariant::Dark);
+        let overlay_info = adjust_accent_fg(user_accent, &[overlay_surface], variant);
 
         let (scrim_alpha, toast_shadow_alpha, dialog_shadow_alpha) = if variant.is_light() {
-            (0.32, 0.22, 0.28)
+            (0.32, 0.16, 0.24)
         } else {
             (0.50, 0.34, 0.44)
         };
@@ -502,9 +512,9 @@ impl ThemePalette {
             overlay_text: raw.overlay_text,
             overlay_text_muted: raw.overlay_text_muted,
             overlay_info,
-            overlay_success: DARK.success,
-            overlay_warning: DARK.warning,
-            overlay_danger: DARK.danger,
+            overlay_success: raw.success,
+            overlay_warning: raw.warning,
+            overlay_danger: raw.danger,
             shadow_color: Srgb::BLACK,
             scrim_alpha,
             toast_shadow_alpha,
@@ -662,7 +672,10 @@ mod tests {
     fn hover_and_pressed_shift_monotonically_with_opaque_alpha() {
         for variant in ALL_VARIANTS {
             let palette = ThemePalette::build(variant, DEFAULT_ACCENT, 40);
-            assert_eq!(palette.accent_text, Srgb::WHITE);
+            assert!(
+                contrast_ratio(palette.accent, palette.accent_text) >= WCAG_AA_NORMAL,
+                "{variant:?}: default accent text contrast below WCAG AA"
+            );
             assert!((palette.accent_hover.to_iced().a - 1.0).abs() < f32::EPSILON);
             assert!((palette.accent_pressed.to_iced().a - 1.0).abs() < f32::EPSILON);
             assert_ne!(palette.accent.to_rgb8(), palette.accent_hover.to_rgb8());
@@ -691,10 +704,15 @@ mod tests {
 
             assert_ne!(plain.canvas.to_rgb8(), tinted.canvas.to_rgb8());
             assert_ne!(plain.sidebar_bg.to_rgb8(), tinted.sidebar_bg.to_rgb8());
-            assert_ne!(
-                plain.overlay_surface.to_rgb8(),
-                tinted.overlay_surface.to_rgb8()
-            );
+            if variant.is_light() {
+                assert_eq!(plain.overlay_surface.to_rgb8(), (255, 255, 255));
+                assert_eq!(tinted.overlay_surface.to_rgb8(), (255, 255, 255));
+            } else {
+                assert_ne!(
+                    plain.overlay_surface.to_rgb8(),
+                    tinted.overlay_surface.to_rgb8()
+                );
+            }
         }
     }
 
