@@ -1,5 +1,6 @@
 //! Lightweight background thumbnail worker for the left sidebar `Files` tab
-//! (non-PDF images via `kadrj-viewer`; PDF thumbnails are handled by the single
+//! and multi-page TIFF `Pages` tab (non-PDF images via `kadrj-viewer`; PDF
+//! thumbnails are handled by the single
 //! `kadrj-pdf` worker thread to keep PDFium strictly single-threaded).
 
 use std::collections::{HashSet, VecDeque};
@@ -8,13 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use kadrj_viewer::{MediaKind, RgbaFrame, classify_path, decode_image_path};
+use kadrj_viewer::{LazyTiffDocument, MediaKind, RgbaFrame, classify_path, decode_image_path};
 
-const MAX_FILE_THUMB_SIDE: u32 = 160;
+pub(crate) const MAX_FILE_THUMB_SIDE: u32 = 160;
 
 #[derive(Debug, Clone)]
 pub struct FileThumbReady {
     pub path: PathBuf,
+    pub frame: RgbaFrame,
+}
+
+#[derive(Debug, Clone)]
+pub struct TiffPageThumbReady {
+    pub generation: u64,
+    pub page_index: usize,
     pub frame: RgbaFrame,
 }
 
@@ -24,6 +32,12 @@ struct ThumbQueueState {
     queue: VecDeque<PathBuf>,
     seen: HashSet<PathBuf>,
     ready: VecDeque<FileThumbReady>,
+    tiff_generation: u64,
+    tiff_in_flight: bool,
+    tiff_doc: Option<LazyTiffDocument>,
+    tiff_queue: VecDeque<usize>,
+    tiff_ready: VecDeque<TiffPageThumbReady>,
+    prefer_tiff_next: bool,
     shutdown: bool,
 }
 
@@ -38,7 +52,7 @@ impl Shared {
     }
 }
 
-fn downscale_rgba(src: &RgbaFrame, max_side: u32) -> RgbaFrame {
+pub(crate) fn downscale_rgba(src: &RgbaFrame, max_side: u32) -> RgbaFrame {
     let limit = max_side.max(1);
     let sw = src.width as usize;
     let sh = src.height as usize;
@@ -79,8 +93,16 @@ fn downscale_rgba(src: &RgbaFrame, max_side: u32) -> RgbaFrame {
 }
 
 fn render_image_thumb(path: &Path) -> Option<RgbaFrame> {
-    if classify_path(path) == Some(MediaKind::Pdf) {
-        return None;
+    match classify_path(path) {
+        Some(MediaKind::Pdf) => return None,
+        Some(MediaKind::MultiPageTiff) => {
+            let decoded = panic::catch_unwind(AssertUnwindSafe(|| {
+                let frame = LazyTiffDocument::decode_first_page(path).ok()?;
+                Some(downscale_rgba(&frame, MAX_FILE_THUMB_SIDE))
+            }));
+            return decoded.ok().flatten();
+        }
+        _ => {}
     }
     let decoded = panic::catch_unwind(AssertUnwindSafe(|| {
         let media = decode_image_path(path).ok()?;
@@ -89,32 +111,99 @@ fn render_image_thumb(path: &Path) -> Option<RgbaFrame> {
     decoded.ok().flatten()
 }
 
-fn worker_loop(shared: &Shared) {
-    loop {
-        let (job_gen, path) = {
-            let mut guard = shared.lock();
-            loop {
-                if guard.shutdown {
-                    return;
-                }
-                if let Some(next_path) = guard.queue.pop_front() {
-                    guard.in_flight = true;
-                    break (guard.generation, next_path);
-                }
-                guard = shared
-                    .wake
-                    .wait(guard)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-        };
+fn render_tiff_page_thumb(doc: &LazyTiffDocument, page_index: usize) -> Option<RgbaFrame> {
+    let decoded = panic::catch_unwind(AssertUnwindSafe(|| {
+        let frame = doc.decode_page(page_index).ok()?;
+        Some(downscale_rgba(&frame, MAX_FILE_THUMB_SIDE))
+    }));
+    decoded.ok().flatten()
+}
 
-        let rendered = render_image_thumb(&path);
-        let mut guard = shared.lock();
-        guard.in_flight = false;
-        if let Some(frame) = rendered
-            && guard.generation == job_gen
-        {
-            guard.ready.push_back(FileThumbReady { path, frame });
+enum ThumbJob {
+    File {
+        generation: u64,
+        path: PathBuf,
+    },
+    TiffPage {
+        generation: u64,
+        doc: LazyTiffDocument,
+        page_index: usize,
+    },
+}
+
+fn pop_tiff_job(guard: &mut ThumbQueueState) -> Option<ThumbJob> {
+    let page_index = guard.tiff_queue.pop_front()?;
+    let doc = guard.tiff_doc.clone()?;
+    guard.tiff_in_flight = true;
+    Some(ThumbJob::TiffPage {
+        generation: guard.tiff_generation,
+        doc,
+        page_index,
+    })
+}
+
+fn pop_file_job(guard: &mut ThumbQueueState) -> Option<ThumbJob> {
+    let path = guard.queue.pop_front()?;
+    guard.in_flight = true;
+    Some(ThumbJob::File {
+        generation: guard.generation,
+        path,
+    })
+}
+
+fn wait_for_next_job(shared: &Shared) -> Option<ThumbJob> {
+    let mut guard = shared.lock();
+    loop {
+        if guard.shutdown {
+            return None;
+        }
+        let next_job = if guard.prefer_tiff_next {
+            pop_tiff_job(&mut guard).or_else(|| pop_file_job(&mut guard))
+        } else {
+            pop_file_job(&mut guard).or_else(|| pop_tiff_job(&mut guard))
+        };
+        if let Some(job) = next_job {
+            guard.prefer_tiff_next = !guard.prefer_tiff_next;
+            return Some(job);
+        }
+        guard = shared
+            .wake
+            .wait(guard)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+fn worker_loop(shared: &Shared) {
+    while let Some(job) = wait_for_next_job(shared) {
+        match job {
+            ThumbJob::File { generation, path } => {
+                let rendered = render_image_thumb(&path);
+                let mut guard = shared.lock();
+                guard.in_flight = false;
+                if let Some(frame) = rendered
+                    && guard.generation == generation
+                {
+                    guard.ready.push_back(FileThumbReady { path, frame });
+                }
+            }
+            ThumbJob::TiffPage {
+                generation,
+                doc,
+                page_index,
+            } => {
+                let rendered = render_tiff_page_thumb(&doc, page_index);
+                let mut guard = shared.lock();
+                guard.tiff_in_flight = false;
+                if let Some(frame) = rendered
+                    && guard.tiff_generation == generation
+                {
+                    guard.tiff_ready.push_back(TiffPageThumbReady {
+                        generation,
+                        page_index,
+                        frame,
+                    });
+                }
+            }
         }
     }
 }
@@ -134,6 +223,12 @@ impl FileThumbWorker {
                 queue: VecDeque::new(),
                 seen: HashSet::new(),
                 ready: VecDeque::new(),
+                tiff_generation: 0,
+                tiff_in_flight: false,
+                tiff_doc: None,
+                tiff_queue: VecDeque::new(),
+                tiff_ready: VecDeque::new(),
+                prefer_tiff_next: false,
                 shutdown: false,
             }),
             wake: Condvar::new(),
@@ -170,15 +265,62 @@ impl FileThumbWorker {
         }
     }
 
+    pub fn reset_tiff_pages(&self) {
+        let mut guard = self.shared.lock();
+        guard.tiff_generation = guard.tiff_generation.saturating_add(1);
+        guard.tiff_doc = None;
+        guard.tiff_queue.clear();
+        guard.tiff_ready.clear();
+    }
+
+    pub fn clear_tiff_queue(&self) {
+        self.shared.lock().tiff_queue.clear();
+    }
+
+    pub fn enqueue_tiff_pages(
+        &self,
+        generation: u64,
+        doc: LazyTiffDocument,
+        page_order: &[usize],
+    ) {
+        let mut guard = self.shared.lock();
+        if guard.tiff_generation == generation
+            && guard.tiff_queue.len() == page_order.len()
+            && guard.tiff_queue.iter().eq(page_order.iter())
+        {
+            return;
+        }
+        if guard.tiff_generation != generation {
+            guard.tiff_ready.clear();
+        }
+        guard.tiff_generation = generation;
+        guard.tiff_doc = Some(doc);
+        guard.tiff_queue.clear();
+        guard.tiff_queue.extend(page_order.iter().copied());
+        if !guard.tiff_queue.is_empty() {
+            self.shared.wake.notify_one();
+        }
+    }
+
     #[must_use]
     pub fn has_pending_work(&self) -> bool {
         let guard = self.shared.lock();
-        guard.in_flight || !guard.queue.is_empty() || !guard.ready.is_empty()
+        guard.in_flight
+            || !guard.queue.is_empty()
+            || !guard.ready.is_empty()
+            || guard.tiff_in_flight
+            || !guard.tiff_queue.is_empty()
+            || !guard.tiff_ready.is_empty()
     }
 
     #[must_use]
     pub fn poll_ready(&self) -> Vec<FileThumbReady> {
         self.shared.lock().ready.drain(..).collect()
+    }
+
+    #[must_use]
+    pub fn poll_tiff_pages(&self) -> Vec<TiffPageThumbReady> {
+        self.shared.lock().tiff_ready.drain(..).collect()
     }
 }
 
@@ -188,6 +330,7 @@ impl Drop for FileThumbWorker {
             let mut guard = self.shared.lock();
             guard.shutdown = true;
             guard.queue.clear();
+            guard.tiff_queue.clear();
             self.shared.wake.notify_all();
         }
         if let Some(handle) = self.handle.take() {

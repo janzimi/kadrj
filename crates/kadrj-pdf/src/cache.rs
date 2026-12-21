@@ -10,13 +10,15 @@ use std::thread::{self, JoinHandle};
 use pdfium_render::prelude::Pdfium;
 
 use crate::document::{
-    MIN_RENDER_DIM, PdfDocumentInfo, PdfRgbaPage, collect_document_info, render_page_rgba,
+    MAX_REGION_DIM, MIN_RENDER_DIM, PdfDocumentInfo, PdfRgbaPage, collect_document_info,
+    render_page_region_rgba, render_page_rgba,
 };
 use crate::runtime::{
     PdfError, load_pdfium, map_open_error, panic_payload_message, read_pdf_bytes,
 };
 
 pub const WIDTH_BUCKET_STEP: u32 = 16;
+const REGION_UV_SCALE: f32 = 10_000.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PdfRenderKey {
@@ -45,6 +47,37 @@ impl PdfRenderKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PdfRegionKey {
+    pub page_index: usize,
+    pub region_q: [u16; 4],
+    pub out_width: u32,
+    pub out_height: u32,
+}
+
+impl PdfRegionKey {
+    #[must_use]
+    pub fn from_uv(page_index: usize, region_uv: [f32; 4], out_width: u32, out_height: u32) -> Self {
+        let quant = |v: f32| (v.clamp(0.0, 1.0) * REGION_UV_SCALE).round() as u16;
+        Self {
+            page_index,
+            region_q: [
+                quant(region_uv[0]),
+                quant(region_uv[1]),
+                quant(region_uv[2]),
+                quant(region_uv[3]),
+            ],
+            out_width: out_width.clamp(MIN_RENDER_DIM, MAX_REGION_DIM),
+            out_height: out_height.clamp(MIN_RENDER_DIM, MAX_REGION_DIM),
+        }
+    }
+
+    #[must_use]
+    pub fn region_uv(self) -> [f32; 4] {
+        self.region_q.map(|q| f32::from(q) / REGION_UV_SCALE)
+    }
+}
+
 #[must_use]
 pub fn bucket_render_width(width: u32) -> u32 {
     let clamped = width.max(MIN_RENDER_DIM);
@@ -65,6 +98,11 @@ pub enum PdfCacheEvent {
     PageReady {
         generation: u64,
         key: PdfRenderKey,
+        page: Arc<PdfRgbaPage>,
+    },
+    RegionReady {
+        generation: u64,
+        key: PdfRegionKey,
         page: Arc<PdfRgbaPage>,
     },
     PageFailed {
@@ -198,6 +236,8 @@ struct WorkerState {
     pending_open: Option<(u64, PathBuf)>,
     queue: VecDeque<(u64, PdfRenderKey)>,
     in_flight: Option<PdfRenderKey>,
+    region_queue: VecDeque<(u64, PdfRegionKey)>,
+    region_in_flight: Option<PdfRegionKey>,
     thumb_generation: u64,
     file_thumb_in_flight: bool,
     file_thumb_queue: VecDeque<(u64, PathBuf, u32)>,
@@ -225,6 +265,7 @@ enum IdleTask {
 
 enum SessionTask {
     RenderPage(PdfRenderKey),
+    RenderRegion(PdfRegionKey),
     FileThumb(u64, PathBuf, u32),
 }
 
@@ -256,6 +297,13 @@ fn next_session_task(shared: &Shared, active_gen: u64) -> Option<SessionTask> {
     loop {
         if guard.shutdown || guard.doc_generation != active_gen || guard.pending_open.is_some() {
             return None;
+        }
+        while let Some((job_gen, key)) = guard.region_queue.pop_front() {
+            if job_gen != active_gen {
+                continue;
+            }
+            guard.region_in_flight = Some(key);
+            return Some(SessionTask::RenderRegion(key));
         }
         while let Some((job_gen, key)) = guard.queue.pop_front() {
             if job_gen != active_gen || guard.cache.contains(&key) {
@@ -406,6 +454,30 @@ fn run_document_session(shared: &Shared, pdfium: &Pdfium, generation: u64, path:
                     }
                 }
             }
+            SessionTask::RenderRegion(key) => {
+                let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
+                    render_page_region_rgba(
+                        &document,
+                        key.page_index,
+                        key.region_uv(),
+                        key.out_width,
+                        key.out_height,
+                    )
+                }));
+
+                let mut guard = shared.lock_state();
+                guard.region_in_flight = None;
+                if guard.doc_generation != generation {
+                    break;
+                }
+                if let Ok(Ok(page)) = render_res {
+                    guard.events.push_back(PdfCacheEvent::RegionReady {
+                        generation,
+                        key,
+                        page: Arc::new(page),
+                    });
+                }
+            }
             SessionTask::FileThumb(thumb_gen, thumb_path, width) => {
                 render_external_file_thumb(shared, pdfium, thumb_gen, &thumb_path, width);
             }
@@ -457,6 +529,8 @@ impl PdfPageCache {
                 pending_open: None,
                 queue: VecDeque::new(),
                 in_flight: None,
+                region_queue: VecDeque::new(),
+                region_in_flight: None,
                 thumb_generation: 0,
                 file_thumb_in_flight: false,
                 file_thumb_queue: VecDeque::new(),
@@ -484,6 +558,7 @@ impl PdfPageCache {
         let generation = guard.doc_generation;
         guard.pending_open = Some((generation, path));
         guard.queue.clear();
+        guard.region_queue.clear();
         guard.cache.clear();
         self.shared.wake.notify_one();
         generation
@@ -494,6 +569,7 @@ impl PdfPageCache {
         guard.doc_generation = guard.doc_generation.saturating_add(1);
         guard.pending_open = None;
         guard.queue.clear();
+        guard.region_queue.clear();
         guard.cache.clear();
         self.shared.wake.notify_one();
     }
@@ -540,6 +616,22 @@ impl PdfPageCache {
         self.shared.wake.notify_one();
     }
 
+    pub fn request_regions(&self, generation: u64, regions: &[PdfRegionKey]) {
+        let mut guard = self.shared.lock_state();
+        if guard.doc_generation != generation {
+            return;
+        }
+        guard.region_queue.clear();
+        for &key in regions {
+            if guard.region_in_flight != Some(key) {
+                guard.region_queue.push_back((generation, key));
+            }
+        }
+        if !guard.region_queue.is_empty() {
+            self.shared.wake.notify_one();
+        }
+    }
+
     #[must_use]
     pub fn get_cached(&self, key: PdfRenderKey) -> Option<Arc<PdfRgbaPage>> {
         self.shared.lock_state().cache.get(&key)
@@ -556,8 +648,10 @@ impl PdfPageCache {
         guard.doc_opening
             || guard.pending_open.is_some()
             || guard.in_flight.is_some()
+            || guard.region_in_flight.is_some()
             || guard.file_thumb_in_flight
             || !guard.queue.is_empty()
+            || !guard.region_queue.is_empty()
             || !guard.file_thumb_queue.is_empty()
             || !guard.events.is_empty()
     }
@@ -574,6 +668,7 @@ impl Drop for PdfPageCache {
             let mut guard = self.shared.lock_state();
             guard.shutdown = true;
             guard.queue.clear();
+            guard.region_queue.clear();
             guard.file_thumb_queue.clear();
             self.shared.wake.notify_all();
         }
@@ -589,7 +684,7 @@ mod tests {
 
     use crate::document::PdfRgbaPage;
 
-    use super::{PdfMemoryCache, PdfRenderKey, bucket_render_width};
+    use super::{PdfMemoryCache, PdfRegionKey, PdfRenderKey, bucket_render_width};
 
     fn dummy_page(page_index: usize, bytes: usize) -> Arc<PdfRgbaPage> {
         Arc::new(PdfRgbaPage {
@@ -627,5 +722,14 @@ mod tests {
         assert!(cache.contains(&key2));
         assert!(cache.contains(&key0));
         assert!(!cache.contains(&key1));
+    }
+
+    #[test]
+    fn region_key_quantizes_and_clamps_uv_and_dimensions() {
+        let key = PdfRegionKey::from_uv(2, [-0.2, 0.25, 0.75, 1.5], 4, 9999);
+        assert_eq!(key.page_index, 2);
+        assert_eq!(key.out_width, 16);
+        assert_eq!(key.out_height, 2048);
+        assert_eq!(key.region_uv(), [0.0, 0.25, 0.75, 1.0]);
     }
 }

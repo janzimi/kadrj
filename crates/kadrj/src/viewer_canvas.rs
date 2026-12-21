@@ -136,6 +136,16 @@ pub struct CanvasInteraction {
     last_pointer_activity: Option<Instant>,
 }
 
+pub struct PdfDrawData<'a> {
+    pub layout: &'a PdfDocumentLayout,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub current_page: usize,
+    pub rendered_pages: &'a HashMap<usize, ImageHandle>,
+    pub thumb_pages: &'a HashMap<usize, ImageHandle>,
+    pub region_overlays: &'a HashMap<usize, (ImageHandle, [f32; 4])>,
+}
+
 pub enum CanvasContent<'a> {
     Empty,
     Image {
@@ -143,14 +153,7 @@ pub enum CanvasContent<'a> {
         overlay: Option<(&'a ImageHandle, [f32; 4])>,
         fit: FitResult,
     },
-    Pdf {
-        layout: &'a PdfDocumentLayout,
-        scroll_x: f32,
-        scroll_y: f32,
-        current_page: usize,
-        rendered_pages: &'a HashMap<usize, ImageHandle>,
-        thumb_pages: &'a HashMap<usize, ImageHandle>,
-    },
+    Pdf(PdfDrawData<'a>),
 }
 
 pub struct ViewerCanvas<'a, Message> {
@@ -260,9 +263,6 @@ fn draw_image_content(
             frame.draw_image(ov_rect, CanvasImage::new(ov_handle.clone()));
             return;
         }
-        frame.draw_image(dest, CanvasImage::new(handle.clone()));
-        frame.draw_image(ov_rect, CanvasImage::new(ov_handle.clone()));
-        return;
     }
     frame.draw_image(dest, CanvasImage::new(handle.clone()));
 }
@@ -291,20 +291,16 @@ fn draw_pdf_content(
     frame: &mut Frame,
     bounds: Size,
     ui: &UiTheme,
-    layout: &PdfDocumentLayout,
-    scroll: (f32, f32),
-    current_page: usize,
-    pages: (&HashMap<usize, ImageHandle>, &HashMap<usize, ImageHandle>),
+    pdf: &PdfDrawData<'_>,
 ) {
-    let (rendered_pages, thumb_pages) = pages;
-    let (origin_x, origin_y) = pdf_layout_origin(layout, bounds, scroll);
+    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
 
     let shadow_color = Color::from_rgba(0.0, 0.0, 0.0, 0.28);
     let accent = ui.palette.accent.to_iced();
     let placeholder_bg = ui.palette.surface_sunken.to_iced();
-    let total_layout_pages: usize = layout.rows.iter().map(|r| r.pages.len()).sum();
+    let total_layout_pages: usize = pdf.layout.rows.iter().map(|r| r.pages.len()).sum();
 
-    for row in &layout.rows {
+    for row in &pdf.layout.rows {
         let row_y = origin_y + row.top;
         if row_y + row.height < -40.0 || row_y > bounds.height + 40.0 {
             continue;
@@ -322,16 +318,28 @@ fn draw_pdf_content(
                 shadow_color,
             );
 
-            if let Some(handle) = rendered_pages
+            if let Some(handle) = pdf
+                .rendered_pages
                 .get(&page.page_index)
-                .or_else(|| thumb_pages.get(&page.page_index))
+                .or_else(|| pdf.thumb_pages.get(&page.page_index))
             {
                 frame.draw_image(rect, CanvasImage::new(handle.clone()));
             } else {
                 frame.fill_rectangle(rect.position(), rect.size(), placeholder_bg);
             }
 
-            if page.page_index == current_page && total_layout_pages > 1 {
+            if let Some((ov_handle, [uv_left, uv_top, uv_right, uv_bottom])) =
+                pdf.region_overlays.get(&page.page_index)
+            {
+                let ov_x = px + uv_left * pw;
+                let ov_y = py + uv_top * ph;
+                let ov_w = ((uv_right - uv_left) * pw).max(1.0);
+                let ov_h = ((uv_bottom - uv_top) * ph).max(1.0);
+                let ov_rect = Rectangle::new(Point::new(ov_x, ov_y), Size::new(ov_w, ov_h));
+                frame.draw_image(ov_rect, CanvasImage::new(ov_handle.clone()));
+            }
+
+            if page.page_index == pdf.current_page && total_layout_pages > 1 {
                 let outline = CanvasPath::rectangle(
                     Point::new(px - 2.0, py - 2.0),
                     Size::new(pw + 4.0, ph + 4.0),
@@ -527,23 +535,8 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             } => {
                 draw_image_content(&mut frame, bounds.size(), handle, *overlay, *fit);
             }
-            CanvasContent::Pdf {
-                layout,
-                scroll_x,
-                scroll_y,
-                current_page,
-                rendered_pages,
-                thumb_pages,
-            } => {
-                draw_pdf_content(
-                    &mut frame,
-                    bounds.size(),
-                    &self.ui,
-                    layout,
-                    (*scroll_x, *scroll_y),
-                    *current_page,
-                    (rendered_pages, thumb_pages),
-                );
+            CanvasContent::Pdf(pdf) => {
+                draw_pdf_content(&mut frame, bounds.size(), &self.ui, pdf);
             }
         }
 

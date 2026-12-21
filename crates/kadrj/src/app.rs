@@ -9,15 +9,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::image::Handle as ImageHandle;
-use iced::widget::{Canvas, Row, Space, column, container, stack, text};
+use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
+use iced::widget::scrollable::{AbsoluteOffset, Viewport as ScrollViewport};
+use iced::widget::{Canvas, Row, Space, column, container, operation, stack, text};
 use iced::{
     Background, Border, Element, Event, Length, Padding, Point, Size, Subscription, Task, Theme,
     keyboard, time, window,
 };
 use kadrj_pdf::{
-    DEFAULT_THUMB_WIDTH, PdfCacheEvent, PdfDocumentInfo, PdfDocumentLayout, PdfPageCache,
-    PdfPageMetric, PdfRenderKey, WIDTH_BUCKET_STEP, build_layout, spread_step_target,
+    DEFAULT_THUMB_WIDTH, MAX_REGION_DIM, PdfCacheEvent, PdfDocumentInfo, PdfDocumentLayout,
+    PdfPageCache, PdfPageMetric, PdfRegionKey, PdfRenderKey, WIDTH_BUCKET_STEP, build_layout,
+    spread_step_target,
 };
 use kadrj_platform::{
     ActionPlacement, BottomBarStyle, ClipboardRgba, ConfigStore, DarkVariant, DisplayBackend,
@@ -46,11 +48,13 @@ use rust_i18n::t;
 use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_capsule};
 use crate::input::{map_modifiers, map_physical_key};
 use crate::overlays::{view_active_popover, view_floating_toolbar, view_matrix_modal};
-use crate::sidebars::{view_left_filmstrip, view_properties_panel};
-use crate::thumb_worker::FileThumbWorker;
+use crate::sidebars::{
+    filmstrip_item_span, filmstrip_scroll_id, view_left_filmstrip, view_properties_panel,
+};
+use crate::thumb_worker::{FileThumbWorker, MAX_FILE_THUMB_SIDE, downscale_rgba};
 use crate::top_bar::{top_bar_chrome_metrics, view_top_bar};
 use crate::viewer_canvas::{
-    CanvasContent, CanvasEvent, PDF_VIEWPORT_PADDING, ViewTransform, ViewerCanvas,
+    CanvasContent, CanvasEvent, PDF_VIEWPORT_PADDING, PdfDrawData, ViewTransform, ViewerCanvas,
     pdf_layout_origin, transform_rgba_frame,
 };
 
@@ -59,11 +63,17 @@ const ACTIVE_POLL_MS: u64 = 33;
 const IDLE_WATCHER_POLL_MS: u64 = 500;
 const PDF_ZOOM_DEBOUNCE_MS: u64 = 180;
 const PDF_INTERACTIVE_MAX_SIDE: u32 = 1920;
+const PDF_REGION_DEBOUNCE_MS: u64 = 90;
+const PDF_REGION_SUPERSAMPLE: f32 = 1.5;
+const PDF_REGION_OVERSCAN_PX: f32 = 96.0;
 const PDF_WHEEL_LINE_PX: f32 = 120.0;
 const PDF_KEY_SCROLL_PX: f32 = 120.0;
 const PDF_TOUCHPAD_GAIN: f32 = if cfg!(target_os = "linux") { 3.0 } else { 1.0 };
 const SVG_RERENDER_DEBOUNCE_MS: u64 = 60;
 const SVG_SUPERSAMPLE: f32 = 1.5;
+const SVG_OVERSCAN_PX: f32 = 96.0;
+const TIFF_THUMB_WINDOW_RADIUS: usize = 5;
+const TIFF_THUMB_MAX_BATCH: usize = 14;
 const WHEEL_PAGE_ACCUM_RESET_MS: u64 = 350;
 const PDF_RESERVED: ReservedSpace = ReservedSpace::new(20.0, 20.0, 20.0, 20.0);
 const FULLSCREEN_HIDE_SECS: u64 = 2;
@@ -136,6 +146,7 @@ pub enum Message {
     WindowClose,
     DismissToast,
     OpenSettingsPlaceholder,
+    FilmstripScrolled(ScrollViewport),
     TiffPageDecoded {
         generation: u64,
         page_index: usize,
@@ -145,6 +156,24 @@ pub enum Message {
         generation: u64,
         region_uv: [f32; 4],
         frame: Result<RgbaFrame, String>,
+    },
+    SvgOverlayAllocated {
+        generation: u64,
+        region_uv: [f32; 4],
+        handle: ImageHandle,
+        allocation: Option<Allocation>,
+    },
+    PdfPageAllocated {
+        generation: u64,
+        key: PdfRenderKey,
+        handle: ImageHandle,
+        allocation: Option<Allocation>,
+    },
+    PdfRegionAllocated {
+        generation: u64,
+        key: PdfRegionKey,
+        handle: ImageHandle,
+        allocation: Option<Allocation>,
     },
     PropertiesLoaded {
         generation: u64,
@@ -161,6 +190,12 @@ struct ActiveToast {
     title: String,
     body: Option<String>,
     created_at: Instant,
+}
+
+pub(crate) struct SvgOverlay {
+    pub(crate) handle: ImageHandle,
+    pub(crate) region_uv: [f32; 4],
+    _allocation: Option<Allocation>,
 }
 
 pub struct KadrjApp {
@@ -183,6 +218,7 @@ pub struct KadrjApp {
     pub(crate) file_thumb_worker: FileThumbWorker,
     pub(crate) file_thumb_generation: u64,
     pub(crate) file_thumbs: HashMap<PathBuf, ImageHandle>,
+    pub(crate) tiff_thumbs: HashMap<usize, ImageHandle>,
 
     pub(crate) active_path: Option<PathBuf>,
     pub(crate) active_media: Option<Arc<DecodedMedia>>,
@@ -200,7 +236,7 @@ pub struct KadrjApp {
     pub(crate) anim_frame_index: usize,
     pub(crate) anim_paused: bool,
     pub(crate) anim_last_step: Instant,
-    pub(crate) svg_overlay: Option<(ImageHandle, [f32; 4])>,
+    pub(crate) svg_overlay: Option<SvgOverlay>,
     pub(crate) svg_last_region: Option<([i32; 4], u32, u32)>,
     pub(crate) svg_debounce: Option<Instant>,
 
@@ -208,10 +244,17 @@ pub struct KadrjApp {
     pub(crate) pdf_info: Option<PdfDocumentInfo>,
     pub(crate) pdf_layout: Option<PdfDocumentLayout>,
     pub(crate) pdf_rendered: HashMap<usize, ImageHandle>,
+    pub(crate) pdf_rendered_allocs: HashMap<usize, Allocation>,
     pub(crate) pdf_rendered_widths: HashMap<usize, u32>,
+    pub(crate) pdf_allocating: HashSet<PdfRenderKey>,
+    pub(crate) pdf_regions: HashMap<usize, (ImageHandle, [f32; 4])>,
+    pub(crate) pdf_region_allocs: HashMap<usize, Allocation>,
+    pub(crate) pdf_last_region_request: Vec<PdfRegionKey>,
+    pub(crate) pdf_region_allocating: HashSet<PdfRegionKey>,
     pub(crate) pdf_thumbs: HashMap<usize, ImageHandle>,
     pub(crate) pdf_last_request: Vec<PdfRenderKey>,
     pub(crate) pdf_zoom_debounce: Option<Instant>,
+    pub(crate) pdf_region_debounce: Option<Instant>,
     pub(crate) pdf_wheel_accum: (f32, Instant),
     pub(crate) pdf_scroll_x: f32,
     pub(crate) pdf_scroll_y: f32,
@@ -239,6 +282,8 @@ pub struct KadrjApp {
     pub(crate) props_details_open: bool,
     pub(crate) filmstrip_visible: bool,
     pub(crate) filmstrip_tab: FilmstripTab,
+    pub(crate) filmstrip_scroll_state: Option<(f32, f32)>,
+    pub(crate) filmstrip_last_revealed: Option<(bool, usize)>,
     pub(crate) page_input_value: String,
     pub(crate) last_canvas_window_cursor: Option<Point>,
     pub(crate) context_menu_pos: Option<Point>,
@@ -294,6 +339,7 @@ impl KadrjApp {
             file_thumb_worker: FileThumbWorker::spawn(),
             file_thumb_generation: 0,
             file_thumbs: HashMap::new(),
+            tiff_thumbs: HashMap::new(),
             active_path: None,
             active_media: None,
             active_handle: None,
@@ -316,10 +362,17 @@ impl KadrjApp {
             pdf_info: None,
             pdf_layout: None,
             pdf_rendered: HashMap::new(),
+            pdf_rendered_allocs: HashMap::new(),
             pdf_rendered_widths: HashMap::new(),
+            pdf_allocating: HashSet::new(),
+            pdf_regions: HashMap::new(),
+            pdf_region_allocs: HashMap::new(),
+            pdf_last_region_request: Vec::new(),
+            pdf_region_allocating: HashSet::new(),
             pdf_thumbs: HashMap::new(),
             pdf_last_request: Vec::new(),
             pdf_zoom_debounce: None,
+            pdf_region_debounce: None,
             pdf_wheel_accum: (0.0, now),
             pdf_scroll_x: 0.0,
             pdf_scroll_y: 0.0,
@@ -347,6 +400,8 @@ impl KadrjApp {
             props_details_open: false,
             filmstrip_visible: initial_filmstrip,
             filmstrip_tab: FilmstripTab::Files,
+            filmstrip_scroll_state: None,
+            filmstrip_last_revealed: None,
             page_input_value: "1".to_string(),
             last_canvas_window_cursor: None,
             context_menu_pos: None,
@@ -420,6 +475,7 @@ impl KadrjApp {
             || self.catalog_rx.is_some()
             || self.fm_sort_rx.is_some()
             || self.pdf_zoom_debounce.is_some()
+            || self.pdf_region_debounce.is_some()
             || self.svg_debounce.is_some()
             || self.osd_message.is_some()
             || self.toast.is_some()
@@ -675,6 +731,121 @@ impl KadrjApp {
         self.sync_page_input();
     }
 
+    fn ensure_filmstrip_item_visible(&mut self, force: bool) -> Task<Message> {
+        if !self.filmstrip_visible {
+            return Task::none();
+        }
+        let is_pages = self.is_multipage_active() && self.filmstrip_tab == FilmstripTab::Pages;
+        let Some(index) = (if is_pages {
+            Some(self.current_page)
+        } else {
+            self.catalog.current_index()
+        }) else {
+            return Task::none();
+        };
+        if !force && self.filmstrip_last_revealed == Some((is_pages, index)) {
+            return Task::none();
+        }
+        self.filmstrip_last_revealed = Some((is_pages, index));
+
+        let ui = self.ui_theme();
+        let (item_top, item_bottom) = filmstrip_item_span(&ui, is_pages, index);
+        let target_y = if let Some((cur_y, vp_h)) = self.filmstrip_scroll_state
+            && vp_h > 1.0
+        {
+            if item_top >= cur_y + 4.0 && item_bottom <= cur_y + vp_h - 4.0 {
+                return Task::none();
+            }
+            if item_top < cur_y + 4.0 {
+                (item_top - 8.0).max(0.0)
+            } else {
+                (item_bottom - vp_h + 8.0).max(0.0)
+            }
+        } else {
+            let est_h = (self.viewport_size.height as f32 - 68.0).max(120.0);
+            (item_top - est_h * 0.35).max(0.0)
+        };
+
+        if let Some((_, vp_h)) = self.filmstrip_scroll_state {
+            self.filmstrip_scroll_state = Some((target_y, vp_h));
+        }
+        let offset = AbsoluteOffset { x: Some(0.0), y: Some(target_y) };
+        operation::scroll_to(filmstrip_scroll_id(), offset)
+    }
+
+    fn insert_tiff_thumb_from_frame(&mut self, page_index: usize, frame: &RgbaFrame) {
+        let thumb = downscale_rgba(frame, MAX_FILE_THUMB_SIDE);
+        self.tiff_thumbs.insert(
+            page_index,
+            ImageHandle::from_rgba(thumb.width, thumb.height, thumb.pixels),
+        );
+    }
+
+    fn sync_tiff_page_thumbs(&mut self) {
+        if !self.filmstrip_visible || self.filmstrip_tab != FilmstripTab::Pages {
+            self.file_thumb_worker.clear_tiff_queue();
+            return;
+        }
+        let Some(media) = &self.active_media else {
+            return;
+        };
+        let DecodedMedia::MultiPageTiff(doc) = media.as_ref() else {
+            return;
+        };
+        let page_count = doc.page_count();
+        if page_count <= 1 {
+            return;
+        }
+        let last_idx = page_count - 1;
+        let (range_start, range_end, anchor) = if let Some((scroll_y, vp_h)) =
+            self.filmstrip_scroll_state
+            && vp_h > 1.0
+        {
+            let ui = self.ui_theme();
+            let (first_top, _) = filmstrip_item_span(&ui, true, 0);
+            let (second_top, _) = filmstrip_item_span(&ui, true, 1);
+            let stride = (second_top - first_top).max(1.0);
+            let first_vis = ((scroll_y - first_top).max(0.0) / stride).floor() as usize;
+            let last_vis = (((scroll_y + vp_h - first_top).max(0.0) / stride).ceil() as usize)
+                .min(last_idx);
+            let center = usize::midpoint(first_vis, last_vis);
+            (first_vis.saturating_sub(2), (last_vis + 2).min(last_idx), center)
+        } else {
+            (
+                self.current_page.saturating_sub(TIFF_THUMB_WINDOW_RADIUS),
+                (self.current_page + TIFF_THUMB_WINDOW_RADIUS).min(last_idx),
+                self.current_page,
+            )
+        };
+        let mut order: Vec<usize> = (range_start..=range_end)
+            .filter(|idx| !self.tiff_thumbs.contains_key(idx))
+            .collect();
+        order.sort_by_key(|&idx| idx.abs_diff(anchor));
+        order.truncate(TIFF_THUMB_MAX_BATCH);
+        if order.is_empty() {
+            self.file_thumb_worker.clear_tiff_queue();
+        } else {
+            self.file_thumb_worker
+                .enqueue_tiff_pages(self.media_generation, doc.clone(), &order);
+        }
+    }
+
+    fn clear_pdf_buffers(&mut self) {
+        self.pdf_info = None;
+        self.pdf_layout = None;
+        self.pdf_rendered.clear();
+        self.pdf_rendered_allocs.clear();
+        self.pdf_rendered_widths.clear();
+        self.pdf_allocating.clear();
+        self.pdf_regions.clear();
+        self.pdf_region_allocs.clear();
+        self.pdf_last_region_request.clear();
+        self.pdf_region_allocating.clear();
+        self.pdf_thumbs.clear();
+        self.pdf_last_request.clear();
+        self.pdf_region_debounce = None;
+    }
+
     fn begin_load_file(&mut self, path: PathBuf, target_page: TargetPage) -> Task<Message> {
         self.media_generation = self.media_generation.saturating_add(1);
         let generation = self.media_generation;
@@ -690,6 +861,9 @@ impl KadrjApp {
         self.svg_overlay = None;
         self.svg_last_region = None;
         self.svg_debounce = None;
+        self.tiff_thumbs.clear();
+        self.file_thumb_worker.reset_tiff_pages();
+        self.filmstrip_last_revealed = None;
         self.pdf_zoom_debounce = None;
         self.pdf_scroll_x = 0.0;
         self.pdf_scroll_y = 0.0;
@@ -705,12 +879,7 @@ impl KadrjApp {
             self.active_handle = None;
             self.source_rgba = None;
             self.active_rgba = None;
-            self.pdf_info = None;
-            self.pdf_layout = None;
-            self.pdf_rendered.clear();
-            self.pdf_rendered_widths.clear();
-            self.pdf_thumbs.clear();
-            self.pdf_last_request.clear();
+            self.clear_pdf_buffers();
             self.filmstrip_tab = FilmstripTab::Pages;
             self.is_loading = true;
             self.pdf_generation = self.pdf_cache.open_document(path);
@@ -718,12 +887,7 @@ impl KadrjApp {
         }
 
         self.pdf_cache.close_document();
-        self.pdf_info = None;
-        self.pdf_layout = None;
-        self.pdf_rendered.clear();
-        self.pdf_rendered_widths.clear();
-        self.pdf_thumbs.clear();
-        self.pdf_last_request.clear();
+        self.clear_pdf_buffers();
 
         if let Some(cached) = self.preloader.get_cached(&path) {
             let page_task = self.activate_decoded_media(&cached, target_page);
@@ -745,7 +909,8 @@ impl KadrjApp {
             self.preloader
                 .set_focus(0, std::slice::from_ref(&path), false);
         }
-        props_task
+        let scroll_task = self.ensure_filmstrip_item_visible(true);
+        Task::batch([props_task, scroll_task])
     }
 
     fn refocus_preloader(&mut self) {
@@ -848,15 +1013,20 @@ impl KadrjApp {
         self.fitter.set_content_size(dim_w, dim_h);
         self.active_media = Some(Arc::clone(media));
 
-        if page_idx > 0
-            && let DecodedMedia::MultiPageTiff(doc) = media.as_ref()
-        {
-            return self.request_tiff_page(doc.clone(), page_idx);
+        let mut tasks = vec![self.ensure_filmstrip_item_visible(true)];
+        if let DecodedMedia::MultiPageTiff(doc) = media.as_ref() {
+            let doc_clone = doc.clone();
+            if doc_clone.page_count() > 1 {
+                self.insert_tiff_thumb_from_frame(0, doc_clone.first_page());
+                self.sync_tiff_page_thumbs();
+            }
+            if page_idx > 0 {
+                tasks.push(self.request_tiff_page(doc_clone, page_idx));
+            }
+        } else if matches!(media.as_ref(), DecodedMedia::VectorSvg(_)) {
+            tasks.push(self.maybe_rerender_svg());
         }
-        if matches!(media.as_ref(), DecodedMedia::VectorSvg(_)) {
-            return self.maybe_rerender_svg();
-        }
-        Task::none()
+        Task::batch(tasks)
     }
 
     fn request_tiff_page(
@@ -910,10 +1080,10 @@ impl KadrjApp {
         let dest_x = (vp_w - dest_w) * 0.5 + fit.pan_x as f32;
         let dest_y = (vp_h - dest_h) * 0.5 + fit.pan_y as f32;
 
-        let left = dest_x.max(0.0);
-        let top = dest_y.max(0.0);
-        let right = (dest_x + dest_w).min(vp_w);
-        let bottom = (dest_y + dest_h).min(vp_h);
+        let left = (dest_x.max(-SVG_OVERSCAN_PX)).max(dest_x);
+        let top = (dest_y.max(-SVG_OVERSCAN_PX)).max(dest_y);
+        let right = (dest_x + dest_w).min(vp_w + SVG_OVERSCAN_PX);
+        let bottom = (dest_y + dest_h).min(vp_h + SVG_OVERSCAN_PX);
         if right <= left || bottom <= top {
             return Task::none();
         }
@@ -1009,12 +1179,17 @@ impl KadrjApp {
         self.pdf_layout = Some(layout);
     }
 
-    fn refresh_pdf_view_mode(&mut self) {
+    fn refresh_pdf_view_mode(&mut self) -> Task<Message> {
         self.persist();
         self.sync_pdf_fitter_for_mode();
         self.pdf_scroll_x = 0.0;
         self.pdf_scroll_y = 0.0;
         self.pdf_zoom_debounce = None;
+        self.pdf_region_debounce = None;
+        self.pdf_regions.clear();
+        self.pdf_region_allocs.clear();
+        self.pdf_last_region_request.clear();
+        self.pdf_region_allocating.clear();
         self.rebuild_pdf_layout_only();
         if let Some(top) = self
             .pdf_layout
@@ -1024,7 +1199,9 @@ impl KadrjApp {
             self.pdf_scroll_y = top;
         }
         self.clamp_pdf_scroll();
-        self.sync_pdf_visible_pages(true);
+        let pages_task = self.sync_pdf_visible_pages(true);
+        self.sync_pdf_highres_regions();
+        pages_task
     }
 
     fn find_pdf_anchor(&self, cursor: Point) -> Option<(usize, f32, f32)> {
@@ -1070,7 +1247,7 @@ impl KadrjApp {
         cursor: Option<Point>,
         immediate_render: bool,
         update_fitter: impl FnOnce(&mut ImageFitter, ViewportSize, ReservedSpace),
-    ) {
+    ) -> Task<Message> {
         let focus_pt = cursor.unwrap_or_else(|| {
             Point::new(
                 (self.viewport_size.width as f32) * 0.5,
@@ -1097,10 +1274,14 @@ impl KadrjApp {
 
         if immediate_render {
             self.pdf_zoom_debounce = None;
-            self.sync_pdf_visible_pages(false);
+            self.pdf_region_debounce = None;
+            let pages_task = self.sync_pdf_visible_pages(false);
+            self.sync_pdf_highres_regions();
+            pages_task
         } else {
             self.pdf_zoom_debounce =
                 Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
+            Task::none()
         }
     }
 
@@ -1118,7 +1299,38 @@ impl KadrjApp {
         PdfRenderKey::page(metric.index, quantized)
     }
 
-    fn push_pdf_page_request(&mut self, idx: usize, zoom: f32, keys: &mut Vec<PdfRenderKey>) {
+    fn schedule_pdf_page_upload(
+        &mut self,
+        key: PdfRenderKey,
+        page: &kadrj_pdf::PdfRgbaPage,
+        tasks: &mut Vec<Task<Message>>,
+    ) {
+        if self.pdf_rendered_widths.get(&key.page_index) == Some(&key.width_bucket) {
+            return;
+        }
+        if !self.pdf_allocating.insert(key) {
+            return;
+        }
+        let handle = ImageHandle::from_rgba(page.width, page.height, page.pixels.clone());
+        let alloc_handle = handle.clone();
+        let generation = self.pdf_generation;
+        tasks.push(
+            allocate_image(alloc_handle).map(move |res| Message::PdfPageAllocated {
+                generation,
+                key,
+                handle: handle.clone(),
+                allocation: res.ok(),
+            }),
+        );
+    }
+
+    fn push_pdf_page_request(
+        &mut self,
+        idx: usize,
+        zoom: f32,
+        keys: &mut Vec<PdfRenderKey>,
+        tasks: &mut Vec<Task<Message>>,
+    ) {
         let Some(metric) = self
             .pdf_info
             .as_ref()
@@ -1129,11 +1341,7 @@ impl KadrjApp {
         let key = Self::pdf_page_render_key(metric, zoom);
         let already_current = self.pdf_rendered_widths.get(&idx) == Some(&key.width_bucket);
         if !already_current && let Some(cached) = self.pdf_cache.get_cached(key) {
-            self.pdf_rendered.insert(
-                idx,
-                ImageHandle::from_rgba(cached.width, cached.height, cached.pixels.clone()),
-            );
-            self.pdf_rendered_widths.insert(idx, key.width_bucket);
+            self.schedule_pdf_page_upload(key, &cached, tasks);
         }
         if !keys.contains(&key) {
             keys.push(key);
@@ -1169,7 +1377,11 @@ impl KadrjApp {
         }
     }
 
-    fn collect_pdf_render_requests(&mut self, zoom: f32) -> (Vec<PdfRenderKey>, HashSet<usize>) {
+    fn collect_pdf_render_requests(
+        &mut self,
+        zoom: f32,
+        tasks: &mut Vec<Task<Message>>,
+    ) -> (Vec<PdfRenderKey>, HashSet<usize>) {
         let (Some(page_count), Some(layout)) = (
             self.pdf_info.as_ref().map(|info| info.page_count),
             self.pdf_layout.as_ref(),
@@ -1200,7 +1412,7 @@ impl KadrjApp {
         // 1. Immediately visible pages at full interactive clarity.
         for idx in visible_now {
             keep_pages.insert(idx);
-            self.push_pdf_page_request(idx, zoom, &mut keys);
+            self.push_pdf_page_request(idx, zoom, &mut keys, tasks);
         }
 
         // 2. Fast low-res fallback previews for nearby pages so rapid flips never flash blank.
@@ -1209,7 +1421,7 @@ impl KadrjApp {
         // 3. Overscan & neighboring pages at full clarity.
         for idx in prefetch {
             keep_pages.insert(idx);
-            self.push_pdf_page_request(idx, zoom, &mut keys);
+            self.push_pdf_page_request(idx, zoom, &mut keys, tasks);
         }
 
         // 4. Remaining sidebar thumbnails in background.
@@ -1220,18 +1432,21 @@ impl KadrjApp {
         (keys, keep_pages)
     }
 
-    fn sync_pdf_visible_pages(&mut self, force_request: bool) {
+    fn sync_pdf_visible_pages(&mut self, force_request: bool) -> Task<Message> {
         if self.pdf_info.is_none() || self.pdf_layout.is_none() {
-            return;
+            return Task::none();
         }
         let zoom = self
             .fitter
             .effective_scale(self.viewport_size, PDF_RESERVED) as f32;
-        let (keys, keep_pages) = self.collect_pdf_render_requests(zoom);
+        let mut tasks = Vec::new();
+        let (keys, keep_pages) = self.collect_pdf_render_requests(zoom, &mut tasks);
 
         let cur = self.current_page;
         self.pdf_rendered
             .retain(|idx, _| keep_pages.contains(idx) || idx.abs_diff(cur) <= 20);
+        self.pdf_rendered_allocs
+            .retain(|idx, _| self.pdf_rendered.contains_key(idx));
         self.pdf_rendered_widths
             .retain(|idx, _| self.pdf_rendered.contains_key(idx));
 
@@ -1239,12 +1454,93 @@ impl KadrjApp {
             self.pdf_last_request.clone_from(&keys);
             self.pdf_cache.request_pages(self.pdf_generation, &keys);
         }
+        Task::batch(tasks)
     }
 
-    fn rebuild_pdf_layout_and_request(&mut self) {
+    fn sync_pdf_highres_regions(&mut self) {
+        let Some(layout) = &self.pdf_layout else {
+            return;
+        };
+        let vp_w = self.viewport_size.width as f32;
+        let vp_h = self.viewport_size.height as f32;
+        if vp_w < 2.0 || vp_h < 2.0 {
+            return;
+        }
+        let bounds = Size::new(vp_w, vp_h);
+        let (origin_x, origin_y) = pdf_layout_origin(layout, bounds, (self.pdf_scroll_x, self.pdf_scroll_y));
+        let base_threshold = (PDF_INTERACTIVE_MAX_SIDE as f32) * 1.05;
+
+        let mut regions = Vec::new();
+        let mut active_region_pages = HashSet::new();
+        for row in &layout.rows {
+            let row_y = origin_y + row.top;
+            if row_y + row.height < -PDF_REGION_OVERSCAN_PX || row_y > vp_h + PDF_REGION_OVERSCAN_PX {
+                continue;
+            }
+            for page in &row.pages {
+                let page_x = origin_x + page.left;
+                let page_y = origin_y + page.top;
+                let page_w = page.width.max(1.0);
+                let page_h = page.height.max(1.0);
+                let max_needed_side = page_w.max(page_h) * PDF_REGION_SUPERSAMPLE;
+                if max_needed_side <= base_threshold {
+                    continue;
+                }
+                let rect_left = page_x.max(-PDF_REGION_OVERSCAN_PX);
+                let rect_top = page_y.max(-PDF_REGION_OVERSCAN_PX);
+                let rect_right = (page_x + page_w).min(vp_w + PDF_REGION_OVERSCAN_PX);
+                let rect_bottom = (page_y + page_h).min(vp_h + PDF_REGION_OVERSCAN_PX);
+                if rect_right <= rect_left + 1.0 || rect_bottom <= rect_top + 1.0 {
+                    continue;
+                }
+                let region_uv = [
+                    ((rect_left - page_x) / page_w).clamp(0.0, 1.0),
+                    ((rect_top - page_y) / page_h).clamp(0.0, 1.0),
+                    ((rect_right - page_x) / page_w).clamp(0.0, 1.0),
+                    ((rect_bottom - page_y) / page_h).clamp(0.0, 1.0),
+                ];
+                let raw_w = ((rect_right - rect_left) * PDF_REGION_SUPERSAMPLE).round().max(16.0);
+                let raw_h = ((rect_bottom - rect_top) * PDF_REGION_SUPERSAMPLE).round().max(16.0);
+                let cap = (MAX_REGION_DIM as f32 / raw_w).min(MAX_REGION_DIM as f32 / raw_h).min(1.0);
+                let out_w = ((raw_w * cap).round() as u32).max(16);
+                let out_h = ((raw_h * cap).round() as u32).max(16);
+                active_region_pages.insert(page.page_index);
+                regions.push(PdfRegionKey::from_uv(page.page_index, region_uv, out_w, out_h));
+            }
+        }
+
+        self.pdf_regions.retain(|idx, _| active_region_pages.contains(idx));
+        self.pdf_region_allocs.retain(|idx, _| self.pdf_regions.contains_key(idx));
+        if regions != self.pdf_last_region_request {
+            self.pdf_last_region_request.clone_from(&regions);
+            self.pdf_cache.request_regions(self.pdf_generation, &regions);
+        }
+    }
+
+    fn schedule_pdf_region_debounce(&mut self) {
+        let needs_highres = self.pdf_layout.as_ref().is_some_and(|layout| {
+            let threshold = (PDF_INTERACTIVE_MAX_SIDE as f32) * 1.05;
+            layout
+                .rows
+                .iter()
+                .flat_map(|row| row.pages.iter())
+                .any(|p| p.width.max(p.height) * PDF_REGION_SUPERSAMPLE > threshold)
+        });
+        if needs_highres {
+            self.pdf_region_debounce =
+                Some(Instant::now() + Duration::from_millis(PDF_REGION_DEBOUNCE_MS));
+        } else {
+            self.pdf_region_debounce = None;
+            self.sync_pdf_highres_regions();
+        }
+    }
+
+    fn rebuild_pdf_layout_and_request(&mut self) -> Task<Message> {
         self.rebuild_pdf_layout_only();
         self.clamp_pdf_scroll();
-        self.sync_pdf_visible_pages(false);
+        let pages_task = self.sync_pdf_visible_pages(false);
+        self.sync_pdf_highres_regions();
+        pages_task
     }
 
     fn step_navigation(&mut self, delta: isize, files_only: bool) -> Task<Message> {
@@ -1312,6 +1608,7 @@ impl KadrjApp {
         }
         self.current_page = page_index;
         self.sync_page_input();
+        let scroll_task = self.ensure_filmstrip_item_visible(false);
 
         if self.is_pdf_active() {
             let is_continuous = matches!(
@@ -1327,21 +1624,27 @@ impl KadrjApp {
                     self.pdf_scroll_y = top;
                 }
                 self.clamp_pdf_scroll();
-                self.sync_pdf_visible_pages(false);
-            } else {
-                self.pdf_scroll_x = 0.0;
-                self.pdf_scroll_y = 0.0;
-                self.rebuild_pdf_layout_and_request();
+                let pdf_task = self.sync_pdf_visible_pages(false);
+                self.schedule_pdf_region_debounce();
+                return Task::batch([scroll_task, pdf_task]);
             }
-            return Task::none();
+            self.pdf_scroll_x = 0.0;
+            self.pdf_scroll_y = 0.0;
+            let pdf_task = self.rebuild_pdf_layout_and_request();
+            return Task::batch([scroll_task, pdf_task]);
         }
 
         if let Some(media) = &self.active_media
             && let DecodedMedia::MultiPageTiff(doc) = media.as_ref()
         {
-            return self.request_tiff_page(doc.clone(), page_index);
+            let doc_clone = doc.clone();
+            self.sync_tiff_page_thumbs();
+            return Task::batch([
+                scroll_task,
+                self.request_tiff_page(doc_clone, page_index),
+            ]);
         }
-        Task::none()
+        scroll_task
     }
 
     fn enqueue_folder_thumbs(&mut self) {
@@ -1383,6 +1686,7 @@ impl KadrjApp {
             } else {
                 self.refocus_preloader();
                 self.sync_page_input();
+                tasks.push(self.ensure_filmstrip_item_visible(true));
             }
         }
 
@@ -1416,6 +1720,32 @@ impl KadrjApp {
                     }
                 }
             }
+        }
+    }
+
+    fn handle_pdf_page_ready(
+        &mut self,
+        key: PdfRenderKey,
+        page: &kadrj_pdf::PdfRgbaPage,
+        tasks: &mut Vec<Task<Message>>,
+    ) {
+        if key.is_thumb {
+            let handle = ImageHandle::from_rgba(page.width, page.height, page.pixels.clone());
+            if key.page_index == 0
+                && let Some(active) = &self.active_path
+            {
+                self.file_thumbs
+                    .entry(active.clone())
+                    .or_insert_with(|| handle.clone());
+            }
+            self.pdf_thumbs.insert(key.page_index, handle);
+            return;
+        }
+        let is_requested = self.pdf_last_request.contains(&key);
+        let missing = !self.pdf_rendered.contains_key(&key.page_index);
+        let same_width = self.pdf_rendered_widths.get(&key.page_index) == Some(&key.width_bucket);
+        if (is_requested && !same_width) || missing {
+            self.schedule_pdf_page_upload(key, page, tasks);
         }
     }
 
@@ -1463,7 +1793,8 @@ impl KadrjApp {
                         self.pdf_scroll_y = top;
                     }
                     self.clamp_pdf_scroll();
-                    self.sync_pdf_visible_pages(true);
+                    tasks.push(self.sync_pdf_visible_pages(true));
+                    tasks.push(self.ensure_filmstrip_item_visible(true));
                 }
                 PdfCacheEvent::DocumentFailed {
                     generation, error, ..
@@ -1476,32 +1807,27 @@ impl KadrjApp {
                     key,
                     page,
                 } if generation == self.pdf_generation => {
-                    if key.is_thumb {
+                    self.handle_pdf_page_ready(key, &page, tasks);
+                }
+                PdfCacheEvent::RegionReady {
+                    generation,
+                    key,
+                    page,
+                } if generation == self.pdf_generation => {
+                    if self.pdf_last_region_request.contains(&key)
+                        && self.pdf_region_allocating.insert(key)
+                    {
                         let handle =
                             ImageHandle::from_rgba(page.width, page.height, page.pixels.clone());
-                        if key.page_index == 0
-                            && let Some(active) = &self.active_path
-                        {
-                            self.file_thumbs
-                                .entry(active.clone())
-                                .or_insert_with(|| handle.clone());
-                        }
-                        self.pdf_thumbs.insert(key.page_index, handle);
-                    } else {
-                        let is_requested = self.pdf_last_request.contains(&key);
-                        let missing = !self.pdf_rendered.contains_key(&key.page_index);
-                        let same_width = self.pdf_rendered_widths.get(&key.page_index)
-                            == Some(&key.width_bucket);
-                        if (is_requested && !same_width) || missing {
-                            let handle = ImageHandle::from_rgba(
-                                page.width,
-                                page.height,
-                                page.pixels.clone(),
-                            );
-                            self.pdf_rendered.insert(key.page_index, handle);
-                            self.pdf_rendered_widths
-                                .insert(key.page_index, key.width_bucket);
-                        }
+                        let alloc_handle = handle.clone();
+                        tasks.push(allocate_image(alloc_handle).map(move |res| {
+                            Message::PdfRegionAllocated {
+                                generation,
+                                key,
+                                handle: handle.clone(),
+                                allocation: res.ok(),
+                            }
+                        }));
                     }
                 }
                 PdfCacheEvent::FileThumbReady {
@@ -1567,7 +1893,15 @@ impl KadrjApp {
             && now >= due
         {
             self.pdf_zoom_debounce = None;
-            self.sync_pdf_visible_pages(false);
+            self.pdf_region_debounce = None;
+            tasks.push(self.sync_pdf_visible_pages(false));
+            self.sync_pdf_highres_regions();
+        }
+        if let Some(due) = self.pdf_region_debounce
+            && now >= due
+        {
+            self.pdf_region_debounce = None;
+            self.sync_pdf_highres_regions();
         }
         if let Some(due) = self.svg_debounce
             && now >= due
@@ -1610,6 +1944,14 @@ impl KadrjApp {
                 ImageHandle::from_rgba(ready.frame.width, ready.frame.height, ready.frame.pixels),
             );
         }
+        for page_ready in self.file_thumb_worker.poll_tiff_pages() {
+            if page_ready.generation == self.media_generation {
+                self.tiff_thumbs.insert(
+                    page_ready.page_index,
+                    ImageHandle::from_rgba(page_ready.frame.width, page_ready.frame.height, page_ready.frame.pixels),
+                );
+            }
+        }
         self.advance_timers(now, &mut tasks);
         Task::batch(tasks)
     }
@@ -1626,16 +1968,16 @@ impl KadrjApp {
             ActionId::ZoomOut => self.apply_zoom_factor(1.0 / DEFAULT_ZOOM_STEP, None),
             ActionId::ZoomResetFit => {
                 if self.is_pdf_active() {
-                    self.apply_pdf_zoom(None, true, |fitter, _, _| fitter.set_fit_window());
-                    return Some(Task::none());
+                    return Some(
+                        self.apply_pdf_zoom(None, true, |fitter, _, _| fitter.set_fit_window()),
+                    );
                 }
                 self.fitter.set_fit_window();
                 self.maybe_rerender_svg()
             }
             ActionId::ZoomActual100 => {
                 if self.is_pdf_active() {
-                    self.apply_pdf_zoom(None, true, ImageFitter::set_actual_size);
-                    return Some(Task::none());
+                    return Some(self.apply_pdf_zoom(None, true, ImageFitter::set_actual_size));
                 }
                 self.fitter
                     .set_actual_size(self.viewport_size, ReservedSpace::default());
@@ -1643,28 +1985,17 @@ impl KadrjApp {
             }
             ActionId::ZoomFitWidth => {
                 if self.is_pdf_active() {
-                    self.apply_pdf_zoom(None, true, |fitter, _, _| fitter.set_fit_width());
-                    return Some(Task::none());
+                    return Some(
+                        self.apply_pdf_zoom(None, true, |fitter, _, _| fitter.set_fit_width()),
+                    );
                 }
                 self.fitter.set_fit_width();
                 self.maybe_rerender_svg()
             }
-            ActionId::ScrollUp => {
-                self.scroll_pdf_by(0.0, -PDF_KEY_SCROLL_PX);
-                Task::none()
-            }
-            ActionId::ScrollDown => {
-                self.scroll_pdf_by(0.0, PDF_KEY_SCROLL_PX);
-                Task::none()
-            }
-            ActionId::ScrollLeft => {
-                self.scroll_pdf_by(-PDF_KEY_SCROLL_PX, 0.0);
-                Task::none()
-            }
-            ActionId::ScrollRight => {
-                self.scroll_pdf_by(PDF_KEY_SCROLL_PX, 0.0);
-                Task::none()
-            }
+            ActionId::ScrollUp => self.scroll_pdf_by(0.0, -PDF_KEY_SCROLL_PX),
+            ActionId::ScrollDown => self.scroll_pdf_by(0.0, PDF_KEY_SCROLL_PX),
+            ActionId::ScrollLeft => self.scroll_pdf_by(-PDF_KEY_SCROLL_PX, 0.0),
+            ActionId::ScrollRight => self.scroll_pdf_by(PDF_KEY_SCROLL_PX, 0.0),
             _ => return None,
         };
         Some(task)
@@ -1701,10 +2032,15 @@ impl KadrjApp {
                     self.config.ui_layout.show_left_filmstrip = self.filmstrip_visible;
                     self.persist();
                 }
-                if self.is_pdf_active() && self.filmstrip_visible {
-                    self.sync_pdf_visible_pages(true);
+                let mut tasks = Vec::new();
+                if self.filmstrip_visible {
+                    tasks.push(self.ensure_filmstrip_item_visible(true));
+                    if self.is_pdf_active() {
+                        tasks.push(self.sync_pdf_visible_pages(true));
+                    }
                 }
-                Task::none()
+                self.sync_tiff_page_thumbs();
+                Task::batch(tasks)
             }
             ActionId::ToggleProperties => {
                 self.config.ui_layout.show_properties_panel =
@@ -1756,7 +2092,7 @@ impl KadrjApp {
 
     fn apply_zoom_factor(&mut self, factor: f64, cursor: Option<Point>) -> Task<Message> {
         if self.is_pdf_active() {
-            self.apply_pdf_zoom(cursor, false, |fitter, vp, reserved| {
+            let task = self.apply_pdf_zoom(cursor, false, |fitter, vp, reserved| {
                 let next_scale = fitter.effective_scale(vp, reserved) * factor;
                 fitter.set_manual_scale(next_scale, vp, reserved);
             });
@@ -1764,7 +2100,7 @@ impl KadrjApp {
                 .fitter
                 .zoom_percent(self.viewport_size, PDF_RESERVED);
             self.show_osd(format!("{pct}%"));
-            return Task::none();
+            return task;
         }
         let anchor = cursor.map_or(
             (
@@ -1783,9 +2119,9 @@ impl KadrjApp {
         Task::none()
     }
 
-    fn scroll_pdf_by(&mut self, dx: f32, dy: f32) {
+    fn scroll_pdf_by(&mut self, dx: f32, dy: f32) -> Task<Message> {
         let Some(layout) = &self.pdf_layout else {
-            return;
+            return Task::none();
         };
         let pad2 = PDF_VIEWPORT_PADDING * 2.0;
         let max_y = (layout.total_height + pad2 - self.viewport_size.height as f32).max(0.0);
@@ -1793,18 +2129,22 @@ impl KadrjApp {
         let next_y = (self.pdf_scroll_y + dy).clamp(0.0, max_y);
         let next_x = (self.pdf_scroll_x + dx).clamp(0.0, max_x);
         if (next_y - self.pdf_scroll_y).abs() < 0.01 && (next_x - self.pdf_scroll_x).abs() < 0.01 {
-            return;
+            return Task::none();
         }
         self.pdf_scroll_y = next_y;
         self.pdf_scroll_x = next_x;
+        let mut tasks = Vec::new();
         if let Some(active) =
             layout.active_page_at_scroll(self.pdf_scroll_y, self.viewport_size.height as f32)
             && active != self.current_page
         {
             self.current_page = active;
             self.sync_page_input();
+            tasks.push(self.ensure_filmstrip_item_visible(false));
         }
-        self.sync_pdf_visible_pages(false);
+        tasks.push(self.sync_pdf_visible_pages(false));
+        self.schedule_pdf_region_debounce();
+        Task::batch(tasks)
     }
 
     fn toggle_fullscreen(&mut self) -> Task<Message> {
@@ -1916,12 +2256,7 @@ impl KadrjApp {
         self.active_handle = None;
         self.source_rgba = None;
         self.active_rgba = None;
-        self.pdf_info = None;
-        self.pdf_layout = None;
-        self.pdf_rendered.clear();
-        self.pdf_rendered_widths.clear();
-        self.pdf_thumbs.clear();
-        self.pdf_last_request.clear();
+        self.clear_pdf_buffers();
         self.pdf_zoom_debounce = None;
         self.svg_overlay = None;
         self.svg_last_region = None;
@@ -2012,8 +2347,7 @@ impl KadrjApp {
             } else {
                 -delta_y * PDF_WHEEL_LINE_PX
             };
-            self.scroll_pdf_by(0.0, dy);
-            return Task::none();
+            return self.scroll_pdf_by(0.0, dy);
         }
 
         let input = match (chord_button, delta_y > 0.0) {
@@ -2072,16 +2406,15 @@ impl KadrjApp {
             }
             CanvasEvent::PanDelta { dx, dy, .. } => {
                 if self.is_pdf_active() {
-                    self.scroll_pdf_by(-dx, -dy);
-                } else {
-                    self.fitter.pan_by(
-                        f64::from(dx),
-                        f64::from(dy),
-                        self.viewport_size,
-                        ReservedSpace::default(),
-                    );
-                    self.schedule_svg_rerender();
+                    return self.scroll_pdf_by(-dx, -dy);
                 }
+                self.fitter.pan_by(
+                    f64::from(dx),
+                    f64::from(dy),
+                    self.viewport_size,
+                    ReservedSpace::default(),
+                );
+                self.schedule_svg_rerender();
                 Task::none()
             }
             CanvasEvent::Wheel {
@@ -2198,10 +2531,6 @@ impl KadrjApp {
                     };
                 self.persist();
             }
-            Message::SetFilmstripTab(tab) => {
-                self.filmstrip_tab = *tab;
-                self.sync_page_input();
-            }
             Message::PageInputChanged(raw) => {
                 self.page_input_value = raw.chars().filter(char::is_ascii_digit).take(5).collect();
             }
@@ -2224,6 +2553,15 @@ impl KadrjApp {
                     .map_or_else(Task::none, window::toggle_maximize)
             }
             Message::WindowClose => self.shutdown_and_exit(),
+            Message::FilmstripScrolled(viewport) => {
+                let offset = viewport.absolute_offset();
+                let bounds = viewport.bounds();
+                self.filmstrip_scroll_state = Some((offset.y, bounds.height));
+                if self.filmstrip_tab == FilmstripTab::Pages {
+                    self.sync_tiff_page_thumbs();
+                }
+                Task::none()
+            }
             Message::TiffPageDecoded {
                 generation,
                 page_index,
@@ -2232,6 +2570,7 @@ impl KadrjApp {
                 if generation == self.media_generation && page_index == self.current_page {
                     match frame {
                         Ok(rgba) => {
+                            self.insert_tiff_thumb_from_frame(page_index, &rgba);
                             let (w, h) = self.set_active_frame(&rgba);
                             self.fitter.set_content_size(w, h);
                         }
@@ -2250,7 +2589,62 @@ impl KadrjApp {
                     && let Ok(rgba) = frame
                 {
                     let handle = ImageHandle::from_rgba(rgba.width, rgba.height, rgba.pixels);
-                    self.svg_overlay = Some((handle, region_uv));
+                    let alloc_handle = handle.clone();
+                    return allocate_image(alloc_handle).map(move |res| {
+                        Message::SvgOverlayAllocated {
+                            generation,
+                            region_uv,
+                            handle: handle.clone(),
+                            allocation: res.ok(),
+                        }
+                    });
+                }
+                Task::none()
+            }
+            Message::SvgOverlayAllocated {
+                generation,
+                region_uv,
+                handle,
+                allocation,
+            } => {
+                if generation == self.media_generation && self.view_transform.is_identity() {
+                    self.svg_overlay = Some(SvgOverlay {
+                        handle,
+                        region_uv,
+                        _allocation: allocation,
+                    });
+                }
+                Task::none()
+            }
+            Message::PdfPageAllocated {
+                generation,
+                key,
+                handle,
+                allocation,
+            } => {
+                self.pdf_allocating.remove(&key);
+                if generation == self.pdf_generation {
+                    self.pdf_rendered.insert(key.page_index, handle);
+                    self.pdf_rendered_widths
+                        .insert(key.page_index, key.width_bucket);
+                    if let Some(gpu_alloc) = allocation {
+                        self.pdf_rendered_allocs.insert(key.page_index, gpu_alloc);
+                    }
+                }
+                Task::none()
+            }
+            Message::PdfRegionAllocated {
+                generation,
+                key,
+                handle,
+                allocation,
+            } => {
+                self.pdf_region_allocating.remove(&key);
+                if generation == self.pdf_generation && self.pdf_last_region_request.contains(&key) {
+                    self.pdf_regions.insert(key.page_index, (handle, key.region_uv()));
+                    if let Some(gpu_alloc) = allocation {
+                        self.pdf_region_allocs.insert(key.page_index, gpu_alloc);
+                    }
                 }
                 Task::none()
             }
@@ -2319,10 +2713,9 @@ impl KadrjApp {
             Message::SetZoomPercent(pct) => {
                 let scale = f64::from(pct.clamp(10, 1600)) / 100.0;
                 if self.is_pdf_active() {
-                    self.apply_pdf_zoom(None, false, |fitter, vp, reserved| {
+                    return self.apply_pdf_zoom(None, false, |fitter, vp, reserved| {
                         fitter.set_manual_scale(scale, vp, reserved);
                     });
-                    return Task::none();
                 }
                 self.fitter.set_manual_scale(
                     scale,
@@ -2332,15 +2725,19 @@ impl KadrjApp {
                 self.schedule_svg_rerender();
                 Task::none()
             }
+            Message::SetFilmstripTab(tab) => {
+                self.filmstrip_tab = tab;
+                self.sync_page_input();
+                self.sync_tiff_page_thumbs();
+                self.ensure_filmstrip_item_visible(true)
+            }
             Message::SetPdfViewMode(mode) => {
                 self.config.viewer.pdf_view_mode = mode;
-                self.refresh_pdf_view_mode();
-                Task::none()
+                self.refresh_pdf_view_mode()
             }
             Message::TogglePdfCoverSeparate => {
                 self.config.viewer.pdf_cover_separate = !self.config.viewer.pdf_cover_separate;
-                self.refresh_pdf_view_mode();
-                Task::none()
+                self.refresh_pdf_view_mode()
             }
             Message::CycleBackdrop => self.handle_action(ActionId::CycleBackdrop),
             Message::ToggleFilmstrip => self.handle_action(ActionId::ToggleFilmstrip),
@@ -2410,16 +2807,20 @@ impl KadrjApp {
             .compute(self.viewport_size, ReservedSpace::default());
 
         let content = if let Some(layout) = &self.pdf_layout {
-            CanvasContent::Pdf {
+            CanvasContent::Pdf(PdfDrawData {
                 layout,
                 scroll_x: self.pdf_scroll_x,
                 scroll_y: self.pdf_scroll_y,
                 current_page: self.current_page,
                 rendered_pages: &self.pdf_rendered,
                 thumb_pages: &self.pdf_thumbs,
-            }
+                region_overlays: &self.pdf_regions,
+            })
         } else if let Some(handle) = &self.active_handle {
-            let overlay = self.svg_overlay.as_ref().map(|(ov, uv)| (ov, *uv));
+            let overlay = self
+                .svg_overlay
+                .as_ref()
+                .map(|ov| (&ov.handle, ov.region_uv));
             CanvasContent::Image {
                 handle,
                 overlay,
@@ -2497,42 +2898,45 @@ impl KadrjApp {
         }
 
         if self.drop_hovered {
-            let accent = ui.palette.accent.to_iced();
-            let scrim = ui.palette.shadow_color.to_iced_alpha(0.6);
-            let drop_radius = ui.tokens.radius.lg;
-            let overlay = container(
-                column![
-                    icon(IconName::FolderOpen, 36.0, accent),
-                    text(t!("empty.drop_hint").into_owned())
-                        .size(ui.tokens.text.section)
-                        .font(ui.tokens.fonts.semibold)
-                        .color(ui.palette.overlay_text.to_iced()),
-                ]
-                .spacing(ui.tokens.spacing.sm)
-                .align_x(Horizontal::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(scrim)),
-                border: Border {
-                    color: accent,
-                    width: 2.0,
-                    radius: drop_radius.into(),
-                },
-                ..container::Style::default()
-            });
-            layers = layers.push(
-                container(overlay)
-                    .padding(14.0)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            );
+            layers = layers.push(Self::view_drop_overlay(ui));
         }
 
         layers.into()
+    }
+
+    fn view_drop_overlay<'a>(ui: &UiTheme) -> Element<'a, Message> {
+        let accent = ui.palette.accent.to_iced();
+        let scrim = ui.palette.shadow_color.to_iced_alpha(0.6);
+        let drop_radius = ui.tokens.radius.lg;
+        let overlay = container(
+            column![
+                icon(IconName::FolderOpen, 36.0, accent),
+                text(t!("empty.drop_hint").into_owned())
+                    .size(ui.tokens.text.section)
+                    .font(ui.tokens.fonts.semibold)
+                    .color(ui.palette.overlay_text.to_iced()),
+            ]
+            .spacing(ui.tokens.spacing.sm)
+            .align_x(Horizontal::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(scrim)),
+            border: Border {
+                color: accent,
+                width: 2.0,
+                radius: drop_radius.into(),
+            },
+            ..container::Style::default()
+        });
+        container(overlay)
+            .padding(14.0)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_empty_state(&self, ui: &UiTheme) -> Element<'_, Message> {

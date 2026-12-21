@@ -6,13 +6,14 @@ pub mod layout;
 pub mod runtime;
 
 pub use cache::{
-    PdfCacheEvent, PdfMemoryCache, PdfPageCache, PdfRenderKey, WIDTH_BUCKET_STEP,
+    PdfCacheEvent, PdfMemoryCache, PdfPageCache, PdfRegionKey, PdfRenderKey, WIDTH_BUCKET_STEP,
     bucket_render_width,
 };
 pub use document::{
-    DEFAULT_THUMB_WIDTH, MAX_RENDER_DIM, MIN_RENDER_DIM, POINTS_PER_INCH, PdfDocumentInfo,
-    PdfPageMetric, PdfRgbaPage, SCREEN_BASE_DPI, collect_document_info, inspect_pdf_file,
-    inspect_pdf_with_pdfium, pack_rgba_bitmap, render_page_rgba,
+    DEFAULT_THUMB_WIDTH, MAX_REGION_DIM, MAX_RENDER_DIM, MIN_RENDER_DIM, POINTS_PER_INCH,
+    PdfDocumentInfo, PdfPageMetric, PdfRgbaPage, SCREEN_BASE_DPI, collect_document_info,
+    compute_region_transform, inspect_pdf_file, inspect_pdf_with_pdfium, pack_rgba_bitmap,
+    render_page_region_rgba, render_page_rgba,
 };
 pub use layout::{
     DEFAULT_PAGE_GAP, DEFAULT_SPREAD_GAP, PdfDocumentLayout, PdfLayoutPage, PdfLayoutRow,

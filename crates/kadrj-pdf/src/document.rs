@@ -14,6 +14,7 @@ pub const POINTS_PER_INCH: f32 = 72.0;
 pub const SCREEN_BASE_DPI: f32 = 96.0;
 pub const MIN_RENDER_DIM: u32 = 16;
 pub const MAX_RENDER_DIM: u32 = 8192;
+pub const MAX_REGION_DIM: u32 = 2048;
 pub const DEFAULT_THUMB_WIDTH: u32 = 180;
 const MM_PER_INCH: f32 = 25.4;
 
@@ -267,6 +268,74 @@ pub fn render_page_rgba(
     pack_rgba_bitmap(page_index, width, height, &raw)
 }
 
+#[must_use]
+pub fn compute_region_transform(
+    page_width_pt: f32,
+    page_height_pt: f32,
+    region_uv: [f32; 4],
+    out_width: u32,
+    out_height: u32,
+) -> (f32, f32, f32, f32) {
+    let uv_left = region_uv[0].clamp(0.0, 1.0);
+    let uv_top = region_uv[1].clamp(0.0, 1.0);
+    let uv_right = region_uv[2].clamp(uv_left, 1.0);
+    let uv_bottom = region_uv[3].clamp(uv_top, 1.0);
+    let span_u = (uv_right - uv_left).max(1e-5);
+    let span_v = (uv_bottom - uv_top).max(1e-5);
+    let safe_w = page_width_pt.max(1.0);
+    let safe_h = page_height_pt.max(1.0);
+    let scale_x = (out_width as f32) / (span_u * safe_w);
+    let scale_y = (out_height as f32) / (span_v * safe_h);
+    let offset_x = -(uv_left * safe_w) * scale_x;
+    let offset_y = -(uv_top * safe_h) * scale_y;
+    (scale_x, scale_y, offset_x, offset_y)
+}
+
+pub fn render_page_region_rgba(
+    document: &PdfDocument<'_>,
+    page_index: usize,
+    region_uv: [f32; 4],
+    out_width: u32,
+    out_height: u32,
+) -> Result<PdfRgbaPage, PdfError> {
+    let total = usize::from(document.pages().len());
+    let index_u16 = PdfPageIndex::try_from(page_index).map_err(|_| PdfError::PageOutOfBounds {
+        index: page_index,
+        total,
+    })?;
+    let page = document
+        .pages()
+        .get(index_u16)
+        .map_err(|_| PdfError::PageOutOfBounds {
+            index: page_index,
+            total,
+        })?;
+
+    let target_w = out_width.clamp(MIN_RENDER_DIM, MAX_REGION_DIM);
+    let target_h = out_height.clamp(MIN_RENDER_DIM, MAX_REGION_DIM);
+    let (scale_x, scale_y, offset_x, offset_y) =
+        compute_region_transform(page.width().value, page.height().value, region_uv, target_w, target_h);
+
+    // PdfRenderConfig::new() enables FPDF_REVERSE_BYTE_ORDER; bitmap buffer is already RGBA.
+    let config = PdfRenderConfig::new()
+        .set_fixed_size(target_w as Pixels, target_h as Pixels)
+        .set_clear_color(PdfColor::WHITE)
+        .transform(scale_x, 0.0, 0.0, scale_y, offset_x, offset_y)
+        .map_err(|err| PdfError::RenderFailed(format!("page {} matrix: {err}", page_index + 1)))?;
+
+    let bitmap = page
+        .render_with_config(&config)
+        .map_err(|err| PdfError::RenderFailed(format!("page {} region: {err}", page_index + 1)))?;
+
+    let width = usize::try_from(bitmap.width())
+        .map_err(|_| PdfError::RenderFailed("invalid PDF region bitmap width".to_string()))?;
+    let height = usize::try_from(bitmap.height())
+        .map_err(|_| PdfError::RenderFailed("invalid PDF region bitmap height".to_string()))?;
+    let raw = bitmap.as_rgba_bytes();
+
+    pack_rgba_bitmap(page_index, width, height, &raw)
+}
+
 pub fn inspect_pdf_with_pdfium(pdfium: &Pdfium, path: &Path) -> Result<PdfDocumentInfo, PdfError> {
     let bytes = read_pdf_bytes(path)?;
     let document = pdfium
@@ -282,7 +351,7 @@ pub fn inspect_pdf_file(path: &Path) -> Result<PdfDocumentInfo, PdfError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RENDER_DIM, PdfPageMetric, pack_rgba_bitmap};
+    use super::{MAX_RENDER_DIM, PdfPageMetric, compute_region_transform, pack_rgba_bitmap};
 
     #[test]
     fn page_metric_computes_paper_labels_and_capped_render_widths() {
@@ -313,5 +382,18 @@ mod tests {
                 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255
             ]
         );
+    }
+
+    #[test]
+    fn region_transform_maps_region_corners_into_output_bitmap() {
+        let (sx, sy, tx, ty) = compute_region_transform(600.0, 800.0, [0.25, 0.5, 0.75, 1.0], 900, 1200);
+        let top_left_x = 0.25 * 600.0 * sx + tx;
+        let top_left_y = 0.5 * 800.0 * sy + ty;
+        let bottom_right_x = 0.75 * 600.0 * sx + tx;
+        let bottom_right_y = 1.0 * 800.0 * sy + ty;
+        assert!(top_left_x.abs() < 1e-3);
+        assert!(top_left_y.abs() < 1e-3);
+        assert!((bottom_right_x - 900.0).abs() < 1e-3);
+        assert!((bottom_right_y - 1200.0).abs() < 1e-3);
     }
 }
