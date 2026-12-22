@@ -202,19 +202,16 @@ fn compare_entries(left: &FolderEntry, right: &FolderEntry, sort: CatalogSort) -
         .then_with(|| left.path.cmp(&right.path))
 }
 
+#[cfg(windows)]
 fn paths_match(first: &Path, second: &Path) -> bool {
-    if first == second {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        kadrj_platform::normalize_dir_key(first, true)
+    first == second
+        || kadrj_platform::normalize_dir_key(first, true)
             == kadrj_platform::normalize_dir_key(second, true)
-    }
-    #[cfg(not(windows))]
-    {
-        false
-    }
+}
+
+#[cfg(not(windows))]
+fn paths_match(first: &Path, second: &Path) -> bool {
+    first == second
 }
 
 #[must_use]
