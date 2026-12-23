@@ -6,6 +6,8 @@ mod app;
 mod bottom_bar;
 mod input;
 mod overlays;
+mod settings_sections;
+mod settings_view;
 mod sidebars;
 mod thumb_worker;
 mod top_bar;

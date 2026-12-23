@@ -44,8 +44,8 @@ pub use ui_layout::{
     QatActionId, SEPARATOR_ITEM, ToolActionId, actions_in_placement, active_qat_actions, block_key,
     configured_action_placement, default_block_items, effective_action_placement,
     insert_block_separator, move_block_item, move_bottom_block, move_tool_action_order,
-    ordered_tool_actions, remove_block_separator, reset_action_matrix, reset_bottom_bar_layout,
-    resolved_block_items, set_action_placement, toggle_qat_action,
+    ordered_tool_actions, remove_block_separator, reorder_tool_action, reset_action_matrix,
+    reset_bottom_bar_layout, resolved_block_items, set_action_placement, toggle_qat_action,
 };
 pub use watcher::{FolderWatcher, WatchError, WatchEvent, WatchPauseGuard, classify_notify_event};
 

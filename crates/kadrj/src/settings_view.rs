@@ -1,0 +1,756 @@
+//! Full-window `Arke`-inspired settings overlay (`opaque`) with left navigation,
+//! live search across all settings, modified counters, and per-page reset.
+
+use iced::alignment::{Horizontal, Vertical};
+use iced::widget::{
+    Column, Space, column, container, opaque, row, scrollable, text, text_input,
+};
+use iced::{Background, Border, Color, Element, Length, Padding};
+use kadrj_platform::KadrjConfig;
+use kadrj_ui::{
+    ButtonTone, IconName, UiTheme, action_button, card, divider, hairline_h, hairline_v, icon,
+    icon_button, modal_dialog, nav_item, setting_row_item, settings_group,
+};
+use rust_i18n::t;
+
+use crate::app::{KadrjApp, Message};
+use crate::settings_sections::{
+    view_about_section, view_actions_section, view_appearance_section, view_general_section,
+    view_input_section, view_viewer_section,
+};
+
+const SETTINGS_HEADER_HEIGHT: f32 = 44.0;
+const SETTINGS_SIDEBAR_WIDTH: f32 = 220.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    General,
+    Appearance,
+    Viewer,
+    Actions,
+    Input,
+    About,
+}
+
+impl SettingsTab {
+    pub const ALL: &'static [Self] = &[
+        Self::General,
+        Self::Appearance,
+        Self::Viewer,
+        Self::Actions,
+        Self::Input,
+        Self::About,
+    ];
+
+    #[must_use]
+    pub const fn title_key(self) -> &'static str {
+        match self {
+            Self::General => "nav.general",
+            Self::Appearance => "nav.appearance",
+            Self::Viewer => "nav.viewer",
+            Self::Actions => "nav.actions",
+            Self::Input => "nav.input",
+            Self::About => "nav.about",
+        }
+    }
+
+    #[must_use]
+    pub const fn icon_name(self) -> IconName {
+        match self {
+            Self::General => IconName::Sliders,
+            Self::Appearance => IconName::Sun,
+            Self::Viewer => IconName::Image,
+            Self::Actions => IconName::LayoutOrientation,
+            Self::Input => IconName::Monitor,
+            Self::About => IconName::Info,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SearchEntry {
+    pub tab: SettingsTab,
+    pub title_key: &'static str,
+    pub desc_key: Option<&'static str>,
+    pub keywords: &'static str,
+}
+
+const SEARCH_INDEX: &[SearchEntry] = &[
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "row.language",
+        desc_key: Some("row.language_desc"),
+        keywords: "language locale язык русский english auto",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.autofit",
+        desc_key: Some("settings.autofit_desc"),
+        keywords: "window geometry autofit окно размер",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.single_instance",
+        desc_key: Some("settings.single_instance_desc"),
+        keywords: "single instance window одно окно",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.linux_decorations",
+        desc_key: Some("settings.linux_decorations_desc"),
+        keywords: "linux kde plasma frame decorations рамка",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.taskbar_progress",
+        desc_key: Some("settings.taskbar_progress_desc"),
+        keywords: "taskbar progress панель задач прогресс",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.follow_fm_sort",
+        desc_key: Some("settings.follow_fm_sort_desc"),
+        keywords: "sort explorer dolphin сортировка проводник",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.sort_field",
+        desc_key: Some("settings.sort_field_desc"),
+        keywords: "sort natural date size extension сортировка",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.loop_folder",
+        desc_key: Some("settings.loop_folder_desc"),
+        keywords: "loop wrap folder кольцо цикл папка",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.slideshow_interval",
+        desc_key: Some("settings.slideshow_interval_desc"),
+        keywords: "slideshow interval timer слайд-шоу интервал",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.reset_all",
+        desc_key: Some("settings.reset_all_desc"),
+        keywords: "reset default сброс умолчанию",
+    },
+    SearchEntry {
+        tab: SettingsTab::Appearance,
+        title_key: "row.theme",
+        desc_key: Some("row.dark_variant_desc"),
+        keywords: "theme dark light gray graphite тема светлая тёмная графит",
+    },
+    SearchEntry {
+        tab: SettingsTab::Appearance,
+        title_key: "row.accent",
+        desc_key: Some("row.accent_desc"),
+        keywords: "accent color hex oklch hue акцент цвет edb814",
+    },
+    SearchEntry {
+        tab: SettingsTab::Appearance,
+        title_key: "row.tint",
+        desc_key: Some("row.tint_desc"),
+        keywords: "tint background оттенок фон",
+    },
+    SearchEntry {
+        tab: SettingsTab::Appearance,
+        title_key: "row.scale",
+        desc_key: Some("row.scale_desc"),
+        keywords: "scale dpi zoom ui масштаб интерфейс",
+    },
+    SearchEntry {
+        tab: SettingsTab::Appearance,
+        title_key: "settings.bottom_bar_style",
+        desc_key: Some("settings.bottom_bar_style_desc"),
+        keywords: "bottom bar docked capsule нижняя панель капсула",
+    },
+    SearchEntry {
+        tab: SettingsTab::Actions,
+        title_key: "settings.floating_bar",
+        desc_key: Some("settings.floating_bar_desc"),
+        keywords: "floating toolbar orientation плавающая панель",
+    },
+    SearchEntry {
+        tab: SettingsTab::Appearance,
+        title_key: "settings.backdrop",
+        desc_key: Some("settings.backdrop_desc"),
+        keywords: "backdrop checker transparency подложка шахматка прозрачность",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "qat.title",
+        desc_key: Some("settings.qat_desc"),
+        keywords: "qat quick access toolbar top bar быстрые действия",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "settings.group_top_right",
+        desc_key: Some("settings.top_theme_desc"),
+        keywords: "pin theme accent top bar шапка закрепить тема цвет кнопки",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "settings.title_template",
+        desc_key: Some("settings.title_template_desc"),
+        keywords: "title template token header заголовок шаблон токены",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "settings.pdf_mode",
+        desc_key: Some("settings.pdf_mode_desc"),
+        keywords: "pdf single continuous spread cover разворот обложка",
+    },
+    SearchEntry {
+        tab: SettingsTab::Actions,
+        title_key: "settings.open_matrix",
+        desc_key: Some("settings.open_matrix_desc"),
+        keywords: "matrix right actions floating матрица действий",
+    },
+    SearchEntry {
+        tab: SettingsTab::Input,
+        title_key: "settings.group_wheel_image",
+        desc_key: None,
+        keywords: "mouse wheel zoom scroll ctrl колесо мышь фото",
+    },
+    SearchEntry {
+        tab: SettingsTab::Input,
+        title_key: "settings.group_wheel_pdf",
+        desc_key: None,
+        keywords: "mouse wheel pdf scroll navigate колесо мышь страницы",
+    },
+    SearchEntry {
+        tab: SettingsTab::Input,
+        title_key: "settings.keymap_preset",
+        desc_key: Some("settings.keymap_preset_desc"),
+        keywords: "keymap shortcuts hotkeys picview kadrj клавиши хоткеи",
+    },
+    SearchEntry {
+        tab: SettingsTab::About,
+        title_key: "nav.about",
+        desc_key: Some("about.license"),
+        keywords: "about version license agpl github gitverse config о программе лицензия",
+    },
+];
+
+fn general_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    usize::from(cfg.language != def.language)
+        + usize::from(cfg.viewer.auto_fit_window != def.viewer.auto_fit_window)
+        + usize::from(cfg.viewer.single_instance != def.viewer.single_instance)
+        + usize::from(cfg.viewer.linux_system_decorations != def.viewer.linux_system_decorations)
+        + usize::from(cfg.viewer.taskbar_progress != def.viewer.taskbar_progress)
+        + usize::from(cfg.viewer.follow_file_manager_sort != def.viewer.follow_file_manager_sort)
+        + usize::from(cfg.viewer.fallback_sort_field != def.viewer.fallback_sort_field)
+        + usize::from(cfg.viewer.fallback_sort_descending != def.viewer.fallback_sort_descending)
+        + usize::from(cfg.viewer.loop_folder != def.viewer.loop_folder)
+        + usize::from(cfg.viewer.slideshow_interval_secs != def.viewer.slideshow_interval_secs)
+        + usize::from(cfg.viewer.slideshow_loop != def.viewer.slideshow_loop)
+}
+
+fn appearance_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    usize::from(cfg.theme != def.theme)
+        + usize::from(cfg.dark_variant != def.dark_variant)
+        + usize::from(cfg.accent_color != def.accent_color)
+        + usize::from(cfg.background_tint != def.background_tint)
+        + usize::from(cfg.ui_scale_percent != def.ui_scale_percent)
+        + usize::from(cfg.ui_layout.bottom_bar_style != def.ui_layout.bottom_bar_style)
+        + usize::from(cfg.viewer.backdrop != def.viewer.backdrop)
+}
+
+fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    usize::from(cfg.ui_layout.qat_actions != def.ui_layout.qat_actions)
+        + usize::from(cfg.ui_layout.show_top_pin != def.ui_layout.show_top_pin)
+        + usize::from(cfg.ui_layout.show_top_theme_toggle != def.ui_layout.show_top_theme_toggle)
+        + usize::from(cfg.ui_layout.show_top_accent_cycle != def.ui_layout.show_top_accent_cycle)
+        + usize::from(cfg.viewer.title_template != def.viewer.title_template)
+        + usize::from(cfg.viewer.pdf_view_mode != def.viewer.pdf_view_mode)
+        + usize::from(cfg.viewer.pdf_cover_separate != def.viewer.pdf_cover_separate)
+}
+
+fn actions_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    usize::from(
+        cfg.ui_layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled,
+    ) + usize::from(
+        cfg.ui_layout.floating_toolbar_orientation != def.ui_layout.floating_toolbar_orientation,
+    ) + usize::from(cfg.ui_layout.action_placements != def.ui_layout.action_placements)
+        + usize::from(cfg.ui_layout.action_order != def.ui_layout.action_order)
+}
+
+fn input_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    usize::from(cfg.viewer.wheel_image != def.viewer.wheel_image)
+        + usize::from(cfg.viewer.ctrl_wheel_image != def.viewer.ctrl_wheel_image)
+        + usize::from(cfg.viewer.wheel_pdf != def.viewer.wheel_pdf)
+        + usize::from(cfg.viewer.ctrl_wheel_pdf != def.viewer.ctrl_wheel_pdf)
+        + usize::from(cfg.keymap != def.keymap)
+}
+
+#[must_use]
+pub fn changed_count_for_tab(cfg: &KadrjConfig, tab: SettingsTab) -> usize {
+    let def = KadrjConfig::default();
+    match tab {
+        SettingsTab::General => general_changed_count(cfg, &def),
+        SettingsTab::Appearance => appearance_changed_count(cfg, &def),
+        SettingsTab::Viewer => viewer_changed_count(cfg, &def),
+        SettingsTab::Actions => actions_changed_count(cfg, &def),
+        SettingsTab::Input => input_changed_count(cfg, &def),
+        SettingsTab::About => 0,
+    }
+}
+
+#[must_use]
+pub fn total_changed_count(cfg: &KadrjConfig) -> usize {
+    changed_count_for_tab(cfg, SettingsTab::General)
+        + changed_count_for_tab(cfg, SettingsTab::Appearance)
+        + changed_count_for_tab(cfg, SettingsTab::Viewer)
+        + changed_count_for_tab(cfg, SettingsTab::Actions)
+        + changed_count_for_tab(cfg, SettingsTab::Input)
+}
+
+pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
+    let def = KadrjConfig::default();
+    match tab {
+        SettingsTab::General => {
+            cfg.language = def.language;
+            cfg.viewer.auto_fit_window = def.viewer.auto_fit_window;
+            cfg.viewer.single_instance = def.viewer.single_instance;
+            cfg.viewer.linux_system_decorations = def.viewer.linux_system_decorations;
+            cfg.viewer.taskbar_progress = def.viewer.taskbar_progress;
+            cfg.viewer.follow_file_manager_sort = def.viewer.follow_file_manager_sort;
+            cfg.viewer.fallback_sort_field = def.viewer.fallback_sort_field;
+            cfg.viewer.fallback_sort_descending = def.viewer.fallback_sort_descending;
+            cfg.viewer.loop_folder = def.viewer.loop_folder;
+            cfg.viewer.slideshow_interval_secs = def.viewer.slideshow_interval_secs;
+            cfg.viewer.slideshow_loop = def.viewer.slideshow_loop;
+        }
+        SettingsTab::Appearance => {
+            cfg.theme = def.theme;
+            cfg.dark_variant = def.dark_variant;
+            cfg.accent_color = def.accent_color;
+            cfg.background_tint = def.background_tint;
+            cfg.ui_scale_percent = def.ui_scale_percent;
+            cfg.ui_layout.bottom_bar_style = def.ui_layout.bottom_bar_style;
+            cfg.viewer.backdrop = def.viewer.backdrop;
+        }
+        SettingsTab::Viewer => {
+            cfg.ui_layout.qat_actions = def.ui_layout.qat_actions;
+            cfg.ui_layout.show_top_pin = def.ui_layout.show_top_pin;
+            cfg.ui_layout.show_top_theme_toggle = def.ui_layout.show_top_theme_toggle;
+            cfg.ui_layout.show_top_accent_cycle = def.ui_layout.show_top_accent_cycle;
+            cfg.viewer.title_template = def.viewer.title_template;
+            cfg.viewer.pdf_view_mode = def.viewer.pdf_view_mode;
+            cfg.viewer.pdf_cover_separate = def.viewer.pdf_cover_separate;
+        }
+        SettingsTab::Actions => {
+            cfg.ui_layout.floating_toolbar_enabled = def.ui_layout.floating_toolbar_enabled;
+            cfg.ui_layout.floating_toolbar_orientation = def.ui_layout.floating_toolbar_orientation;
+            cfg.ui_layout.action_placements = def.ui_layout.action_placements;
+            cfg.ui_layout.action_order = def.ui_layout.action_order;
+        }
+        SettingsTab::Input => {
+            cfg.viewer.wheel_image = def.viewer.wheel_image;
+            cfg.viewer.ctrl_wheel_image = def.viewer.ctrl_wheel_image;
+            cfg.viewer.wheel_pdf = def.viewer.wheel_pdf;
+            cfg.viewer.ctrl_wheel_pdf = def.viewer.ctrl_wheel_pdf;
+            cfg.keymap = def.keymap;
+        }
+        SettingsTab::About => {}
+    }
+}
+
+#[must_use]
+pub(crate) fn filter_search_entries(query: &str) -> Vec<&'static SearchEntry> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let terms: Vec<&str> = needle.split_whitespace().collect();
+    SEARCH_INDEX
+        .iter()
+        .filter(|entry| {
+            let title = t!(entry.title_key).to_lowercase();
+            let desc = entry
+                .desc_key
+                .map_or_else(String::new, |key| t!(key).to_lowercase());
+            let section = t!(entry.tab.title_key()).to_lowercase();
+            terms.iter().all(|term| {
+                title.contains(term)
+                    || desc.contains(term)
+                    || section.contains(term)
+                    || entry.keywords.contains(term)
+            })
+        })
+        .collect()
+}
+
+fn view_settings_header<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let header_bg = ui.palette.sidebar_bg.to_iced();
+    let search_bg = ui.palette.surface_sunken.to_iced();
+    let search_border = ui.palette.border.to_iced();
+    let text_primary = ui.palette.text_primary.to_iced();
+    let text_muted = ui.palette.text_muted.to_iced();
+    let accent_sel = ui.palette.accent.to_iced_alpha(0.35);
+    let search_radius = ui.tokens.radius.md;
+    let border_w = ui.tokens.control.border_width;
+
+    let left = row![
+        icon(IconName::Settings, ui.tokens.control.icon_md, text_primary),
+        text(t!("settings.title").into_owned())
+            .size(ui.tokens.text.body)
+            .font(ui.tokens.fonts.semibold)
+            .color(text_primary),
+    ]
+    .spacing(ui.tokens.spacing.sm)
+    .align_y(Vertical::Center);
+
+    let placeholder = t!("settings.search_placeholder").into_owned();
+    let input = text_input(&placeholder, &app.settings_search)
+        .on_input(Message::SettingsSearchChanged)
+        .size(ui.tokens.text.body)
+        .font(ui.tokens.fonts.regular)
+        .width(Length::Fill)
+        .padding(Padding::from([4.0, 2.0]))
+        .style(move |theme, status| {
+            let mut style = text_input::default(theme, status);
+            style.background = Background::Color(Color::TRANSPARENT);
+            style.border = Border::default();
+            style.value = text_primary;
+            style.placeholder = text_muted;
+            style.selection = accent_sel;
+            style
+        });
+
+    let mut search_row = row![
+        icon(IconName::Search, ui.tokens.control.icon_sm, text_muted),
+        input,
+    ]
+    .spacing(ui.tokens.spacing.sm)
+    .align_y(Vertical::Center);
+
+    if !app.settings_search.is_empty() {
+        search_row = search_row.push(icon_button(
+            ui,
+            IconName::Close,
+            ButtonTone::Ghost,
+            Some(Message::SettingsSearchChanged(String::new())),
+        ));
+    }
+
+    let search_box = container(search_row)
+        .width(Length::Fixed(ui.tokens.scaled(320.0)))
+        .height(Length::Fixed(ui.tokens.control.height_md))
+        .padding(Padding::from([0.0, ui.tokens.spacing.sm]))
+        .align_y(Vertical::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(search_bg)),
+            border: Border {
+                color: search_border,
+                width: border_w,
+                radius: search_radius.into(),
+            },
+            ..container::Style::default()
+        });
+
+    let bar = container(
+        row![
+            container(left)
+                .width(Length::FillPortion(1))
+                .align_x(Horizontal::Left)
+                .align_y(Vertical::Center),
+            search_box,
+            container(icon_button(
+                ui,
+                IconName::Close,
+                ButtonTone::Ghost,
+                Some(Message::CloseSettings),
+            ))
+            .width(Length::FillPortion(1))
+            .align_x(Horizontal::Right)
+            .align_y(Vertical::Center),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(ui.tokens.scaled(SETTINGS_HEADER_HEIGHT)))
+        .padding(Padding::from([0.0, ui.tokens.spacing.md]))
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(header_bg)),
+        ..container::Style::default()
+    });
+
+    column![bar, hairline_h(ui)].width(Length::Fill).into()
+}
+
+fn view_settings_sidebar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let sidebar_bg = ui.palette.sidebar_bg.to_iced();
+    let searching = !app.settings_search.trim().is_empty();
+
+    let mut nav = Column::new()
+        .spacing(ui.tokens.spacing.xs)
+        .padding(Padding::from([ui.tokens.spacing.md, ui.tokens.spacing.sm]));
+
+    for &tab in &[
+        SettingsTab::General,
+        SettingsTab::Appearance,
+        SettingsTab::Viewer,
+        SettingsTab::Actions,
+        SettingsTab::Input,
+    ] {
+        nav = nav.push(nav_item(
+            ui,
+            tab.icon_name(),
+            t!(tab.title_key()),
+            !searching && app.settings_tab == tab,
+            Message::SelectSettingsTab(tab),
+        ));
+    }
+
+    nav = nav
+        .push(Space::new().height(Length::Fixed(ui.tokens.spacing.xs)))
+        .push(divider(ui))
+        .push(Space::new().height(Length::Fixed(ui.tokens.spacing.xs)))
+        .push(nav_item(
+            ui,
+            SettingsTab::About.icon_name(),
+            t!(SettingsTab::About.title_key()),
+            !searching && app.settings_tab == SettingsTab::About,
+            Message::SelectSettingsTab(SettingsTab::About),
+        ));
+
+    let panel = container(nav)
+        .width(Length::Fixed(ui.tokens.scaled(SETTINGS_SIDEBAR_WIDTH)))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(sidebar_bg)),
+            ..container::Style::default()
+        });
+
+    row![panel, hairline_v(ui)].height(Length::Fill).into()
+}
+
+pub(crate) fn view_page_header<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let tab = app.settings_tab;
+    let changed = changed_count_for_tab(&app.config, tab);
+
+    let mut header_row = row![
+        text(t!(tab.title_key()).into_owned())
+            .size(ui.tokens.text.display)
+            .font(ui.tokens.fonts.semibold)
+            .color(ui.palette.text_primary.to_iced()),
+        Space::new().width(Length::Fill),
+    ]
+    .align_y(Vertical::Center);
+
+    if changed > 0 && tab != SettingsTab::About {
+        let label = format!(
+            "{} ({}: {changed})",
+            t!("settings.reset_page"),
+            t!("settings.modified_count"),
+        );
+        header_row = header_row.push(action_button(
+            ui,
+            label,
+            Some(IconName::Refresh),
+            ButtonTone::Ghost,
+            Some(Message::ResetSettingsTab(tab)),
+        ));
+    }
+
+    header_row.into()
+}
+
+fn view_search_results<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let matches = filter_search_entries(&app.settings_search);
+    let header = row![
+        text(format!(
+            "{} ({})",
+            t!("settings.search_results"),
+            matches.len()
+        ))
+        .size(ui.tokens.text.title)
+        .font(ui.tokens.fonts.semibold)
+        .color(ui.palette.text_primary.to_iced()),
+        Space::new().width(Length::Fill),
+        action_button(
+            ui,
+            t!("settings.search_clear"),
+            Some(IconName::Close),
+            ButtonTone::Ghost,
+            Some(Message::SettingsSearchChanged(String::new())),
+        ),
+    ]
+    .align_y(Vertical::Center);
+
+    let mut content = Column::new()
+        .spacing(ui.tokens.spacing.lg)
+        .push(header);
+
+    if matches.is_empty() {
+        content = content.push(card(
+            ui,
+            container(
+                text(t!("settings.search_empty").into_owned())
+                    .size(ui.tokens.text.body)
+                    .color(ui.palette.text_muted.to_iced()),
+            )
+            .padding(Padding::from([ui.tokens.spacing.lg, 0.0]))
+            .width(Length::Fill)
+            .align_x(Horizontal::Center),
+        ));
+        return content.into();
+    }
+
+    for &tab in SettingsTab::ALL {
+        let rows: Vec<Element<'a, Message>> = matches
+            .iter()
+            .filter(|entry| entry.tab == tab)
+            .map(|entry| {
+                let desc = entry.desc_key.map(|key| t!(key).into_owned());
+                setting_row_item(
+                    ui,
+                    Some(tab.icon_name()),
+                    t!(entry.title_key),
+                    desc,
+                    false,
+                    action_button(
+                        ui,
+                        t!("settings.go_to_section"),
+                        Some(IconName::ChevronRight),
+                        ButtonTone::Secondary,
+                        Some(Message::SelectSettingsTab(tab)),
+                    ),
+                )
+            })
+            .collect();
+        if !rows.is_empty() {
+            content = content.push(settings_group(
+                ui,
+                Some(t!(tab.title_key()).into_owned()),
+                rows,
+            ));
+        }
+    }
+
+    content.into()
+}
+
+#[must_use]
+pub fn view_reset_all_confirm_dialog<'a>(ui: &UiTheme) -> Element<'a, Message> {
+    let body = text(t!("settings.reset_confirm_body").into_owned())
+        .size(ui.tokens.text.body)
+        .color(ui.palette.text_secondary.to_iced());
+    let footer = row![
+        action_button(
+            ui,
+            t!("btn.close"),
+            None,
+            ButtonTone::Secondary,
+            Some(Message::CancelResetAllConfirm),
+        ),
+        action_button(
+            ui,
+            t!("settings.reset_confirm_yes"),
+            Some(IconName::Refresh),
+            ButtonTone::Danger,
+            Some(Message::ConfirmResetAllSettings),
+        ),
+    ]
+    .spacing(ui.tokens.spacing.sm);
+
+    modal_dialog(
+        ui,
+        t!("settings.reset_confirm_title"),
+        body,
+        footer,
+        Some(Message::CancelResetAllConfirm),
+    )
+}
+
+#[must_use]
+pub fn view_settings_overlay<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let canvas_bg = ui.palette.canvas.to_iced();
+    let inner: Element<'a, Message> = if app.settings_search.trim().is_empty() {
+        match app.settings_tab {
+            SettingsTab::General => view_general_section(app, ui),
+            SettingsTab::Appearance => view_appearance_section(app, ui),
+            SettingsTab::Viewer => view_viewer_section(app, ui),
+            SettingsTab::Actions => view_actions_section(app, ui),
+            SettingsTab::Input => view_input_section(app, ui),
+            SettingsTab::About => view_about_section(app, ui),
+        }
+    } else {
+        view_search_results(app, ui)
+    };
+
+    let centered_body = container(
+        container(inner)
+            .max_width(ui.tokens.control.content_max_width)
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([ui.tokens.spacing.xl, ui.tokens.spacing.xxl]))
+    .align_x(Horizontal::Center);
+
+    let main_area = container(
+        scrollable(centered_body)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(canvas_bg)),
+        ..container::Style::default()
+    });
+
+    let root = column![
+        view_settings_header(app, ui),
+        row![view_settings_sidebar(app, ui), main_area]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    opaque(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use kadrj_platform::{KadrjConfig, LanguageMode, ThemePreference};
+
+    use crate::app::apply_locale;
+
+    use super::{SettingsTab, changed_count_for_tab, filter_search_entries, reset_tab_defaults};
+
+    #[test]
+    fn changed_count_tracks_modifications_and_resets_only_target_tab() {
+        let mut cfg = KadrjConfig::default();
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 0);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 0);
+
+        cfg.language = LanguageMode::En;
+        cfg.viewer.loop_folder = true;
+        cfg.theme = ThemePreference::Light;
+
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 2);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
+
+        reset_tab_defaults(&mut cfg, SettingsTab::General);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 0);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
+    }
+
+    #[test]
+    fn search_filter_finds_ru_and_en_settings() {
+        apply_locale(LanguageMode::Ru);
+        let accent_hits = filter_search_entries("акцент");
+        assert!(accent_hits.iter().any(|e| e.tab == SettingsTab::Appearance));
+
+        apply_locale(LanguageMode::En);
+        let pdf_hits = filter_search_entries("pdf");
+        assert!(pdf_hits.iter().any(|e| e.tab == SettingsTab::Viewer));
+        assert!(filter_search_entries("   ").is_empty());
+    }
+}

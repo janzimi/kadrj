@@ -22,32 +22,38 @@ use kadrj_pdf::{
     spread_step_target,
 };
 use kadrj_platform::{
-    ActionPlacement, BottomBarStyle, ClipboardRgba, ConfigStore, DarkVariant, DisplayBackend,
-    FileManagerSort, FloatingBarOrientation, KadrjConfig, LanguageMode, PdfViewMode, PhysicalRect,
-    StartupConfigLoader, SystemPrefs, SystemTheme, TaskbarProgress, TaskbarState, Win32Chrome,
-    always_on_top_supported, capture_window_placement, copy_rgba_image, copy_text,
-    detect_display_backend, detect_preloader_budget_bytes, detect_system_prefs,
-    folder_position_state, move_to_trash, open_local_path, paste_rgba_image,
-    query_folder_sort_async,
+    ActionPlacement, BackdropMode, BottomBarStyle, ClipboardRgba, ConfigStore,
+    DEFAULT_TITLE_TEMPLATE, DarkVariant, DisplayBackend, FallbackSortField, FileManagerSort,
+    FloatingBarOrientation, KadrjConfig, KeymapConfig, KeymapPreset, LanguageMode, PdfViewMode,
+    PhysicalRect, StartupConfigLoader, SystemPrefs, SystemTheme, TaskbarProgress, TaskbarState,
+    ThemePreference, WheelAction, Win32Chrome, always_on_top_supported, capture_window_placement,
+    copy_rgba_image, copy_text, detect_display_backend, detect_preloader_budget_bytes,
+    detect_system_prefs, folder_position_state, move_to_trash, open_allowed_url, open_local_path,
+    paste_rgba_image, query_folder_sort_async,
 };
 use kadrj_ui::{
-    ButtonTone, IconName, ThemePalette, ThemeVariant, ToastTone, UiTheme, UiTokens, action_button,
+    ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, IconName, MAX_UI_SCALE_PERCENT,
+    MIN_UI_SCALE_PERCENT, ThemePalette, ThemeVariant, ToastTone, UiTheme, UiTokens, action_button,
     icon, toast_card,
 };
 use kadrj_viewer::{
     ActionId, Binding, CatalogSort, DEFAULT_SVG_MAX_RENDER_SIDE, DEFAULT_ZOOM_STEP, DecodedMedia,
     FolderCatalog, FolderWatcher, ImageFitter, InputMode, Keymap, MediaKind, MediaProperties,
     MouseInput, PhysicalKey, PreloadOutcome, Preloader, QatActionId, ReservedSpace, RgbaFrame,
-    SizeUnits, TargetPage, TitleContext, ToolActionId, ViewportSize, WatchEvent, classify_path,
-    decode_image_path, format_label_from_path, format_title, move_tool_action_order,
-    read_properties, reset_action_matrix, reset_bottom_bar_layout, set_action_placement,
-    toggle_qat_action,
+    SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId, ViewportSize, WatchEvent,
+    classify_path, decode_image_path, format_label_from_path, format_title, read_properties,
+    reorder_tool_action, reset_bottom_bar_layout, set_action_placement, toggle_qat_action,
+    toggle_token,
 };
 use rust_i18n::t;
 
 use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_capsule};
 use crate::input::{map_modifiers, map_physical_key};
-use crate::overlays::{view_active_popover, view_floating_toolbar, view_matrix_modal};
+use crate::overlays::{view_active_popover, view_floating_toolbar};
+use crate::settings_sections::parse_hex_accent;
+use crate::settings_view::{
+    SettingsTab, reset_tab_defaults, view_reset_all_confirm_dialog, view_settings_overlay,
+};
 use crate::sidebars::{
     filmstrip_item_span, filmstrip_scroll_id, view_left_filmstrip, view_properties_panel,
 };
@@ -118,7 +124,6 @@ pub enum Message {
     ToggleFilmstrip,
     SetFilmstripTab(FilmstripTab),
     ToggleProperties,
-    TogglePropertiesDetails,
     ToggleAlwaysOnTop,
     ToggleFullscreen,
     ToggleInlineMenu,
@@ -128,13 +133,12 @@ pub enum Message {
     ResetBottomBarLayout,
     SetBottomBarStyle(BottomBarStyle),
     ToggleQat(QatActionId),
-    OpenMatrixModal,
-    CloseMatrixModal,
     SetActionPlacement(ToolActionId, ActionPlacement),
-    MoveToolActionOrder(ToolActionId, isize),
-    ResetActionMatrix,
+    MatrixDragStart(ToolActionId),
+    MatrixDragOver(ToolActionId),
     ToggleFloatingToolbar,
     ToggleFloatingOrientation,
+    SetFloatingOrientation(FloatingBarOrientation),
     RunToolAction(ToolActionId),
     ToggleSlideshow,
     SetSlideshowInterval(u16),
@@ -145,7 +149,51 @@ pub enum Message {
     WindowToggleMaximize,
     WindowClose,
     DismissToast,
-    OpenSettingsPlaceholder,
+    OpenSettings,
+    OpenSettingsTab(SettingsTab),
+    CloseSettings,
+    SelectSettingsTab(SettingsTab),
+    SettingsSearchChanged(String),
+    ResetSettingsTab(SettingsTab),
+    SetLanguage(LanguageMode),
+    ToggleAutoFitWindow,
+    ToggleSingleInstance,
+    ToggleLinuxDecorations,
+    ToggleTaskbarProgress,
+    ToggleFollowFmSort,
+    SetFallbackSortField(FallbackSortField),
+    ToggleFallbackSortDesc,
+    ToggleLoopFolder,
+    SetSlideshowIntervalInput(String),
+    ToggleSlideshowLoop,
+    OpenResetAllConfirm,
+    CancelResetAllConfirm,
+    ConfirmResetAllSettings,
+    SetThemePreference(ThemePreference),
+    SetDarkVariant(DarkVariant),
+    SetAccentColor(Option<String>),
+    ToggleAccentPicker,
+    SettingsAccentHexChanged(String),
+    SetBackgroundTint(u8),
+    SetUiScalePercent(u16),
+    SetBackdropMode(BackdropMode),
+    ToggleTitleToken(TitleToken),
+    SetTitleTemplate(String),
+    ResetTitleTemplate,
+    SetWheelImage(WheelAction),
+    SetCtrlWheelImage(WheelAction),
+    SetWheelPdf(WheelAction),
+    SetCtrlWheelPdf(WheelAction),
+    SetKeymapPreset(KeymapPreset),
+    ResetKeymapDefaults,
+    OpenExternalUrl(&'static str),
+    OpenConfigFolder,
+    CycleTheme,
+    CycleAccentColor,
+    ToggleTopPin,
+    ToggleTopThemeToggle,
+    ToggleTopAccentCycle,
+    ShowPlannedFeature(&'static str),
     FilmstripScrolled(ScrollViewport),
     TiffPageDecoded {
         generation: u64,
@@ -278,8 +326,13 @@ pub struct KadrjApp {
     pub(crate) inline_menu_open: bool,
     pub(crate) active_popover: Option<PopoverKind>,
     pub(crate) edit_ui_mode: bool,
-    pub(crate) matrix_modal_open: bool,
-    pub(crate) props_details_open: bool,
+    pub(crate) matrix_drag_action: Option<ToolActionId>,
+    pub(crate) settings_open: bool,
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) settings_search: String,
+    pub(crate) settings_accent_hex: String,
+    pub(crate) settings_accent_picker_open: bool,
+    pub(crate) settings_reset_confirm: bool,
     pub(crate) filmstrip_visible: bool,
     pub(crate) filmstrip_tab: FilmstripTab,
     pub(crate) filmstrip_scroll_state: Option<(f32, f32)>,
@@ -318,6 +371,10 @@ impl KadrjApp {
         let pdf_cache = PdfPageCache::spawn(budget);
         let taskbar = TaskbarProgress::new(initial_config.viewer.taskbar_progress);
         let initial_filmstrip = initial_config.ui_layout.show_left_filmstrip;
+        let initial_accent_hex = initial_config
+            .accent_color
+            .clone()
+            .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
         let now = Instant::now();
 
         let app = Self {
@@ -396,8 +453,13 @@ impl KadrjApp {
             inline_menu_open: false,
             active_popover: None,
             edit_ui_mode: false,
-            matrix_modal_open: false,
-            props_details_open: false,
+            matrix_drag_action: None,
+            settings_open: false,
+            settings_tab: SettingsTab::General,
+            settings_search: String::new(),
+            settings_accent_hex: initial_accent_hex,
+            settings_accent_picker_open: false,
+            settings_reset_confirm: false,
             filmstrip_visible: initial_filmstrip,
             filmstrip_tab: FilmstripTab::Files,
             filmstrip_scroll_state: None,
@@ -498,7 +560,10 @@ impl KadrjApp {
                 | window::Event::FileDropped(_)
                 | window::Event::CloseRequested,
             )
-            | Event::Mouse(iced::mouse::Event::CursorLeft)
+            | Event::Mouse(
+                iced::mouse::Event::CursorLeft
+                    | iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
+            )
             | Event::Keyboard(
                 keyboard::Event::ModifiersChanged(_) | keyboard::Event::KeyReleased { .. },
             ) => Some(Message::GlobalEvent(event)),
@@ -659,6 +724,10 @@ impl KadrjApp {
             self.taskbar
                 .set_enabled(disk_config.viewer.taskbar_progress, None);
             self.store = Some(ConfigStore::open(disk_config.clone()));
+            self.settings_accent_hex = disk_config
+                .accent_color
+                .clone()
+                .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
             self.config = disk_config;
         }
     }
@@ -2001,6 +2070,17 @@ impl KadrjApp {
         Some(task)
     }
 
+    fn open_settings(&mut self, tab: Option<SettingsTab>) {
+        self.active_popover = None;
+        self.inline_menu_open = false;
+        self.matrix_drag_action = None;
+        self.settings_open = true;
+        if let Some(target) = tab {
+            self.settings_tab = target;
+        }
+        self.sync_win32_chrome();
+    }
+
     fn handle_action(&mut self, action: ActionId) -> Task<Message> {
         if let Some(task) = self.handle_nav_and_zoom_action(action) {
             return task;
@@ -2070,15 +2150,20 @@ impl KadrjApp {
             }
             ActionId::DeleteToTrash => self.delete_active_to_trash(),
             ActionId::OpenSettings => {
-                self.show_toast(ToastTone::Info, t!("menu.settings"), None);
+                self.open_settings(None);
                 Task::none()
             }
             ActionId::EscapeOrExit => {
-                if self.matrix_modal_open {
-                    self.matrix_modal_open = false;
+                if self.settings_reset_confirm {
+                    self.settings_reset_confirm = false;
+                } else if self.settings_open {
+                    self.settings_open = false;
+                    self.matrix_drag_action = None;
+                    self.sync_win32_chrome();
                 } else if self.active_popover.is_some() || self.inline_menu_open {
                     self.active_popover = None;
                     self.inline_menu_open = false;
+                    self.sync_win32_chrome();
                 } else if self.edit_ui_mode {
                     self.edit_ui_mode = false;
                 } else if self.fullscreen {
@@ -2296,6 +2381,10 @@ impl KadrjApp {
                 self.win_max_hovered = false;
                 Task::none()
             }
+            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                self.matrix_drag_action = None;
+                Task::none()
+            }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 self.held_modifiers = map_modifiers(mods);
                 Task::none()
@@ -2309,6 +2398,12 @@ impl KadrjApp {
                 if let Some(key) = map_physical_key(physical_key) {
                     if key == PhysicalKey::Space {
                         self.space_held = true;
+                    }
+                    if self.settings_open {
+                        if key == PhysicalKey::Escape {
+                            return self.handle_action(ActionId::EscapeOrExit);
+                        }
+                        return Task::none();
                     }
                     let binding = Binding::key_with(self.held_modifiers, key);
                     if let Some(action) = self.keymap.resolve(self.active_input_mode(), binding) {
@@ -2500,23 +2595,36 @@ impl KadrjApp {
                 self.persist();
                 self.sync_win32_chrome();
             }
-            Message::OpenMatrixModal => {
-                self.active_popover = None;
-                self.matrix_modal_open = true;
+            Message::ToggleTopPin => {
+                self.config.ui_layout.show_top_pin = !self.config.ui_layout.show_top_pin;
+                self.persist();
+                self.sync_win32_chrome();
             }
-            Message::CloseMatrixModal => self.matrix_modal_open = false,
+            Message::ToggleTopThemeToggle => {
+                self.config.ui_layout.show_top_theme_toggle =
+                    !self.config.ui_layout.show_top_theme_toggle;
+                self.persist();
+                self.sync_win32_chrome();
+            }
+            Message::ToggleTopAccentCycle => {
+                self.config.ui_layout.show_top_accent_cycle =
+                    !self.config.ui_layout.show_top_accent_cycle;
+                self.persist();
+                self.sync_win32_chrome();
+            }
             Message::SetActionPlacement(action, placement) => {
                 set_action_placement(&mut self.config.ui_layout, *action, *placement);
                 self.persist();
             }
-            Message::MoveToolActionOrder(action, delta) => {
-                if move_tool_action_order(&mut self.config.ui_layout, *action, *delta) {
+            Message::MatrixDragStart(action) => {
+                self.matrix_drag_action = Some(*action);
+            }
+            Message::MatrixDragOver(target) => {
+                if let Some(dragged) = self.matrix_drag_action
+                    && reorder_tool_action(&mut self.config.ui_layout, dragged, *target)
+                {
                     self.persist();
                 }
-            }
-            Message::ResetActionMatrix => {
-                reset_action_matrix(&mut self.config.ui_layout);
-                self.persist();
             }
             Message::ToggleFloatingToolbar => {
                 self.config.ui_layout.floating_toolbar_enabled =
@@ -2531,11 +2639,315 @@ impl KadrjApp {
                     };
                 self.persist();
             }
+            Message::SetFloatingOrientation(orient) => {
+                if self.config.ui_layout.floating_toolbar_orientation != *orient {
+                    self.config.ui_layout.floating_toolbar_orientation = *orient;
+                    self.persist();
+                }
+            }
             Message::PageInputChanged(raw) => {
                 self.page_input_value = raw.chars().filter(char::is_ascii_digit).take(5).collect();
             }
-            Message::TogglePropertiesDetails => self.props_details_open = !self.props_details_open,
             Message::DismissToast => self.toast = None,
+            _ => return false,
+        }
+        true
+    }
+
+    fn apply_fallback_catalog_sort(&mut self) {
+        if !self.config.viewer.follow_file_manager_sort && !self.catalog.is_empty() {
+            self.catalog.apply_sort(CatalogSort {
+                field: self.config.viewer.fallback_sort_field.into(),
+                descending: self.config.viewer.fallback_sort_descending,
+            });
+            self.refocus_preloader();
+            self.sync_page_input();
+        }
+    }
+
+    fn update_settings_general(&mut self, message: &Message) -> bool {
+        match message {
+            Message::SetLanguage(mode) => {
+                self.config.language = *mode;
+                apply_locale(*mode);
+                self.persist();
+            }
+            Message::ToggleAutoFitWindow => {
+                self.config.viewer.auto_fit_window = !self.config.viewer.auto_fit_window;
+                self.persist();
+            }
+            Message::ToggleSingleInstance => {
+                self.config.viewer.single_instance = !self.config.viewer.single_instance;
+                self.persist();
+            }
+            Message::ToggleLinuxDecorations => {
+                self.config.viewer.linux_system_decorations =
+                    !self.config.viewer.linux_system_decorations;
+                self.persist();
+            }
+            Message::ToggleTaskbarProgress => {
+                self.config.viewer.taskbar_progress = !self.config.viewer.taskbar_progress;
+                self.taskbar
+                    .set_enabled(self.config.viewer.taskbar_progress, None);
+                self.update_taskbar_position();
+                self.persist();
+            }
+            Message::ToggleFollowFmSort => {
+                self.config.viewer.follow_file_manager_sort =
+                    !self.config.viewer.follow_file_manager_sort;
+                self.apply_fallback_catalog_sort();
+                self.persist();
+            }
+            Message::SetFallbackSortField(field) => {
+                self.config.viewer.fallback_sort_field = *field;
+                self.apply_fallback_catalog_sort();
+                self.persist();
+            }
+            Message::ToggleFallbackSortDesc => {
+                self.config.viewer.fallback_sort_descending =
+                    !self.config.viewer.fallback_sort_descending;
+                self.apply_fallback_catalog_sort();
+                self.persist();
+            }
+            Message::ToggleLoopFolder => {
+                self.config.viewer.loop_folder = !self.config.viewer.loop_folder;
+                self.refocus_preloader();
+                self.persist();
+            }
+            Message::SetSlideshowIntervalInput(raw) => {
+                let digits: String = raw.chars().filter(char::is_ascii_digit).take(3).collect();
+                if let Ok(val) = digits.parse::<u16>()
+                    && val >= 1
+                {
+                    self.config.viewer.slideshow_interval_secs = val.clamp(1, 300);
+                    self.slideshow_elapsed = 0.0;
+                    self.persist();
+                }
+            }
+            Message::ToggleSlideshowLoop => {
+                self.config.viewer.slideshow_loop = !self.config.viewer.slideshow_loop;
+                self.persist();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn update_settings_appearance_and_viewer(&mut self, message: &Message) -> bool {
+        match message {
+            Message::SetThemePreference(pref) => {
+                self.config.theme = *pref;
+                self.persist();
+            }
+            Message::SetDarkVariant(variant) => {
+                self.config.dark_variant = *variant;
+                self.persist();
+            }
+            Message::SetAccentColor(color) => {
+                self.config.accent_color.clone_from(color);
+                self.settings_accent_hex = color
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
+                self.persist();
+            }
+            Message::ToggleAccentPicker => {
+                self.settings_accent_picker_open = !self.settings_accent_picker_open;
+            }
+            Message::SettingsAccentHexChanged(raw) => {
+                self.settings_accent_hex = raw.chars().take(7).collect();
+                if let Some(valid_hex) = parse_hex_accent(&self.settings_accent_hex) {
+                    self.config.accent_color = Some(valid_hex);
+                    self.persist();
+                }
+            }
+            Message::SetBackgroundTint(tint) => {
+                self.config.background_tint = (*tint).min(100);
+                self.persist();
+            }
+            Message::SetUiScalePercent(pct) => {
+                self.config.ui_scale_percent =
+                    (*pct).clamp(MIN_UI_SCALE_PERCENT, MAX_UI_SCALE_PERCENT);
+                self.persist();
+                self.sync_win32_chrome();
+            }
+            Message::SetBackdropMode(mode) => {
+                self.config.viewer.backdrop = *mode;
+                self.persist();
+            }
+            Message::ToggleTitleToken(token) => {
+                let enabled = !kadrj_viewer::has_token(&self.config.viewer.title_template, *token);
+                self.config.viewer.title_template =
+                    toggle_token(&self.config.viewer.title_template, *token, enabled);
+                self.persist();
+            }
+            Message::SetTitleTemplate(raw) => {
+                self.config.viewer.title_template.clone_from(raw);
+                self.persist();
+            }
+            Message::ResetTitleTemplate => {
+                self.config.viewer.title_template = DEFAULT_TITLE_TEMPLATE.to_string();
+                self.persist();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn cycle_theme_quick(&mut self) {
+        let label_key = match self.resolved_variant() {
+            ThemeVariant::Dark => {
+                self.config.theme = ThemePreference::Dark;
+                self.config.dark_variant = DarkVariant::Gray;
+                "variant.gray"
+            }
+            ThemeVariant::Gray => {
+                self.config.theme = ThemePreference::Light;
+                "theme.light"
+            }
+            ThemeVariant::Light => {
+                self.config.theme = ThemePreference::Dark;
+                self.config.dark_variant = DarkVariant::Dark;
+                "theme.dark"
+            }
+        };
+        self.persist();
+        self.show_osd(t!(label_key));
+    }
+
+    fn cycle_accent_quick(&mut self) {
+        let current_hex = self
+            .config
+            .accent_color
+            .as_deref()
+            .unwrap_or(ACCENT_PRESETS[0].hex);
+        let next_idx = ACCENT_PRESETS
+            .iter()
+            .position(|preset| preset.hex.eq_ignore_ascii_case(current_hex))
+            .map_or(0, |idx| (idx + 1) % ACCENT_PRESETS.len());
+        let next = &ACCENT_PRESETS[next_idx];
+        self.config.accent_color = (next_idx > 0).then(|| next.hex.to_string());
+        self.settings_accent_hex = next.hex.to_string();
+        self.persist();
+        self.show_osd(next.hex);
+    }
+
+    fn update_settings_input_and_about(&mut self, message: &Message) -> bool {
+        match message {
+            Message::SetWheelImage(action) => {
+                self.config.viewer.wheel_image = *action;
+                self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
+                self.persist();
+            }
+            Message::SetCtrlWheelImage(action) => {
+                self.config.viewer.ctrl_wheel_image = *action;
+                self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
+                self.persist();
+            }
+            Message::SetWheelPdf(action) => {
+                self.config.viewer.wheel_pdf = *action;
+                self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
+                self.persist();
+            }
+            Message::SetCtrlWheelPdf(action) => {
+                self.config.viewer.ctrl_wheel_pdf = *action;
+                self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
+                self.persist();
+            }
+            Message::SetKeymapPreset(preset) => {
+                self.config.keymap.preset = *preset;
+                self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
+                self.persist();
+            }
+            Message::ResetKeymapDefaults => {
+                self.config.keymap = KeymapConfig::default();
+                self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
+                self.persist();
+            }
+            Message::OpenExternalUrl(url) => {
+                if let Err(err) = open_allowed_url(url) {
+                    self.show_toast(ToastTone::Warning, err.to_string(), None);
+                }
+            }
+            Message::OpenConfigFolder => {
+                let cfg_path = KadrjConfig::config_path();
+                if let Some(parent) = cfg_path.parent()
+                    && let Err(err) = open_local_path(parent)
+                {
+                    self.show_toast(ToastTone::Warning, err.to_string(), None);
+                }
+            }
+            Message::CycleTheme => self.cycle_theme_quick(),
+            Message::CycleAccentColor => self.cycle_accent_quick(),
+            Message::ShowPlannedFeature(ver) => {
+                self.active_popover = None;
+                self.show_toast(
+                    ToastTone::Info,
+                    t!("msg.future_feature"),
+                    Some((*ver).to_string()),
+                );
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn update_settings_message(&mut self, message: &Message) -> bool {
+        if self.update_settings_general(message)
+            || self.update_settings_appearance_and_viewer(message)
+            || self.update_settings_input_and_about(message)
+        {
+            return true;
+        }
+        match message {
+            Message::OpenSettings => self.open_settings(None),
+            Message::OpenSettingsTab(tab) => self.open_settings(Some(*tab)),
+            Message::CloseSettings => {
+                self.settings_open = false;
+                self.settings_reset_confirm = false;
+                self.matrix_drag_action = None;
+                self.sync_win32_chrome();
+            }
+            Message::SelectSettingsTab(tab) => {
+                self.settings_tab = *tab;
+                self.settings_search.clear();
+            }
+            Message::SettingsSearchChanged(query) => {
+                self.settings_search.clone_from(query);
+            }
+            Message::ResetSettingsTab(tab) => {
+                reset_tab_defaults(&mut self.config, *tab);
+                apply_locale(self.config.language);
+                self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
+                self.taskbar
+                    .set_enabled(self.config.viewer.taskbar_progress, None);
+                self.settings_accent_hex = self
+                    .config
+                    .accent_color
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
+                self.persist();
+                self.sync_win32_chrome();
+                self.show_toast(ToastTone::Info, t!("settings.page_reset_done"), None);
+            }
+            Message::OpenResetAllConfirm => self.settings_reset_confirm = true,
+            Message::CancelResetAllConfirm => self.settings_reset_confirm = false,
+            Message::ConfirmResetAllSettings => {
+                let placement = self.config.window_placement.clone();
+                self.config = KadrjConfig {
+                    window_placement: placement,
+                    ..KadrjConfig::default()
+                };
+                apply_locale(self.config.language);
+                self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
+                self.taskbar
+                    .set_enabled(self.config.viewer.taskbar_progress, None);
+                self.settings_accent_hex = DEFAULT_ACCENT.to_hex();
+                self.settings_accent_picker_open = false;
+                self.settings_reset_confirm = false;
+                self.persist();
+                self.sync_win32_chrome();
+                self.show_toast(ToastTone::Info, t!("settings.reset_all_done"), None);
+            }
             _ => return false,
         }
         true
@@ -2659,7 +3071,7 @@ impl KadrjApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        if self.update_ui_layout_message(&message) {
+        if self.update_ui_layout_message(&message) || self.update_settings_message(&message) {
             return Task::none();
         }
         match message {
@@ -2767,7 +3179,6 @@ impl KadrjApp {
                 }
                 Task::none()
             }
-            Message::OpenSettingsPlaceholder => self.handle_action(ActionId::OpenSettings),
             other => self.update_window_and_async(other),
         }
     }
@@ -3048,8 +3459,11 @@ impl KadrjApp {
         if let Some(kind) = self.active_popover {
             layers = layers.push(view_active_popover(self, &ui, kind));
         }
-        if self.matrix_modal_open {
-            layers = layers.push(view_matrix_modal(self, &ui));
+        if self.settings_open {
+            layers = layers.push(view_settings_overlay(self, &ui));
+        }
+        if self.settings_reset_confirm {
+            layers = layers.push(view_reset_all_confirm_dialog(&ui));
         }
         if let Some(toast) = &self.toast {
             let toast_el = container(toast_card(

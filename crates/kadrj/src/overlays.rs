@@ -1,28 +1,30 @@
 //! Popover menus (`File`, `QAT`, `Zoom`, `More`, `Context`, `Help`, `SlideshowInterval`),
-//! compact floating editing bar inside viewport, and the Right Block / Floating Bar matrix modal.
+//! and compact floating editing bar inside the viewport.
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    Column, Row, Space, button, column, container, mouse_area, opaque, row, scrollable, slider,
-    text,
+    Column, Row, Space, button, container, mouse_area, opaque, row, slider, text,
 };
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 use kadrj_platform::{ActionPlacement, BottomBarStyle, FloatingBarOrientation};
-use kadrj_ui::{
-    ButtonTone, IconName, UiTheme, action_button, divider, icon, icon_button, toggle_switch,
-};
+use kadrj_ui::{IconName, UiTheme, divider, icon};
 use kadrj_viewer::{
     ActionId, QatActionId, ReservedSpace, ToolActionId, ZoomMode, actions_in_placement,
-    active_qat_actions, configured_action_placement, ordered_tool_actions,
+    active_qat_actions,
 };
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PopoverKind};
 use crate::bottom_bar::tool_icon;
+use crate::settings_view::SettingsTab;
+use crate::top_bar::qat_icon;
 
 const SLIDESHOW_INTERVALS: &[u16] = &[2, 3, 5, 10, 15, 30];
+const URL_RELEASES: &str = "https://github.com/janzimi/kadrj/releases";
+const URL_ISSUES: &str = "https://github.com/janzimi/kadrj/issues";
+const URL_LICENSES: &str = "https://github.com/janzimi/kadrj/blob/main/THIRD_PARTY_NOTICES.md";
 
-fn tool_label(tool: ToolActionId) -> String {
+pub(crate) fn tool_label(tool: ToolActionId) -> String {
     let key = match tool {
         ToolActionId::Properties => "action.props",
         ToolActionId::DeleteToTrash => "action.delete",
@@ -58,6 +60,7 @@ fn qat_label(qat: QatActionId) -> String {
 
 fn pop_item<'a>(
     ui: &UiTheme,
+    leading_icon: Option<IconName>,
     label: impl Into<String>,
     shortcut: Option<&'static str>,
     checked: bool,
@@ -72,11 +75,28 @@ fn pop_item<'a>(
     } else {
         ui.palette.text_primary.to_iced()
     };
+    let icon_col = if on_press.is_none() {
+        ui.palette.text_muted.to_iced()
+    } else if checked {
+        accent
+    } else {
+        ui.palette.text_secondary.to_iced()
+    };
 
+    let left_slot: Element<'a, Message> = if let Some(name) = leading_icon {
+        icon(name, ui.tokens.scaled(14.0), icon_col).into()
+    } else if checked {
+        icon(IconName::Check, ui.tokens.scaled(13.0), accent).into()
+    } else {
+        Space::new().into()
+    };
     let mut content = Row::new().spacing(8).align_y(Vertical::Center);
-    if checked {
-        content = content.push(icon(IconName::Check, 13.0, accent));
-    }
+    content = content.push(
+        container(left_slot)
+            .width(Length::Fixed(ui.tokens.scaled(16.0)))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    );
     content = content
         .push(
             text(label.into())
@@ -89,6 +109,9 @@ fn pop_item<'a>(
                 .color(text_col),
         )
         .push(Space::new().width(Length::Fill));
+    if checked && leading_icon.is_some() {
+        content = content.push(icon(IconName::Check, ui.tokens.scaled(13.0), accent));
+    }
     if let Some(sc) = shortcut {
         content = content.push(
             text(sc)
@@ -135,7 +158,7 @@ fn popover_shell<'a>(
     let panel = container(
         Column::with_children(items)
             .spacing(2)
-            .width(Length::Fixed(244.0)),
+            .width(Length::Fixed(ui.tokens.scaled(268.0))),
     )
     .padding(6.0)
     .style(move |_| container::Style {
@@ -172,6 +195,7 @@ fn view_zoom_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     let mut items = vec![
         pop_item(
             ui,
+            Some(IconName::FitScreen),
             t!("zoom.fit"),
             Some("0"),
             mode == ZoomMode::FitWindow,
@@ -179,6 +203,7 @@ fn view_zoom_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
         ),
         pop_item(
             ui,
+            Some(IconName::FitScreen),
             t!("zoom.fit_width"),
             None,
             mode == ZoomMode::FitWidth,
@@ -186,6 +211,7 @@ fn view_zoom_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
         ),
         pop_item(
             ui,
+            Some(IconName::ZoomIn),
             t!("zoom.actual"),
             Some("1"),
             mode == ZoomMode::Manual && pct == 100,
@@ -197,6 +223,7 @@ fn view_zoom_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     for preset in [25u32, 50, 75, 150, 200, 400] {
         items.push(pop_item(
             ui,
+            None,
             format!("{preset}%"),
             None,
             mode == ZoomMode::Manual && pct == preset,
@@ -227,6 +254,7 @@ fn view_zoom_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
         items.push(divider(ui));
         items.push(pop_item(
             ui,
+            Some(IconName::PdfSpread),
             t!("pdf.cover_separate"),
             None,
             app.config.viewer.pdf_cover_separate,
@@ -255,6 +283,7 @@ fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
             .map(|tool| {
                 pop_item(
                     ui,
+                    Some(tool_icon(tool)),
                     tool_label(tool),
                     None,
                     false,
@@ -278,6 +307,7 @@ fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     };
     items.push(pop_item(
         ui,
+        Some(IconName::LayoutOrientation),
         style_label,
         None,
         false,
@@ -285,10 +315,11 @@ fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     ));
     items.push(pop_item(
         ui,
+        Some(IconName::Settings),
         t!("bar.configure_right"),
         None,
         false,
-        Some(Message::OpenMatrixModal),
+        Some(Message::OpenSettingsTab(SettingsTab::Actions)),
     ));
 
     popover_shell(
@@ -312,6 +343,7 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
         vec![
             pop_item(
                 ui,
+                Some(IconName::FolderOpen),
                 t!("file.open"),
                 Some("Ctrl+O"),
                 false,
@@ -319,6 +351,16 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
             ),
             pop_item(
                 ui,
+                Some(IconName::Image),
+                t!("file.save_as"),
+                Some("Ctrl+Shift+S"),
+                false,
+                has_file.then_some(Message::ShowPlannedFeature("v0.2")),
+            ),
+            divider(ui),
+            pop_item(
+                ui,
+                Some(IconName::Copy),
                 t!("file.copy_image"),
                 Some("Ctrl+C"),
                 false,
@@ -328,6 +370,7 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
             ),
             pop_item(
                 ui,
+                Some(IconName::Copy),
                 t!("file.copy_path"),
                 None,
                 false,
@@ -335,6 +378,7 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
             ),
             pop_item(
                 ui,
+                Some(IconName::Plus),
                 t!("file.paste_image"),
                 Some("Ctrl+V"),
                 false,
@@ -343,6 +387,7 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
             divider(ui),
             pop_item(
                 ui,
+                Some(IconName::Printer),
                 t!("file.print"),
                 Some("Ctrl+P"),
                 false,
@@ -350,18 +395,36 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
             ),
             pop_item(
                 ui,
+                Some(IconName::FolderOpen),
                 t!("file.open_folder"),
                 None,
                 false,
                 has_file.then_some(Message::OpenContainingFolder),
             ),
+            pop_item(
+                ui,
+                Some(IconName::Monitor),
+                t!("file.open_with"),
+                None,
+                false,
+                has_file.then_some(Message::ShowPlannedFeature("v0.4")),
+            ),
             divider(ui),
             pop_item(
                 ui,
+                Some(IconName::Fullscreen),
                 t!("file.fullscreen"),
                 Some("F11"),
                 app.fullscreen,
                 Some(Message::ToggleFullscreen),
+            ),
+            pop_item(
+                ui,
+                Some(IconName::Close),
+                t!("file.exit"),
+                Some("Alt+F4"),
+                false,
+                Some(Message::WindowClose),
             ),
         ],
         Horizontal::Left,
@@ -393,6 +456,7 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
         vec![
             pop_item(
                 ui,
+                Some(IconName::Copy),
                 t!("file.copy_image"),
                 Some("Ctrl+C"),
                 false,
@@ -402,6 +466,7 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
             ),
             pop_item(
                 ui,
+                Some(IconName::Copy),
                 t!("file.copy_path"),
                 None,
                 false,
@@ -409,6 +474,7 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
             ),
             pop_item(
                 ui,
+                Some(IconName::FolderOpen),
                 t!("file.open_folder"),
                 None,
                 false,
@@ -417,6 +483,7 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
             divider(ui),
             pop_item(
                 ui,
+                Some(IconName::Info),
                 t!("action.props"),
                 Some("Ctrl+I"),
                 app.config.ui_layout.show_properties_panel,
@@ -424,6 +491,7 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
             ),
             pop_item(
                 ui,
+                Some(IconName::Trash),
                 t!("action.delete"),
                 Some("Del"),
                 false,
@@ -433,6 +501,67 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
         align_x,
         align_y,
         pad,
+    )
+}
+
+fn view_help_popover<'a>(ui: &UiTheme) -> Element<'a, Message> {
+    popover_shell(
+        ui,
+        vec![
+            pop_item(
+                ui,
+                Some(IconName::Monitor),
+                t!("help.shortcuts"),
+                None,
+                false,
+                Some(Message::OpenSettingsTab(SettingsTab::Input)),
+            ),
+            pop_item(
+                ui,
+                Some(IconName::Refresh),
+                t!("help.check_updates"),
+                None,
+                false,
+                Some(Message::OpenExternalUrl(URL_RELEASES)),
+            ),
+            pop_item(
+                ui,
+                Some(IconName::Warning),
+                t!("help.report_issue"),
+                None,
+                false,
+                Some(Message::OpenExternalUrl(URL_ISSUES)),
+            ),
+            divider(ui),
+            pop_item(
+                ui,
+                Some(IconName::FolderOpen),
+                t!("help.open_config_dir"),
+                None,
+                false,
+                Some(Message::OpenConfigFolder),
+            ),
+            pop_item(
+                ui,
+                Some(IconName::FilePdf),
+                t!("help.licenses"),
+                None,
+                false,
+                Some(Message::OpenExternalUrl(URL_LICENSES)),
+            ),
+            divider(ui),
+            pop_item(
+                ui,
+                Some(IconName::Info),
+                t!("help.about"),
+                None,
+                false,
+                Some(Message::OpenSettingsTab(SettingsTab::About)),
+            ),
+        ],
+        Horizontal::Left,
+        Vertical::Top,
+        Padding::from([40.0, 220.0]),
     )
 }
 
@@ -450,6 +579,7 @@ pub fn view_active_popover<'a>(
                 .map(|&qat| {
                     pop_item(
                         ui,
+                        Some(qat_icon(qat)),
                         qat_label(qat),
                         None,
                         active.contains(&qat),
@@ -468,16 +598,7 @@ pub fn view_active_popover<'a>(
         PopoverKind::Zoom => view_zoom_popover(app, ui),
         PopoverKind::More => view_more_popover(app, ui),
         PopoverKind::Context => view_context_popover(app, ui),
-        PopoverKind::Help => popover_shell(
-            ui,
-            vec![
-                pop_item(ui, "KadrJ v0.1.0 (AGPL-3.0)", None, false, None),
-                pop_item(ui, t!("about.desc"), None, false, None),
-            ],
-            Horizontal::Left,
-            Vertical::Top,
-            Padding::from([40.0, 220.0]),
-        ),
+        PopoverKind::Help => view_help_popover(ui),
         PopoverKind::SlideshowInterval => {
             let current = app.config.viewer.slideshow_interval_secs;
             let items = SLIDESHOW_INTERVALS
@@ -485,6 +606,7 @@ pub fn view_active_popover<'a>(
                 .map(|&secs| {
                     pop_item(
                         ui,
+                        None,
                         format!("{secs} s"),
                         None,
                         current == secs,
@@ -627,7 +749,7 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
         ui,
         IconName::Settings,
         false,
-        Some(Message::OpenMatrixModal),
+        Some(Message::OpenSettingsTab(SettingsTab::Actions)),
     ));
 
     let bar_content: Element<'a, Message> = if vertical {
@@ -678,277 +800,5 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
             .align_x(Horizontal::Right)
             .align_y(align_y)
             .into(),
-    )
-}
-
-fn placement_chip<'a>(
-    ui: &UiTheme,
-    label: impl Into<String>,
-    selected: bool,
-    on_press: Message,
-) -> Element<'a, Message> {
-    let accent = ui.palette.accent.to_iced();
-    let accent_soft = ui.palette.accent.to_iced_alpha(0.18);
-    let border_col = if selected {
-        accent
-    } else {
-        ui.palette.border.to_iced()
-    };
-    let text_col = if selected {
-        ui.palette.accent_fg.to_iced()
-    } else {
-        ui.palette.text_secondary.to_iced()
-    };
-
-    button(
-        text(label.into())
-            .size(ui.tokens.text.micro)
-            .color(text_col),
-    )
-    .padding(Padding::from([3.0, 8.0]))
-    .on_press(on_press)
-    .style(move |_, _| button::Style {
-        background: Some(Background::Color(if selected {
-            accent_soft
-        } else {
-            Color::TRANSPARENT
-        })),
-        text_color: text_col,
-        border: Border {
-            color: border_col,
-            width: 1.0,
-            radius: 5.0.into(),
-        },
-        ..button::Style::default()
-    })
-    .into()
-}
-
-fn order_btn<'a>(
-    ui: &UiTheme,
-    glyph: &'static str,
-    on_press: Option<Message>,
-) -> Element<'a, Message> {
-    let hover_bg = ui.palette.surface_hover.to_iced();
-    let fg = if on_press.is_some() {
-        ui.palette.text_secondary.to_iced()
-    } else {
-        ui.palette.text_muted.to_iced()
-    };
-    button(text(glyph).size(ui.tokens.text.micro).color(fg))
-        .padding(Padding::from([2.0, 5.0]))
-        .on_press_maybe(on_press)
-        .style(move |_, status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if hovered {
-                    hover_bg
-                } else {
-                    Color::TRANSPARENT
-                })),
-                border: Border {
-                    radius: 4.0.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
-            }
-        })
-        .into()
-}
-
-fn view_matrix_floating_controls<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let orient_label =
-        if app.config.ui_layout.floating_toolbar_orientation == FloatingBarOrientation::Vertical {
-            "↕"
-        } else {
-            "↔"
-        };
-
-    column![
-        row![
-            text(t!("matrix.floating_toggle").into_owned())
-                .size(ui.tokens.text.body)
-                .color(ui.palette.text_primary.to_iced()),
-            Space::new().width(Length::Fill),
-            toggle_switch(
-                ui,
-                app.config.ui_layout.floating_toolbar_enabled,
-                Some(Message::ToggleFloatingToolbar),
-            ),
-            action_button(
-                ui,
-                orient_label,
-                None,
-                ButtonTone::Secondary,
-                Some(Message::ToggleFloatingOrientation),
-            ),
-        ]
-        .spacing(8)
-        .align_y(Vertical::Center),
-        text(t!("matrix.floating_note").into_owned())
-            .size(ui.tokens.text.caption)
-            .color(ui.palette.text_muted.to_iced()),
-        divider(ui),
-    ]
-    .spacing(8)
-    .into()
-}
-
-fn view_matrix_tool_row<'a>(
-    app: &'a KadrjApp,
-    ui: &UiTheme,
-    tool: ToolActionId,
-    idx: usize,
-    total: usize,
-) -> Element<'a, Message> {
-    let current = configured_action_placement(&app.config.ui_layout, tool);
-    let choices = row![
-        placement_chip(
-            ui,
-            t!("matrix.col_right"),
-            current == ActionPlacement::Right,
-            Message::SetActionPlacement(tool, ActionPlacement::Right),
-        ),
-        placement_chip(
-            ui,
-            t!("matrix.col_more"),
-            current == ActionPlacement::More,
-            Message::SetActionPlacement(tool, ActionPlacement::More),
-        ),
-        placement_chip(
-            ui,
-            t!("matrix.col_floating"),
-            current == ActionPlacement::Floating,
-            Message::SetActionPlacement(tool, ActionPlacement::Floating),
-        ),
-        placement_chip(
-            ui,
-            t!("matrix.col_hidden"),
-            current == ActionPlacement::Hidden,
-            Message::SetActionPlacement(tool, ActionPlacement::Hidden),
-        ),
-    ]
-    .spacing(4);
-
-    row![
-        order_btn(
-            ui,
-            "↑",
-            (idx > 0).then_some(Message::MoveToolActionOrder(tool, -1)),
-        ),
-        order_btn(
-            ui,
-            "↓",
-            (idx + 1 < total).then_some(Message::MoveToolActionOrder(tool, 1)),
-        ),
-        text(tool_label(tool))
-            .size(ui.tokens.text.caption)
-            .color(ui.palette.text_primary.to_iced())
-            .width(Length::Fill),
-        choices,
-    ]
-    .spacing(6)
-    .align_y(Vertical::Center)
-    .into()
-}
-
-pub fn view_matrix_modal<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let ordered = ordered_tool_actions(&app.config.ui_layout);
-    let total = ordered.len();
-
-    let mut rows = Column::new()
-        .spacing(8)
-        .push(view_matrix_floating_controls(app, ui));
-    for (idx, tool) in ordered.into_iter().enumerate() {
-        rows = rows.push(view_matrix_tool_row(app, ui, tool, idx, total));
-    }
-
-    let header = row![
-        text(t!("matrix.title").into_owned())
-            .size(ui.tokens.text.section)
-            .font(ui.tokens.fonts.semibold)
-            .color(ui.palette.text_primary.to_iced()),
-        Space::new().width(Length::Fill),
-        icon_button(
-            ui,
-            IconName::Close,
-            ButtonTone::Ghost,
-            Some(Message::CloseMatrixModal),
-        ),
-    ]
-    .align_y(Vertical::Center);
-
-    let footer = row![
-        action_button(
-            ui,
-            t!("bar.edit_reset"),
-            None,
-            ButtonTone::Secondary,
-            Some(Message::ResetActionMatrix),
-        ),
-        Space::new().width(Length::Fill),
-        action_button(
-            ui,
-            t!("bar.edit_done"),
-            Some(IconName::Check),
-            ButtonTone::Primary,
-            Some(Message::CloseMatrixModal),
-        ),
-    ]
-    .spacing(8)
-    .align_y(Vertical::Center);
-
-    let bg = ui.palette.surface.to_iced();
-    let border_col = ui.palette.border_strong.to_iced();
-    let radius = ui.tokens.radius.lg;
-    let shadow_col = ui
-        .palette
-        .shadow_color
-        .to_iced_alpha(ui.palette.dialog_shadow_alpha);
-    let scrim = ui
-        .palette
-        .shadow_color
-        .to_iced_alpha(ui.palette.scrim_alpha);
-
-    let dialog_box = container(
-        column![
-            header,
-            divider(ui),
-            scrollable(rows).height(Length::Fixed(360.0)),
-            divider(ui),
-            footer,
-        ]
-        .spacing(12)
-        .width(Length::Fill),
-    )
-    .max_width(ui.tokens.scaled(680.0))
-    .width(Length::Fill)
-    .padding(18.0)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        border: Border {
-            color: border_col,
-            width: 1.0,
-            radius: radius.into(),
-        },
-        shadow: Shadow {
-            color: shadow_col,
-            offset: Vector::new(0.0, 12.0),
-            blur_radius: 28.0,
-        },
-        ..container::Style::default()
-    });
-
-    opaque(
-        container(dialog_box)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .padding(20.0)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(scrim)),
-                ..container::Style::default()
-            }),
     )
 }

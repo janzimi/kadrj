@@ -202,6 +202,27 @@ pub fn move_tool_action_order(
     true
 }
 
+pub fn reorder_tool_action(
+    cfg: &mut UiLayoutConfig,
+    dragged: ToolActionId,
+    target: ToolActionId,
+) -> bool {
+    if dragged == target {
+        return false;
+    }
+    let mut ordered = ordered_tool_actions(cfg);
+    let Some(from_idx) = ordered.iter().position(|&item| item == dragged) else {
+        return false;
+    };
+    let Some(to_idx) = ordered.iter().position(|&item| item == target) else {
+        return false;
+    };
+    let item = ordered.remove(from_idx);
+    ordered.insert(to_idx, item);
+    cfg.action_order = ordered.into_iter().map(|act| act.id().to_string()).collect();
+    true
+}
+
 pub fn reset_action_matrix(cfg: &mut UiLayoutConfig) {
     cfg.action_placements.clear();
     cfg.action_order.clear();
@@ -386,8 +407,9 @@ mod tests {
     use super::{
         QatActionId, SEPARATOR_ITEM, ToolActionId, actions_in_placement, active_qat_actions,
         effective_action_placement, insert_block_separator, move_block_item, move_bottom_block,
-        move_tool_action_order, ordered_tool_actions, remove_block_separator, reset_action_matrix,
-        reset_bottom_bar_layout, resolved_block_items, set_action_placement, toggle_qat_action,
+        move_tool_action_order, ordered_tool_actions, remove_block_separator, reorder_tool_action,
+        reset_action_matrix, reset_bottom_bar_layout, resolved_block_items, set_action_placement,
+        toggle_qat_action,
     };
 
     #[test]
@@ -430,6 +452,16 @@ mod tests {
         assert_eq!(
             actions_in_placement(&cfg, ActionPlacement::Right),
             vec![ToolActionId::DeleteToTrash, ToolActionId::Properties]
+        );
+
+        assert!(reorder_tool_action(
+            &mut cfg,
+            ToolActionId::FlipHorizontal,
+            ToolActionId::RotateLeft
+        ));
+        assert_eq!(
+            actions_in_placement(&cfg, ActionPlacement::Floating)[0],
+            ToolActionId::FlipHorizontal
         );
 
         set_action_placement(

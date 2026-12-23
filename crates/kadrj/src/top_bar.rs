@@ -15,11 +15,11 @@ use rust_i18n::t;
 use crate::app::{KadrjApp, Message, PopoverKind};
 
 const TOP_BAR_HEIGHT: f32 = 36.0;
-const HAMBURGER_BTN_SIZE: f32 = 26.0;
+const HAMBURGER_BTN_SIZE: f32 = 30.0;
 const QAT_BTN_SIZE: f32 = 24.0;
 const QAT_DROP_WIDTH: f32 = 18.0;
 const PIN_BTN_WIDTH: f32 = 30.0;
-const WIN_CTRL_WIDTH: f32 = 40.0;
+const WIN_CTRL_WIDTH: f32 = 46.0;
 
 fn show_custom_window_controls(app: &KadrjApp) -> bool {
     #[cfg(windows)]
@@ -38,8 +38,13 @@ pub fn top_bar_chrome_metrics(app: &KadrjApp, ui: &UiTheme) -> Win32ChromeMetric
     let top_bar_height = ui.tokens.scaled(TOP_BAR_HEIGHT);
     let custom_controls = show_custom_window_controls(app);
     let ctrl_w = ui.tokens.scaled(WIN_CTRL_WIDTH);
-    let pin_w = if always_on_top_supported(app.backend) {
-        ui.tokens.scaled(PIN_BTN_WIDTH) + 4.0
+    let layout = &app.config.ui_layout;
+    let show_pin = layout.show_top_pin && always_on_top_supported(app.backend);
+    let quick_count = usize::from(show_pin)
+        + usize::from(layout.show_top_theme_toggle)
+        + usize::from(layout.show_top_accent_cycle);
+    let quick_w = if quick_count > 0 {
+        (quick_count as f32) * (ui.tokens.scaled(PIN_BTN_WIDTH) + 2.0) + 4.0
     } else {
         0.0
     };
@@ -58,15 +63,15 @@ pub fn top_bar_chrome_metrics(app: &KadrjApp, ui: &UiTheme) -> Win32ChromeMetric
     Win32ChromeMetrics {
         top_bar_height,
         left_interactive_w,
-        right_interactive_w: controls_total_w + pin_w,
+        right_interactive_w: controls_total_w + quick_w,
         max_btn_right_offset: if custom_controls { ctrl_w } else { 0.0 },
         max_btn_width: if custom_controls { ctrl_w } else { 0.0 },
         fullscreen: app.fullscreen,
-        overlay_active: app.active_popover.is_some() || app.matrix_modal_open,
+        overlay_active: app.active_popover.is_some() || app.settings_open,
     }
 }
 
-fn qat_icon(action: QatActionId) -> IconName {
+pub(crate) fn qat_icon(action: QatActionId) -> IconName {
     match action {
         QatActionId::Filmstrip => IconName::SidebarLeft,
         QatActionId::Print => IconName::Printer,
@@ -86,7 +91,7 @@ fn qat_message(action: QatActionId) -> Message {
         QatActionId::CopyImage => Message::TriggerAction(ActionId::CopyImage),
         QatActionId::Fullscreen => Message::ToggleFullscreen,
         QatActionId::Properties => Message::ToggleProperties,
-        QatActionId::Settings => Message::OpenSettingsPlaceholder,
+        QatActionId::Settings => Message::OpenSettings,
     }
 }
 
@@ -208,7 +213,7 @@ fn win_control_button<'a>(
     let icon_color = if force_hover { active_text } else { idle_text };
 
     button(
-        container(icon(icon_name, ui.tokens.scaled(12.0), icon_color))
+        container(icon(icon_name, ui.tokens.scaled(18.0), icon_color))
             .width(Length::Fixed(ui.tokens.scaled(WIN_CTRL_WIDTH)))
             .height(Length::Fill)
             .align_x(Horizontal::Center)
@@ -233,6 +238,55 @@ fn win_control_button<'a>(
     .into()
 }
 
+fn accent_cycle_button<'a>(ui: &UiTheme) -> Element<'a, Message> {
+    let dot_fill = ui.palette.accent.to_iced();
+    let dot_border = ui.palette.border_strong.to_iced();
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let radius = ui.tokens.radius.sm;
+    let dot_sz = ui.tokens.scaled(12.0);
+
+    let dot = container(
+        Space::new()
+            .width(Length::Fixed(dot_sz))
+            .height(Length::Fixed(dot_sz)),
+    )
+    .style(move |_| container::Style {
+        background: Some(Background::Color(dot_fill)),
+        border: Border {
+            color: dot_border,
+            width: 1.0,
+            radius: (dot_sz / 2.0).into(),
+        },
+        ..container::Style::default()
+    });
+
+    button(
+        container(dot)
+            .width(Length::Fixed(ui.tokens.scaled(PIN_BTN_WIDTH)))
+            .height(Length::Fixed(ui.tokens.scaled(26.0)))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .padding(0)
+    .on_press(Message::CycleAccentColor)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered {
+                hover_bg
+            } else {
+                Color::TRANSPARENT
+            })),
+            border: Border {
+                radius: radius.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
 fn build_left_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let mut left = Row::new().spacing(2).align_y(Vertical::Center);
     let hamburger_sz = ui.tokens.scaled(HAMBURGER_BTN_SIZE);
@@ -241,7 +295,7 @@ fn build_left_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> 
         IconName::Menu,
         hamburger_sz,
         hamburger_sz,
-        ui.tokens.scaled(15.0),
+        ui.tokens.scaled(18.0),
         app.inline_menu_open,
         Message::ToggleInlineMenu,
     ));
@@ -264,7 +318,7 @@ fn build_left_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> 
                 ui,
                 t!("menu.settings"),
                 false,
-                Message::OpenSettingsPlaceholder,
+                Message::OpenSettings,
             ))
             .push(inline_menu_button(
                 ui,
@@ -340,9 +394,34 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
         .align_y(Vertical::Center)
         .height(Length::Fill);
 
-    if always_on_top_supported(app.backend) {
-        right = right.push(
-            container(bar_icon_button(
+    let layout = &app.config.ui_layout;
+    let show_pin = layout.show_top_pin && always_on_top_supported(app.backend);
+    let mut quick_row = Row::new().spacing(2).align_y(Vertical::Center);
+    let mut has_quick = false;
+
+    if layout.show_top_accent_cycle {
+        quick_row = quick_row.push(accent_cycle_button(ui));
+        has_quick = true;
+    }
+    if layout.show_top_theme_toggle {
+        let theme_icon = if ui.palette.variant.is_light() {
+            IconName::Sun
+        } else {
+            IconName::Moon
+        };
+        quick_row = quick_row.push(bar_icon_button(
+            ui,
+            theme_icon,
+            ui.tokens.scaled(PIN_BTN_WIDTH),
+            ui.tokens.scaled(26.0),
+            ui.tokens.scaled(14.0),
+            false,
+            Message::CycleTheme,
+        ));
+        has_quick = true;
+    }
+    if show_pin {
+        quick_row = quick_row.push(bar_icon_button(
                 ui,
                 IconName::Pin,
                 ui.tokens.scaled(PIN_BTN_WIDTH),
@@ -350,7 +429,12 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
                 ui.tokens.scaled(14.0),
                 app.config.viewer.always_on_top,
                 Message::ToggleAlwaysOnTop,
-            ))
+        ));
+        has_quick = true;
+    }
+    if has_quick {
+        right = right.push(
+            container(quick_row)
             .padding(Padding {
                 top: 0.0,
                 right: 4.0,

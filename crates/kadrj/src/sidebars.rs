@@ -534,71 +534,39 @@ fn prop_row<'a>(
     .into()
 }
 
-fn view_exif_summary_card<'a>(
-    ui: &UiTheme,
-    exif: &kadrj_viewer::ExifSummary,
-) -> Element<'a, Message> {
-    let card_bg = ui.palette.canvas.to_iced();
-    let border_col = ui.palette.border.to_iced();
-    let sub_parts: Vec<String> = [
-        &exif.focal_length,
-        &exif.aperture,
-        &exif.shutter_speed,
-        &exif.iso,
-    ]
-    .into_iter()
-    .flatten()
-    .cloned()
-    .collect();
-    container(
-        column![
-            text(exif.camera.clone().unwrap_or_else(|| "EXIF".to_string()))
-                .size(ui.tokens.text.caption)
-                .font(ui.tokens.fonts.semibold)
-                .color(ui.palette.text_primary.to_iced()),
-            text(sub_parts.join(" · "))
-                .size(ui.tokens.text.micro)
-                .font(ui.tokens.fonts.mono)
-                .color(ui.palette.text_muted.to_iced()),
-        ]
-        .spacing(4),
-    )
-    .width(Length::Fill)
-    .padding(Padding::from([8.0, 10.0]))
-    .style(move |_| container::Style {
-        background: Some(Background::Color(card_bg)),
-        border: Border {
-            color: border_col,
-            width: 1.0,
-            radius: 7.0.into(),
-        },
-        ..container::Style::default()
-    })
-    .into()
-}
-
 fn view_props_details<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let mut table = Column::new().spacing(4);
-    let details = app
-        .active_properties
-        .as_ref()
-        .and_then(|p| p.exif.as_ref())
-        .map_or(&[][..], |e| e.details.as_slice());
-    if details.is_empty() {
+    let mut table = Column::new().spacing(6);
+    let exif = app.active_properties.as_ref().and_then(|p| p.exif.as_ref());
+
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if let Some(meta) = exif {
+        let has_combined_camera = meta.camera.is_some();
+        if let Some(camera) = &meta.camera {
+            rows.push(("Camera".to_string(), camera.clone()));
+        }
+        for (k, v) in &meta.details {
+            if has_combined_camera && (k == "Camera" || k == "Make") {
+                continue;
+            }
+            rows.push((k.clone(), v.clone()));
+        }
+    }
+
+    if rows.is_empty() {
         table = table.push(
             text(t!("props.no_meta").into_owned())
                 .size(ui.tokens.text.micro)
                 .color(ui.palette.text_muted.to_iced()),
         );
     } else {
-        for (k, v) in details {
+        for (k, v) in rows {
             table = table.push(
                 row![
-                    text(k.clone())
+                    text(k)
                         .size(ui.tokens.text.micro)
                         .color(ui.palette.text_muted.to_iced())
                         .width(Length::FillPortion(2)),
-                    text(v.clone())
+                    text(v)
                         .size(ui.tokens.text.micro)
                         .font(ui.tokens.fonts.mono)
                         .color(ui.palette.text_primary.to_iced())
@@ -609,42 +577,6 @@ fn view_props_details<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messag
         }
     }
     table.into()
-}
-
-fn view_details_toggle<'a>(ui: &UiTheme, open: bool) -> Element<'a, Message> {
-    let card_bg = ui.palette.canvas.to_iced();
-    let hover_bg = ui.palette.surface_hover.to_iced();
-    let border_col = ui.palette.border.to_iced();
-    let indicator = if open { "▴" } else { "▾" };
-    button(
-        row![
-            text(t!("props.details").into_owned())
-                .size(ui.tokens.text.caption)
-                .font(ui.tokens.fonts.semibold)
-                .color(ui.palette.text_primary.to_iced()),
-            Space::new().width(Length::Fill),
-            text(indicator)
-                .size(ui.tokens.text.caption)
-                .color(ui.palette.text_secondary.to_iced()),
-        ]
-        .align_y(Vertical::Center),
-    )
-    .width(Length::Fill)
-    .padding(Padding::from([7.0, 10.0]))
-    .on_press(Message::TogglePropertiesDetails)
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(if hovered { hover_bg } else { card_bg })),
-            border: Border {
-                color: border_col,
-                width: 1.0,
-                radius: 7.0.into(),
-            },
-            ..button::Style::default()
-        }
-    })
-    .into()
 }
 
 pub fn view_properties_panel<'a>(
@@ -715,12 +647,6 @@ pub fn view_properties_panel<'a>(
                 app.total_pages().to_string(),
             ));
         }
-
-        if let Some(exif) = &props.exif
-            && exif.has_camera_info()
-        {
-            content = content.push(view_exif_summary_card(ui, exif));
-        }
     }
 
     if let Some(pdf_info) = &app.pdf_info {
@@ -736,11 +662,15 @@ pub fn view_properties_panel<'a>(
         }
     }
 
-    content = content.push(view_details_toggle(ui, app.props_details_open));
-
-    if app.props_details_open {
-        content = content.push(view_props_details(app, ui));
-    }
+    content = content
+        .push(hairline_h(ui))
+        .push(
+            text(t!("props.details").into_owned())
+                .size(ui.tokens.text.micro)
+                .font(ui.tokens.fonts.semibold)
+                .color(ui.palette.text_muted.to_iced()),
+        )
+        .push(view_props_details(app, ui));
 
     let panel_body = container(
         column![
