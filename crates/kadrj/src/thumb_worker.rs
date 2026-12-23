@@ -277,12 +277,7 @@ impl FileThumbWorker {
         self.shared.lock().tiff_queue.clear();
     }
 
-    pub fn enqueue_tiff_pages(
-        &self,
-        generation: u64,
-        doc: LazyTiffDocument,
-        page_order: &[usize],
-    ) {
+    pub fn enqueue_tiff_pages(&self, generation: u64, doc: LazyTiffDocument, page_order: &[usize]) {
         let mut guard = self.shared.lock();
         if guard.tiff_generation == generation
             && guard.tiff_queue.len() == page_order.len()

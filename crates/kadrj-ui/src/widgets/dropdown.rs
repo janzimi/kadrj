@@ -90,7 +90,7 @@ where
                     (pal.surface_hover.to_iced(), pal.border_strong.to_iced())
                 }
                 pick_list::Status::Opened { .. } => {
-                    (pal.surface_pressed.to_iced(), pal.accent.to_iced())
+                    (pal.surface_pressed.to_iced(), pal.accent_border.to_iced())
                 }
             };
             style.text_color = pal.text_primary.to_iced();

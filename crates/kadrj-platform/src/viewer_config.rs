@@ -18,6 +18,12 @@ pub const DEFAULT_SIDEBAR_WIDTH_PX: u16 = 144;
 pub const MIN_EDGE_NAV_SIZE_PX: u16 = 24;
 pub const MAX_EDGE_NAV_SIZE_PX: u16 = 64;
 pub const DEFAULT_EDGE_NAV_SIZE_PX: u16 = 36;
+pub const MIN_FIXED_WINDOW_WIDTH: u32 = 320;
+pub const MAX_FIXED_WINDOW_WIDTH: u32 = 7680;
+pub const DEFAULT_FIXED_WINDOW_WIDTH: u32 = 1024;
+pub const MIN_FIXED_WINDOW_HEIGHT: u32 = 240;
+pub const MAX_FIXED_WINDOW_HEIGHT: u32 = 4320;
+pub const DEFAULT_FIXED_WINDOW_HEIGHT: u32 = 680;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +172,55 @@ pub enum EdgeNavIconStyle {
     DoubleChevron,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiShadowLevel {
+    Off,
+    #[default]
+    Subtle,
+    Medium,
+    Strong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageDefaultZoom {
+    #[default]
+    FitDownscaleOnly,
+    FitStretch,
+    FitWidth,
+    Actual100,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfDefaultZoom {
+    #[default]
+    FitWindow,
+    FitWidth,
+    Actual100,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowBehaviorMode {
+    #[default]
+    RememberLast,
+    AutoFitImage,
+    StartMaximized,
+    FixedSize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileNavBoundaryMode {
+    #[default]
+    AllFiles,
+    ImagesOnly,
+    Off,
+    Ask,
+}
+
 fn deserialize_lenient_block_list<'de, D>(
     deserializer: D,
 ) -> Result<Vec<BottomBarBlockId>, D::Error>
@@ -261,6 +316,22 @@ pub struct ViewerConfig {
     pub fallback_sort_descending: bool,
     pub auto_fit_window: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub window_behavior: WindowBehaviorMode,
+    pub fixed_window_width: u32,
+    pub fixed_window_height: u32,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub default_image_zoom: ImageDefaultZoom,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub default_pdf_zoom: PdfDefaultZoom,
+    pub remember_file_state: bool,
+    pub reset_zoom_on_window_shrink: bool,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub nav_boundary_images: FileNavBoundaryMode,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub nav_boundary_tiff: FileNavBoundaryMode,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub nav_boundary_pdf: FileNavBoundaryMode,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub backdrop: BackdropMode,
     pub taskbar_progress: bool,
     pub always_on_top: bool,
@@ -301,6 +372,16 @@ impl Default for ViewerConfig {
             fallback_sort_field: FallbackSortField::NaturalName,
             fallback_sort_descending: false,
             auto_fit_window: false,
+            window_behavior: WindowBehaviorMode::RememberLast,
+            fixed_window_width: DEFAULT_FIXED_WINDOW_WIDTH,
+            fixed_window_height: DEFAULT_FIXED_WINDOW_HEIGHT,
+            default_image_zoom: ImageDefaultZoom::FitDownscaleOnly,
+            default_pdf_zoom: PdfDefaultZoom::FitWindow,
+            remember_file_state: true,
+            reset_zoom_on_window_shrink: true,
+            nav_boundary_images: FileNavBoundaryMode::ImagesOnly,
+            nav_boundary_tiff: FileNavBoundaryMode::Ask,
+            nav_boundary_pdf: FileNavBoundaryMode::Off,
             backdrop: BackdropMode::Auto,
             taskbar_progress: true,
             always_on_top: false,
@@ -336,6 +417,13 @@ impl ViewerConfig {
         self.edge_nav_size_px = self
             .edge_nav_size_px
             .clamp(MIN_EDGE_NAV_SIZE_PX, MAX_EDGE_NAV_SIZE_PX);
+        self.fixed_window_width = self
+            .fixed_window_width
+            .clamp(MIN_FIXED_WINDOW_WIDTH, MAX_FIXED_WINDOW_WIDTH);
+        self.fixed_window_height = self
+            .fixed_window_height
+            .clamp(MIN_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_HEIGHT);
+        self.auto_fit_window = self.window_behavior == WindowBehaviorMode::AutoFitImage;
         self
     }
 }
@@ -355,6 +443,8 @@ pub struct UiLayoutConfig {
     pub show_properties_panel: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub bottom_bar_style: BottomBarStyle,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub panel_shadows: UiShadowLevel,
     #[serde(deserialize_with = "deserialize_lenient_block_list")]
     pub bottom_bar_blocks: Vec<BottomBarBlockId>,
     pub bottom_bar_items: BTreeMap<String, Vec<String>>,
@@ -366,6 +456,7 @@ pub struct UiLayoutConfig {
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub floating_toolbar_orientation: FloatingBarOrientation,
     pub floating_toolbar_position: Option<(i32, i32)>,
+    pub floating_toolbar_rel: Option<(u16, u16)>,
     #[serde(deserialize_with = "deserialize_lenient_enum_map")]
     pub action_placements: BTreeMap<String, ActionPlacement>,
     pub action_order: Vec<String>,
@@ -385,6 +476,7 @@ impl Default for UiLayoutConfig {
             sidebar_multipage_tab: SidebarDefaultTab::Pages,
             show_properties_panel: false,
             bottom_bar_style: BottomBarStyle::Docked,
+            panel_shadows: UiShadowLevel::Subtle,
             bottom_bar_blocks: default_bottom_bar_blocks(),
             bottom_bar_items: BTreeMap::new(),
             qat_actions: default_qat_actions(),
@@ -394,6 +486,7 @@ impl Default for UiLayoutConfig {
             floating_toolbar_enabled: true,
             floating_toolbar_orientation: FloatingBarOrientation::Horizontal,
             floating_toolbar_position: None,
+            floating_toolbar_rel: None,
             action_placements: BTreeMap::new(),
             action_order: Vec::new(),
             other: BTreeMap::new(),
@@ -410,6 +503,9 @@ impl UiLayoutConfig {
         self.bottom_bar_blocks = normalize_bottom_bar_blocks(self.bottom_bar_blocks);
         self.qat_actions = normalize_unique_ids(self.qat_actions);
         self.action_order = normalize_unique_ids(self.action_order);
+        self.floating_toolbar_rel = self
+            .floating_toolbar_rel
+            .map(|(rx, ry)| (rx.min(1000), ry.min(1000)));
         self.bottom_bar_items = self
             .bottom_bar_items
             .into_iter()
@@ -474,9 +570,12 @@ impl KeymapConfig {
 mod tests {
     use super::{
         ActionPlacement, BackdropMode, BottomBarBlockId, EdgeNavIconStyle, EdgeNavMode,
-        FilmstripThumbSize, FullscreenClickNav, KeymapConfig, KeymapPreset, MAX_EDGE_NAV_SIZE_PX,
-        MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_SIDEBAR_WIDTH_PX, PdfViewMode,
-        SidebarDefaultTab, UiLayoutConfig, ViewerConfig, WheelAction,
+        FileNavBoundaryMode, FilmstripThumbSize, FullscreenClickNav, ImageDefaultZoom,
+        KeymapConfig, KeymapPreset, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT,
+        MAX_FIXED_WINDOW_WIDTH, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
+        MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom,
+        PdfViewMode, SidebarDefaultTab, UiLayoutConfig, UiShadowLevel, ViewerConfig, WheelAction,
+        WindowBehaviorMode,
     };
 
     #[test]
@@ -542,6 +641,27 @@ mod tests {
         assert_eq!(def.edge_nav_icon_style, EdgeNavIconStyle::Chevron);
         assert!(def.edge_nav_backdrop);
         assert!(def.edge_nav_shadow);
+        assert_eq!(def.window_behavior, WindowBehaviorMode::RememberLast);
+        assert_eq!(def.default_image_zoom, ImageDefaultZoom::FitDownscaleOnly);
+        assert_eq!(def.default_pdf_zoom, PdfDefaultZoom::FitWindow);
+        assert!(def.remember_file_state);
+        assert!(def.reset_zoom_on_window_shrink);
+        assert_eq!(def.nav_boundary_images, FileNavBoundaryMode::ImagesOnly);
+        assert_eq!(def.nav_boundary_tiff, FileNavBoundaryMode::Ask);
+        assert_eq!(def.nav_boundary_pdf, FileNavBoundaryMode::Off);
+
+        let fixed_clamped = ViewerConfig {
+            window_behavior: WindowBehaviorMode::FixedSize,
+            fixed_window_width: 100,
+            fixed_window_height: 99_999,
+            ..ViewerConfig::default()
+        }
+        .normalized();
+        assert_eq!(fixed_clamped.fixed_window_width, MIN_FIXED_WINDOW_WIDTH);
+        assert_eq!(fixed_clamped.fixed_window_height, MAX_FIXED_WINDOW_HEIGHT);
+        assert!(!fixed_clamped.auto_fit_window);
+        assert_eq!(MAX_FIXED_WINDOW_WIDTH, 7680);
+        assert_eq!(MIN_FIXED_WINDOW_HEIGHT, 240);
     }
 
     #[test]
@@ -598,6 +718,14 @@ mod tests {
             serde_json::from_str(r#"{"sidebar_thumb_size": "huge"}"#).unwrap();
         assert_eq!(parsed.sidebar_thumb_size, FilmstripThumbSize::Standard);
         assert_eq!(parsed.sidebar_multipage_tab, SidebarDefaultTab::Pages);
+        assert_eq!(parsed.panel_shadows, UiShadowLevel::Subtle);
+
+        let clamped_rel = UiLayoutConfig {
+            floating_toolbar_rel: Some((1500, 500)),
+            ..UiLayoutConfig::default()
+        }
+        .normalized();
+        assert_eq!(clamped_rel.floating_toolbar_rel, Some((1000, 500)));
     }
 
     #[test]

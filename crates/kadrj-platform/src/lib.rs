@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod config;
 pub mod config_store;
+pub mod file_state;
 pub mod fm_sort;
 pub mod fs_open;
 pub mod locale;
@@ -26,6 +27,9 @@ pub use config::{
     MIGRATIONS, ResizerConfig, ResizerFormat, ResizerResizeMode,
 };
 pub use config_store::{ConfigStore, SAVE_DEBOUNCE, STARTUP_WAIT, StartupConfigLoader};
+pub use file_state::{
+    FileStateStore, FileViewState, MAX_FILE_STATES, SavedZoomMode, normalize_file_state_key,
+};
 pub use fm_sort::{
     FileManagerSort, FileManagerSortField, map_windows_sort_column, normalize_dir_key,
     parse_dolphin_directory_ini, query_folder_sort, query_folder_sort_async,
@@ -51,11 +55,14 @@ pub use taskbar::{
 pub use trash_ops::{TrashError, move_to_trash};
 pub use viewer_config::{
     ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle, DEFAULT_EDGE_NAV_SIZE_PX,
-    DEFAULT_SIDEBAR_WIDTH_PX, DEFAULT_SLIDESHOW_INTERVAL_SECS, DEFAULT_TITLE_TEMPLATE,
-    EdgeNavIconStyle, EdgeNavMode, FallbackSortField, FilmstripThumbSize, FloatingBarOrientation,
-    FullscreenClickNav, KeymapConfig, KeymapPreset, MAX_BINDINGS_PER_ACTION, MAX_EDGE_NAV_SIZE_PX,
-    MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_SIDEBAR_WIDTH_PX, PdfViewMode,
-    SidebarDefaultTab, UiLayoutConfig, ViewerConfig, WheelAction,
+    DEFAULT_FIXED_WINDOW_HEIGHT, DEFAULT_FIXED_WINDOW_WIDTH, DEFAULT_SIDEBAR_WIDTH_PX,
+    DEFAULT_SLIDESHOW_INTERVAL_SECS, DEFAULT_TITLE_TEMPLATE, EdgeNavIconStyle, EdgeNavMode,
+    FallbackSortField, FileNavBoundaryMode, FilmstripThumbSize, FloatingBarOrientation,
+    FullscreenClickNav, ImageDefaultZoom, KeymapConfig, KeymapPreset, MAX_BINDINGS_PER_ACTION,
+    MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH, MAX_SIDEBAR_WIDTH_PX,
+    MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX,
+    PdfDefaultZoom, PdfViewMode, SidebarDefaultTab, UiLayoutConfig, UiShadowLevel, ViewerConfig,
+    WheelAction, WindowBehaviorMode,
 };
 pub use win_chrome::{ChromeHitZone, Win32Chrome, Win32ChromeMetrics};
 pub use window_place::{

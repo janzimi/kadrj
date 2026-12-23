@@ -5,18 +5,19 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     Column, Row, Space, button, container, mouse_area, opaque, row, slider, stack, text,
 };
-use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
+use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector, mouse};
 use kadrj_platform::{
     ActionPlacement, BottomBarStyle, EdgeNavIconStyle, EdgeNavMode, FloatingBarOrientation,
+    UiShadowLevel,
 };
-use kadrj_ui::{IconName, UiTheme, divider, icon};
+use kadrj_ui::{ButtonTone, IconName, UiTheme, action_button, divider, icon, modal_dialog};
 use kadrj_viewer::{
     ActionId, QatActionId, ReservedSpace, ToolActionId, ZoomMode, actions_in_placement,
     active_qat_actions,
 };
 use rust_i18n::t;
 
-use crate::app::{KadrjApp, Message, PopoverKind};
+use crate::app::{KadrjApp, Message, PendingBoundaryNav, PopoverKind};
 use crate::bottom_bar::tool_icon;
 use crate::settings_view::SettingsTab;
 use crate::top_bar::qat_icon;
@@ -26,6 +27,42 @@ const SLIDESHOW_INTERVALS: &[u16] = &[2, 3, 5, 10, 15, 30];
 const URL_RELEASES: &str = "https://github.com/janzimi/kadrj/releases";
 const URL_ISSUES: &str = "https://github.com/janzimi/kadrj/issues";
 const URL_LICENSES: &str = "https://github.com/janzimi/kadrj/blob/main/THIRD_PARTY_NOTICES.md";
+const FLOATING_EDGE_MARGIN: f32 = 12.0;
+const FLOATING_SNAP_PX: f32 = 10.0;
+const FLOATING_CENTER_EPS: f32 = 0.005;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PanelShadowKind {
+    Capsule,
+    NavPill,
+    EdgeButton,
+    SideDrawer,
+}
+
+#[must_use]
+pub(crate) fn ui_panel_shadow(ui: &UiTheme, level: UiShadowLevel, kind: PanelShadowKind) -> Shadow {
+    let is_light = ui.palette.variant.is_light();
+    let (alpha_scale, blur_scale, offset_scale) = match level {
+        UiShadowLevel::Off => return Shadow::default(),
+        UiShadowLevel::Subtle => (0.45, 0.48, 0.42),
+        UiShadowLevel::Medium => (0.74, 0.76, 0.70),
+        UiShadowLevel::Strong => (1.0, 1.0, 1.0),
+    };
+    let (base_alpha, base_blur, horiz_shift, vert_drop) = match kind {
+        PanelShadowKind::Capsule => (if is_light { 0.22 } else { 0.40 }, 20.0, 0.0, 7.0),
+        PanelShadowKind::NavPill => (if is_light { 0.14 } else { 0.26 }, 10.0, 0.0, 2.0),
+        PanelShadowKind::EdgeButton => (if is_light { 0.18 } else { 0.34 }, 13.0, 0.0, 4.0),
+        PanelShadowKind::SideDrawer => (if is_light { 0.20 } else { 0.40 }, 20.0, -7.0, 0.0),
+    };
+    Shadow {
+        color: ui
+            .palette
+            .shadow_color
+            .to_iced_alpha(base_alpha * alpha_scale),
+        offset: Vector::new(horiz_shift * offset_scale, vert_drop * offset_scale),
+        blur_radius: base_blur * blur_scale,
+    }
+}
 
 pub(crate) fn tool_label(tool: ToolActionId) -> String {
     let key = match tool {
@@ -149,6 +186,7 @@ fn pop_item<'a>(
 
 fn popover_shell<'a>(
     ui: &UiTheme,
+    shadow_level: UiShadowLevel,
     items: Vec<Element<'a, Message>>,
     align_x: Horizontal,
     align_y: Vertical,
@@ -156,7 +194,7 @@ fn popover_shell<'a>(
 ) -> Element<'a, Message> {
     let bg = ui.palette.surface_raised.to_iced();
     let border_col = ui.palette.border_strong.to_iced();
-    let shadow_col = ui.palette.shadow_color.to_iced_alpha(0.42);
+    let shadow = ui_panel_shadow(ui, shadow_level, PanelShadowKind::Capsule);
 
     let panel = container(
         Column::with_children(items)
@@ -171,11 +209,7 @@ fn popover_shell<'a>(
             width: 1.0,
             radius: 9.0.into(),
         },
-        shadow: Shadow {
-            color: shadow_col,
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
-        },
+        shadow,
         ..container::Style::default()
     });
 
@@ -267,6 +301,7 @@ fn view_zoom_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
 
     popover_shell(
         ui,
+        app.config.ui_layout.panel_shadows,
         items,
         Horizontal::Left,
         Vertical::Bottom,
@@ -327,6 +362,7 @@ fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
 
     popover_shell(
         ui,
+        app.config.ui_layout.panel_shadows,
         items,
         Horizontal::Right,
         Vertical::Bottom,
@@ -343,6 +379,7 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     let has_file = app.active_path.is_some();
     popover_shell(
         ui,
+        app.config.ui_layout.panel_shadows,
         vec![
             pop_item(
                 ui,
@@ -456,6 +493,7 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
     };
     popover_shell(
         ui,
+        app.config.ui_layout.panel_shadows,
         vec![
             pop_item(
                 ui,
@@ -507,9 +545,10 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
     )
 }
 
-fn view_help_popover<'a>(ui: &UiTheme) -> Element<'a, Message> {
+fn view_help_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     popover_shell(
         ui,
+        app.config.ui_layout.panel_shadows,
         vec![
             pop_item(
                 ui,
@@ -592,6 +631,7 @@ pub fn view_active_popover<'a>(
                 .collect();
             popover_shell(
                 ui,
+                app.config.ui_layout.panel_shadows,
                 items,
                 Horizontal::Left,
                 Vertical::Top,
@@ -601,7 +641,7 @@ pub fn view_active_popover<'a>(
         PopoverKind::Zoom => view_zoom_popover(app, ui),
         PopoverKind::More => view_more_popover(app, ui),
         PopoverKind::Context => view_context_popover(app, ui),
-        PopoverKind::Help => view_help_popover(ui),
+        PopoverKind::Help => view_help_popover(app, ui),
         PopoverKind::SlideshowInterval => {
             let current = app.config.viewer.slideshow_interval_secs;
             let items = SLIDESHOW_INTERVALS
@@ -619,6 +659,7 @@ pub fn view_active_popover<'a>(
                 .collect();
             popover_shell(
                 ui,
+                app.config.ui_layout.panel_shadows,
                 items,
                 Horizontal::Center,
                 Vertical::Bottom,
@@ -706,6 +747,164 @@ fn float_sep<'a>(ui: &UiTheme, vertical: bool) -> Element<'a, Message> {
         .into()
 }
 
+fn floating_toolbar_size_for(ui: &UiTheme, tool_count: usize, vertical: bool) -> (f32, f32) {
+    let grip_len = ui.tokens.scaled(22.0);
+    let btn_len = ui.tokens.scaled(26.0);
+    let button_count = tool_count + 2;
+    let sep_total = 10.0;
+    let item_count = button_count + 3;
+    let spacing_total = (item_count.saturating_sub(1) as f32) * 2.0;
+    let main_axis = grip_len + sep_total + (button_count as f32) * btn_len + spacing_total + 14.0;
+    let cross_axis = btn_len + 10.0;
+    if vertical {
+        (cross_axis, main_axis)
+    } else {
+        (main_axis, cross_axis)
+    }
+}
+
+#[must_use]
+pub(crate) fn floating_toolbar_bounds_size(app: &KadrjApp, ui: &UiTheme) -> (f32, f32) {
+    let tools = actions_in_placement(&app.config.ui_layout, ActionPlacement::Floating);
+    let vertical =
+        app.config.ui_layout.floating_toolbar_orientation == FloatingBarOrientation::Vertical;
+    floating_toolbar_size_for(ui, tools.len(), vertical)
+}
+
+fn default_floating_rel(vertical: bool) -> (f32, f32) {
+    if vertical { (1.0, 0.5) } else { (1.0, 0.0) }
+}
+
+fn snap_axis_ratio(offset_px: f32, movable: f32) -> f32 {
+    if movable < 1.0 {
+        return 0.5;
+    }
+    let clamped = offset_px.clamp(0.0, movable);
+    if clamped <= FLOATING_SNAP_PX {
+        0.0
+    } else if movable - clamped <= FLOATING_SNAP_PX {
+        1.0
+    } else if (clamped - movable * 0.5).abs() <= FLOATING_SNAP_PX {
+        0.5
+    } else {
+        (clamped / movable).clamp(0.0, 1.0)
+    }
+}
+
+#[must_use]
+pub(crate) fn rel_permille_from_ratio(rel: (f32, f32)) -> (u16, u16) {
+    (
+        (rel.0.clamp(0.0, 1.0) * 1000.0).round() as u16,
+        (rel.1.clamp(0.0, 1.0) * 1000.0).round() as u16,
+    )
+}
+
+#[must_use]
+pub(crate) fn floating_rel_to_px(
+    rel: (f32, f32),
+    viewport: (f32, f32),
+    bar_size: (f32, f32),
+) -> (f32, f32) {
+    let movable_w = (viewport.0 - bar_size.0 - FLOATING_EDGE_MARGIN * 2.0).max(0.0);
+    let movable_h = (viewport.1 - bar_size.1 - FLOATING_EDGE_MARGIN * 2.0).max(0.0);
+    (
+        FLOATING_EDGE_MARGIN + rel.0.clamp(0.0, 1.0) * movable_w,
+        FLOATING_EDGE_MARGIN + rel.1.clamp(0.0, 1.0) * movable_h,
+    )
+}
+
+#[must_use]
+pub(crate) fn px_to_floating_rel(
+    pos: (f32, f32),
+    viewport: (f32, f32),
+    bar_size: (f32, f32),
+) -> (f32, f32) {
+    let movable_w = (viewport.0 - bar_size.0 - FLOATING_EDGE_MARGIN * 2.0).max(0.0);
+    let movable_h = (viewport.1 - bar_size.1 - FLOATING_EDGE_MARGIN * 2.0).max(0.0);
+    (
+        snap_axis_ratio(pos.0 - FLOATING_EDGE_MARGIN, movable_w),
+        snap_axis_ratio(pos.1 - FLOATING_EDGE_MARGIN, movable_h),
+    )
+}
+
+fn active_floating_rel(app: &KadrjApp) -> (f32, f32) {
+    if let Some(drag) = app.floating_drag {
+        return drag.current_rel;
+    }
+    if let Some((rx, ry)) = app.config.ui_layout.floating_toolbar_rel {
+        return (
+            f32::from(rx.min(1000)) / 1000.0,
+            f32::from(ry.min(1000)) / 1000.0,
+        );
+    }
+    let vertical =
+        app.config.ui_layout.floating_toolbar_orientation == FloatingBarOrientation::Vertical;
+    default_floating_rel(vertical)
+}
+
+#[must_use]
+pub(crate) fn floating_toolbar_origin(app: &KadrjApp, ui: &UiTheme) -> ((f32, f32), (f32, f32)) {
+    let vp = (
+        app.viewport_size.width as f32,
+        app.viewport_size.height as f32,
+    );
+    let bar_size = floating_toolbar_bounds_size(app, ui);
+    let rel = active_floating_rel(app);
+    (floating_rel_to_px(rel, vp, bar_size), rel)
+}
+
+fn place_floating_toolbar<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    bar: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let (rx, ry) = active_floating_rel(app);
+    let vp = (
+        app.viewport_size.width as f32,
+        app.viewport_size.height as f32,
+    );
+    let bar_size = floating_toolbar_bounds_size(app, ui);
+    let movable_w = (vp.0 - bar_size.0 - FLOATING_EDGE_MARGIN * 2.0).max(0.0);
+    let movable_h = (vp.1 - bar_size.1 - FLOATING_EDGE_MARGIN * 2.0).max(0.0);
+
+    let (align_x, left, right) = if (rx - 0.5).abs() <= FLOATING_CENTER_EPS {
+        (Horizontal::Center, 0.0, 0.0)
+    } else if rx > 0.5 {
+        (
+            Horizontal::Right,
+            0.0,
+            FLOATING_EDGE_MARGIN + (1.0 - rx) * movable_w,
+        )
+    } else {
+        (Horizontal::Left, FLOATING_EDGE_MARGIN + rx * movable_w, 0.0)
+    };
+
+    let (align_y, top, bottom) = if (ry - 0.5).abs() <= FLOATING_CENTER_EPS {
+        (Vertical::Center, 0.0, 0.0)
+    } else if ry > 0.5 {
+        (
+            Vertical::Bottom,
+            0.0,
+            FLOATING_EDGE_MARGIN + (1.0 - ry) * movable_h,
+        )
+    } else {
+        (Vertical::Top, FLOATING_EDGE_MARGIN + ry * movable_h, 0.0)
+    };
+
+    container(opaque(bar))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding {
+            top,
+            right,
+            bottom,
+            left,
+        })
+        .align_x(align_x)
+        .align_y(align_y)
+        .into()
+}
+
 pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Element<'a, Message>> {
     if !app.config.ui_layout.floating_toolbar_enabled || app.fullscreen {
         return None;
@@ -719,17 +918,37 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
         app.config.ui_layout.floating_toolbar_orientation == FloatingBarOrientation::Vertical;
     let bg = ui.palette.overlay_surface.to_iced();
     let border_col = ui.palette.overlay_border.to_iced();
-    let shadow_col = ui.palette.shadow_color.to_iced_alpha(0.38);
+    let bar_shadow = ui_panel_shadow(
+        ui,
+        app.config.ui_layout.panel_shadows,
+        PanelShadowKind::Capsule,
+    );
+    let dragging = app.floating_drag.is_some();
+    let grip_col = if dragging {
+        ui.palette.accent_fg.to_iced()
+    } else {
+        ui.palette.overlay_text_muted.to_iced()
+    };
+    let grip_cursor = if dragging {
+        mouse::Interaction::Grabbing
+    } else {
+        mouse::Interaction::Grab
+    };
 
-    let grip = container(icon(
-        IconName::GripVertical,
-        ui.tokens.scaled(14.0),
-        ui.palette.overlay_text_muted.to_iced(),
-    ))
-    .width(Length::Fixed(ui.tokens.scaled(22.0)))
-    .height(Length::Fixed(ui.tokens.scaled(22.0)))
-    .align_x(Horizontal::Center)
-    .align_y(Vertical::Center);
+    let grip = mouse_area(
+        container(icon(
+            IconName::GripVertical,
+            ui.tokens.scaled(14.0),
+            grip_col,
+        ))
+        .width(Length::Fixed(ui.tokens.scaled(22.0)))
+        .height(Length::Fixed(ui.tokens.scaled(22.0)))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center),
+    )
+    .on_press(Message::FloatingBarDragStart)
+    .on_double_click(Message::ResetFloatingToolbarPosition)
+    .interaction(grip_cursor);
 
     let mut items: Vec<Element<'a, Message>> = vec![grip.into(), float_sep(ui, vertical)];
     for tool in tools {
@@ -781,29 +1000,11 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
                 width: 1.0,
                 radius: 10.0.into(),
             },
-            shadow: Shadow {
-                color: shadow_col,
-                offset: Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
+            shadow: bar_shadow,
             ..container::Style::default()
         });
 
-    let align_y = if vertical {
-        Vertical::Center
-    } else {
-        Vertical::Top
-    };
-
-    Some(
-        container(opaque(bar))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(Padding::from([14.0, 16.0]))
-            .align_x(Horizontal::Right)
-            .align_y(align_y)
-            .into(),
-    )
+    Some(place_floating_toolbar(app, ui, bar.into()))
 }
 
 const fn edge_nav_icons(style: EdgeNavIconStyle) -> (IconName, IconName) {
@@ -815,45 +1016,75 @@ const fn edge_nav_icons(style: EdgeNavIconStyle) -> (IconName, IconName) {
     }
 }
 
+fn build_edge_nav_glyph<'a>(
+    icon_name: IconName,
+    icon_px: f32,
+    fg_color: Color,
+    with_halo: bool,
+) -> Element<'a, Message> {
+    if !with_halo {
+        return icon(icon_name, icon_px, fg_color).into();
+    }
+    let halo_col = Color::from_rgba(0.0, 0.0, 0.0, 0.56);
+    let drop_col = Color::from_rgba(0.0, 0.0, 0.0, 0.78);
+    let halo_layer = |top: f32, right: f32, bottom: f32, left: f32, col: Color| {
+        container(icon(icon_name, icon_px, col)).padding(Padding {
+            top,
+            right,
+            bottom,
+            left,
+        })
+    };
+    let center_fg = container(icon(icon_name, icon_px, fg_color)).padding(Padding {
+        top: 2.0,
+        right: 2.0,
+        bottom: 2.0,
+        left: 2.0,
+    });
+    stack![
+        halo_layer(4.0, 2.0, 0.0, 2.0, drop_col),
+        halo_layer(0.5, 3.5, 3.5, 0.5, halo_col),
+        halo_layer(0.5, 0.5, 3.5, 3.5, halo_col),
+        halo_layer(3.5, 3.5, 0.5, 0.5, halo_col),
+        halo_layer(3.5, 0.5, 0.5, 3.5, halo_col),
+        center_fg,
+    ]
+    .into()
+}
+
 fn build_edge_nav_button<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
     icon_name: IconName,
-    action: ActionId,
-    align_x: Horizontal,
+    zone: EdgeHoverZone,
 ) -> Element<'a, Message> {
     let viewer = &app.config.viewer;
+    let (action, align_x) = match zone {
+        EdgeHoverZone::Left => (ActionId::PrevItem, Horizontal::Left),
+        EdgeHoverZone::Right | EdgeHoverZone::None => (ActionId::NextItem, Horizontal::Right),
+    };
     let icon_px = ui.tokens.scaled(f32::from(viewer.edge_nav_size_px));
     let with_backdrop = viewer.edge_nav_backdrop;
-    let with_shadow = !with_backdrop && viewer.edge_nav_shadow;
+    let with_shadow = viewer.edge_nav_shadow;
+    let pill_shadow = if with_backdrop && with_shadow {
+        ui_panel_shadow(
+            ui,
+            app.config.ui_layout.panel_shadows,
+            PanelShadowKind::EdgeButton,
+        )
+    } else {
+        Shadow::default()
+    };
 
     let fg_color = if with_backdrop {
         ui.palette.overlay_text.to_iced()
     } else if with_shadow {
-        Color::from_rgba(0.98, 0.98, 0.99, 0.96)
+        Color::from_rgba(0.99, 0.99, 1.0, 0.98)
     } else {
         ui.palette.text_primary.to_iced()
     };
 
-    let glyph: Element<'a, Message> = if with_shadow {
-        let deep_shadow = container(icon(icon_name, icon_px, Color::from_rgba(0.0, 0.0, 0.0, 0.72)))
-            .padding(Padding {
-                top: 2.0,
-                right: 0.0,
-                bottom: 0.0,
-                left: 1.5,
-            });
-        let soft_halo = container(icon(icon_name, icon_px, Color::from_rgba(0.0, 0.0, 0.0, 0.38)))
-            .padding(Padding {
-                top: 0.0,
-                right: 1.0,
-                bottom: 1.0,
-                left: 0.0,
-            });
-        stack![deep_shadow, soft_halo, icon(icon_name, icon_px, fg_color)].into()
-    } else {
-        icon(icon_name, icon_px, fg_color).into()
-    };
+    let glyph = build_edge_nav_glyph(icon_name, icon_px, fg_color, !with_backdrop && with_shadow);
 
     let side = if with_backdrop {
         (icon_px + ui.tokens.scaled(20.0)).max(ui.tokens.scaled(40.0))
@@ -877,11 +1108,10 @@ fn build_edge_nav_button<'a>(
         Color::TRANSPARENT
     };
     let border_hover = if with_backdrop {
-        ui.palette.accent.to_iced()
+        ui.palette.accent_border.to_iced()
     } else {
         Color::TRANSPARENT
     };
-    let shadow_col = ui.palette.shadow_color.to_iced_alpha(0.36);
 
     let btn = button(
         container(glyph)
@@ -902,20 +1132,16 @@ fn build_edge_nav_button<'a>(
                 width: if with_backdrop { 1.0 } else { 0.0 },
                 radius: radius.into(),
             },
-            shadow: if with_backdrop {
-                Shadow {
-                    color: shadow_col,
-                    offset: Vector::new(0.0, 4.0),
-                    blur_radius: 14.0,
-                }
-            } else {
-                Shadow::default()
-            },
+            shadow: pill_shadow,
             ..button::Style::default()
         }
     });
 
-    container(opaque(btn))
+    let interactive = mouse_area(btn)
+        .on_enter(Message::EdgeNavBtnHover(zone))
+        .on_exit(Message::EdgeNavBtnHover(EdgeHoverZone::None));
+
+    container(opaque(interactive))
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding::from([0.0, ui.tokens.scaled(14.0)]))
@@ -929,17 +1155,22 @@ pub fn view_edge_nav_buttons<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element
     if app.active_handle.is_none() && app.pdf_layout.is_none() {
         return Vec::new();
     }
-    let can_nav = app.catalog.len() > 1 || app.total_pages() > 1;
-    if !can_nav {
+    let can_prev = app.can_step_item(-1);
+    let can_next = app.can_step_item(1);
+    if !can_prev && !can_next {
         return Vec::new();
     }
     let (show_left, show_right) = match app.config.viewer.edge_nav_mode {
         EdgeNavMode::Off => (false, false),
-        EdgeNavMode::Always => (true, true),
-        EdgeNavMode::FullscreenOnly => (app.fullscreen, app.fullscreen),
+        EdgeNavMode::Always => (can_prev, can_next),
+        EdgeNavMode::FullscreenOnly => (app.fullscreen && can_prev, app.fullscreen && can_next),
         EdgeNavMode::Hover => (
-            app.edge_nav_hover == EdgeHoverZone::Left,
-            app.edge_nav_hover == EdgeHoverZone::Right,
+            can_prev
+                && (app.edge_nav_hover == EdgeHoverZone::Left
+                    || app.edge_nav_btn_hover == EdgeHoverZone::Left),
+            can_next
+                && (app.edge_nav_hover == EdgeHoverZone::Right
+                    || app.edge_nav_btn_hover == EdgeHoverZone::Right),
         ),
     };
     let (left_icon, right_icon) = edge_nav_icons(app.config.viewer.edge_nav_icon_style);
@@ -949,8 +1180,7 @@ pub fn view_edge_nav_buttons<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element
             app,
             ui,
             left_icon,
-            ActionId::PrevItem,
-            Horizontal::Left,
+            EdgeHoverZone::Left,
         ));
     }
     if show_right {
@@ -958,9 +1188,71 @@ pub fn view_edge_nav_buttons<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element
             app,
             ui,
             right_icon,
-            ActionId::NextItem,
-            Horizontal::Right,
+            EdgeHoverZone::Right,
         ));
     }
     out
+}
+
+#[must_use]
+pub fn view_boundary_nav_confirm_dialog<'a>(
+    pending: &PendingBoundaryNav,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let (title_key, body_key) = if pending.forward {
+        ("nav.ask_next_title", "nav.ask_next_body")
+    } else {
+        ("nav.ask_prev_title", "nav.ask_prev_body")
+    };
+    let body_text = format!("{}: «{}»?", t!(body_key), pending.file_name);
+    let body = text(body_text)
+        .size(ui.tokens.text.body)
+        .color(ui.palette.text_secondary.to_iced());
+    let footer = row![
+        action_button(
+            ui,
+            t!("btn.close"),
+            None,
+            ButtonTone::Secondary,
+            Some(Message::CancelBoundaryNav),
+        ),
+        action_button(
+            ui,
+            t!("nav.ask_confirm"),
+            Some(IconName::ChevronRight),
+            ButtonTone::Primary,
+            Some(Message::ConfirmBoundaryNav),
+        ),
+    ]
+    .spacing(ui.tokens.spacing.sm);
+    modal_dialog(
+        ui,
+        t!(title_key),
+        body,
+        footer,
+        Some(Message::CancelBoundaryNav),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FLOATING_EDGE_MARGIN, floating_rel_to_px, px_to_floating_rel};
+
+    #[test]
+    fn floating_rel_snaps_to_edges_and_scales_across_resizes() {
+        let vp = (800.0, 600.0);
+        let bar = (200.0, 40.0);
+
+        assert_eq!(px_to_floating_rel((-50.0, -20.0), vp, bar), (0.0, 0.0));
+        assert_eq!(px_to_floating_rel((900.0, 700.0), vp, bar), (1.0, 1.0));
+        assert_eq!(px_to_floating_rel((300.0, 280.0), vp, bar), (0.5, 0.5));
+
+        let top_right_small = floating_rel_to_px((1.0, 0.0), vp, bar);
+        assert!((top_right_small.0 - (800.0 - 200.0 - FLOATING_EDGE_MARGIN)).abs() < 1e-4);
+        assert!((top_right_small.1 - FLOATING_EDGE_MARGIN).abs() < 1e-4);
+
+        let top_right_max = floating_rel_to_px((1.0, 0.0), (1920.0, 1080.0), bar);
+        assert!((top_right_max.0 - (1920.0 - 200.0 - FLOATING_EDGE_MARGIN)).abs() < 1e-4);
+        assert!((top_right_max.1 - FLOATING_EDGE_MARGIN).abs() < 1e-4);
+    }
 }

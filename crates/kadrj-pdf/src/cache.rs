@@ -57,7 +57,12 @@ pub struct PdfRegionKey {
 
 impl PdfRegionKey {
     #[must_use]
-    pub fn from_uv(page_index: usize, region_uv: [f32; 4], out_width: u32, out_height: u32) -> Self {
+    pub fn from_uv(
+        page_index: usize,
+        region_uv: [f32; 4],
+        out_width: u32,
+        out_height: u32,
+    ) -> Self {
         let quant = |v: f32| (v.clamp(0.0, 1.0) * REGION_UV_SCALE).round() as u16;
         Self {
             page_index,

@@ -6,10 +6,11 @@ use iced::widget::{Column, Row, Space, button, column, container, mouse_area, ro
 use iced::{Background, Border, Color, Element, Length, Padding, mouse};
 use kadrj_platform::{
     ActionPlacement, BackdropMode, BottomBarStyle, DEFAULT_TITLE_TEMPLATE, DarkVariant,
-    EdgeNavIconStyle, EdgeNavMode, FallbackSortField, FilmstripThumbSize, FloatingBarOrientation,
-    FullscreenClickNav, KadrjConfig, KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX,
-    MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_SIDEBAR_WIDTH_PX, PdfViewMode,
-    SidebarDefaultTab, ThemePreference, WheelAction,
+    EdgeNavIconStyle, EdgeNavMode, FallbackSortField, FileNavBoundaryMode, FilmstripThumbSize,
+    FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KadrjConfig, KeymapPreset,
+    LanguageMode, MAX_EDGE_NAV_SIZE_PX, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
+    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfViewMode, SidebarDefaultTab, ThemePreference,
+    UiShadowLevel, WheelAction, WindowBehaviorMode, always_on_top_supported,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, DropdownOption, IconName, SegmentedOption, Srgb,
@@ -50,21 +51,24 @@ fn with_accent_bar<'a>(
     let bar_color = ui.palette.accent.to_iced();
     let bar_w = ui.tokens.control.accent_bar_width;
     let bar_r = bar_w / 2.0;
-    let bar = container(Space::new().width(Length::Fixed(bar_w)).height(Length::Fill)).style(
-        move |_| container::Style {
-            background: Some(Background::Color(bar_color)),
-            border: Border {
-                radius: iced::border::Radius {
-                    top_left: 0.0,
-                    top_right: bar_r,
-                    bottom_right: bar_r,
-                    bottom_left: 0.0,
-                },
-                ..Border::default()
+    let bar = container(
+        Space::new()
+            .width(Length::Fixed(bar_w))
+            .height(Length::Fill),
+    )
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bar_color)),
+        border: Border {
+            radius: iced::border::Radius {
+                top_left: 0.0,
+                top_right: bar_r,
+                bottom_right: bar_r,
+                bottom_left: 0.0,
             },
-            ..container::Style::default()
+            ..Border::default()
         },
-    );
+        ..container::Style::default()
+    });
     let overlay = container(bar)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -73,54 +77,255 @@ fn with_accent_bar<'a>(
     stack![inner, overlay].width(Length::Fill).into()
 }
 
+fn fixed_window_size_row<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let viewer = &app.config.viewer;
+    let size_inputs = row![
+        text_field(
+            ui,
+            "1024",
+            &app.settings_fixed_width,
+            Length::Fixed(ui.tokens.scaled(74.0)),
+            ui.tokens.fonts.tabular,
+            Message::SetFixedWindowWidth,
+        ),
+        text("×")
+            .size(ui.tokens.text.body)
+            .color(ui.palette.text_muted.to_iced()),
+        text_field(
+            ui,
+            "680",
+            &app.settings_fixed_height,
+            Length::Fixed(ui.tokens.scaled(74.0)),
+            ui.tokens.fonts.tabular,
+            Message::SetFixedWindowHeight,
+        ),
+        text("px")
+            .size(ui.tokens.text.caption)
+            .color(ui.palette.text_muted.to_iced()),
+    ]
+    .spacing(ui.tokens.spacing.xs)
+    .align_y(Vertical::Center);
+    let fixed_changed = viewer.fixed_window_width != def.viewer.fixed_window_width
+        || viewer.fixed_window_height != def.viewer.fixed_window_height;
+    setting_row_item(
+        ui,
+        None,
+        t!("settings.fixed_window_size"),
+        Some(t!("settings.fixed_window_size_desc").into_owned()),
+        fixed_changed,
+        size_inputs,
+    )
+}
+
 fn view_general_window_group<'a>(
     app: &'a KadrjApp,
     def: &KadrjConfig,
     ui: &UiTheme,
 ) -> Element<'a, Message> {
     let viewer = &app.config.viewer;
+    let behavior_opts = vec![
+        DropdownOption::new(
+            WindowBehaviorMode::RememberLast,
+            t!("settings.win_behavior_remember"),
+        ),
+        DropdownOption::new(
+            WindowBehaviorMode::AutoFitImage,
+            t!("settings.win_behavior_autofit"),
+        ),
+        DropdownOption::new(
+            WindowBehaviorMode::StartMaximized,
+            t!("settings.win_behavior_maximized"),
+        ),
+        DropdownOption::new(
+            WindowBehaviorMode::FixedSize,
+            t!("settings.win_behavior_fixed"),
+        ),
+    ];
+    let mut rows = vec![setting_row_item(
+        ui,
+        Some(IconName::FitScreen),
+        t!("settings.window_behavior"),
+        Some(t!("settings.window_behavior_desc").into_owned()),
+        viewer.window_behavior != def.viewer.window_behavior,
+        dropdown(
+            ui,
+            behavior_opts,
+            Some(&viewer.window_behavior),
+            Length::Fixed(ui.tokens.scaled(260.0)),
+            Message::SetWindowBehavior,
+        ),
+    )];
+
+    if viewer.window_behavior == WindowBehaviorMode::FixedSize {
+        rows.push(fixed_window_size_row(app, def, ui));
+    }
+
+    rows.push(setting_row_item(
+        ui,
+        Some(IconName::ZoomOut),
+        t!("settings.reset_zoom_on_shrink"),
+        Some(t!("settings.reset_zoom_on_shrink_desc").into_owned()),
+        viewer.reset_zoom_on_window_shrink != def.viewer.reset_zoom_on_window_shrink,
+        toggle_switch(
+            ui,
+            viewer.reset_zoom_on_window_shrink,
+            Some(Message::ToggleResetZoomOnWindowShrink),
+        ),
+    ));
+    rows.push(setting_row_item(
+        ui,
+        Some(IconName::Monitor),
+        t!("settings.single_instance"),
+        Some(t!("settings.single_instance_desc").into_owned()),
+        viewer.single_instance != def.viewer.single_instance,
+        toggle_switch(
+            ui,
+            viewer.single_instance,
+            Some(Message::ToggleSingleInstance),
+        ),
+    ));
+
+    #[cfg(not(windows))]
+    rows.push(setting_row_item(
+        ui,
+        Some(IconName::Maximize),
+        t!("settings.linux_decorations"),
+        Some(t!("settings.linux_decorations_desc").into_owned()),
+        viewer.linux_system_decorations != def.viewer.linux_system_decorations,
+        toggle_switch(
+            ui,
+            viewer.linux_system_decorations,
+            Some(Message::ToggleLinuxDecorations),
+        ),
+    ));
+
+    rows.push(setting_row_item(
+        ui,
+        Some(IconName::Sliders),
+        t!("settings.taskbar_progress"),
+        Some(t!("settings.taskbar_progress_desc").into_owned()),
+        viewer.taskbar_progress != def.viewer.taskbar_progress,
+        toggle_switch(
+            ui,
+            viewer.taskbar_progress,
+            Some(Message::ToggleTaskbarProgress),
+        ),
+    ));
+
+    settings_group(ui, Some(t!("settings.group_window").into_owned()), rows)
+}
+
+fn boundary_nav_options() -> Vec<DropdownOption<FileNavBoundaryMode>> {
+    vec![
+        DropdownOption::new(FileNavBoundaryMode::AllFiles, t!("settings.boundary_all")),
+        DropdownOption::new(
+            FileNavBoundaryMode::ImagesOnly,
+            t!("settings.boundary_images"),
+        ),
+        DropdownOption::new(FileNavBoundaryMode::Off, t!("settings.boundary_off")),
+        DropdownOption::new(FileNavBoundaryMode::Ask, t!("settings.boundary_ask")),
+    ]
+}
+
+fn view_general_boundary_nav_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let viewer = &app.config.viewer;
+    let width = Length::Fixed(ui.tokens.scaled(220.0));
     settings_group(
         ui,
-        Some(t!("settings.group_window").into_owned()),
+        Some(t!("settings.group_boundary_nav").into_owned()),
         vec![
             setting_row_item(
                 ui,
-                Some(IconName::FitScreen),
-                t!("settings.autofit"),
-                Some(t!("settings.autofit_desc").into_owned()),
-                viewer.auto_fit_window != def.viewer.auto_fit_window,
-                toggle_switch(ui, viewer.auto_fit_window, Some(Message::ToggleAutoFitWindow)),
-            ),
-            setting_row_item(
-                ui,
-                Some(IconName::Monitor),
-                t!("settings.single_instance"),
-                Some(t!("settings.single_instance_desc").into_owned()),
-                viewer.single_instance != def.viewer.single_instance,
-                toggle_switch(ui, viewer.single_instance, Some(Message::ToggleSingleInstance)),
-            ),
-            setting_row_item(
-                ui,
-                Some(IconName::Maximize),
-                t!("settings.linux_decorations"),
-                Some(t!("settings.linux_decorations_desc").into_owned()),
-                viewer.linux_system_decorations != def.viewer.linux_system_decorations,
-                toggle_switch(
+                Some(IconName::Image),
+                t!("settings.boundary_nav_images"),
+                Some(t!("settings.boundary_nav_images_desc").into_owned()),
+                viewer.nav_boundary_images != def.viewer.nav_boundary_images,
+                dropdown(
                     ui,
-                    viewer.linux_system_decorations,
-                    Some(Message::ToggleLinuxDecorations),
+                    boundary_nav_options(),
+                    Some(&viewer.nav_boundary_images),
+                    width,
+                    Message::SetNavBoundaryImages,
                 ),
             ),
             setting_row_item(
                 ui,
-                Some(IconName::Sliders),
-                t!("settings.taskbar_progress"),
-                Some(t!("settings.taskbar_progress_desc").into_owned()),
-                viewer.taskbar_progress != def.viewer.taskbar_progress,
+                Some(IconName::Image),
+                t!("settings.boundary_nav_tiff"),
+                Some(t!("settings.boundary_nav_tiff_desc").into_owned()),
+                viewer.nav_boundary_tiff != def.viewer.nav_boundary_tiff,
+                dropdown(
+                    ui,
+                    boundary_nav_options(),
+                    Some(&viewer.nav_boundary_tiff),
+                    width,
+                    Message::SetNavBoundaryTiff,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::FilePdf),
+                t!("settings.boundary_nav_pdf"),
+                Some(t!("settings.boundary_nav_pdf_desc").into_owned()),
+                viewer.nav_boundary_pdf != def.viewer.nav_boundary_pdf,
+                dropdown(
+                    ui,
+                    boundary_nav_options(),
+                    Some(&viewer.nav_boundary_pdf),
+                    width,
+                    Message::SetNavBoundaryPdf,
+                ),
+            ),
+        ],
+    )
+}
+
+fn view_general_file_state_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let viewer = &app.config.viewer;
+    let saved_count = app.file_states.len();
+    settings_group(
+        ui,
+        Some(t!("settings.group_file_state").into_owned()),
+        vec![
+            setting_row_item(
+                ui,
+                Some(IconName::Check),
+                t!("settings.remember_file_state"),
+                Some(t!("settings.remember_file_state_desc").into_owned()),
+                viewer.remember_file_state != def.viewer.remember_file_state,
                 toggle_switch(
                     ui,
-                    viewer.taskbar_progress,
-                    Some(Message::ToggleTaskbarProgress),
+                    viewer.remember_file_state,
+                    Some(Message::ToggleRememberFileState),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Trash),
+                t!("settings.clear_file_state"),
+                Some(format!(
+                    "{}: {saved_count}",
+                    t!("settings.file_state_saved_count")
+                )),
+                false,
+                action_button(
+                    ui,
+                    t!("settings.clear_file_state_btn"),
+                    None,
+                    ButtonTone::Secondary,
+                    (saved_count > 0).then_some(Message::ClearFileStates),
                 ),
             ),
         ],
@@ -140,6 +345,10 @@ fn view_general_folder_group<'a>(
         DropdownOption::new(FallbackSortField::Extension, t!("settings.sort_extension")),
         DropdownOption::new(FallbackSortField::Created, t!("settings.sort_created")),
     ];
+    #[cfg(windows)]
+    let fm_sort_desc = t!("settings.follow_fm_sort_desc_win").into_owned();
+    #[cfg(not(windows))]
+    let fm_sort_desc = t!("settings.follow_fm_sort_desc_linux").into_owned();
 
     settings_group(
         ui,
@@ -149,7 +358,7 @@ fn view_general_folder_group<'a>(
                 ui,
                 Some(IconName::FolderOpen),
                 t!("settings.follow_fm_sort"),
-                Some(t!("settings.follow_fm_sort_desc").into_owned()),
+                Some(fm_sort_desc),
                 viewer.follow_file_manager_sort != def.viewer.follow_file_manager_sort,
                 toggle_switch(
                     ui,
@@ -255,7 +464,11 @@ pub fn view_general_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
                 t!("settings.slideshow_loop"),
                 Some(t!("settings.slideshow_loop_desc").into_owned()),
                 viewer.slideshow_loop != def.viewer.slideshow_loop,
-                toggle_switch(ui, viewer.slideshow_loop, Some(Message::ToggleSlideshowLoop)),
+                toggle_switch(
+                    ui,
+                    viewer.slideshow_loop,
+                    Some(Message::ToggleSlideshowLoop),
+                ),
             ),
         ],
     );
@@ -268,7 +481,10 @@ pub fn view_general_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
             ui,
             Some(IconName::Refresh),
             t!("settings.reset_all"),
-            Some(format!("{}: {total_changed}", t!("settings.reset_all_desc"))),
+            Some(format!(
+                "{}: {total_changed}",
+                t!("settings.reset_all_desc")
+            )),
             false,
             action_button(
                 ui,
@@ -285,6 +501,8 @@ pub fn view_general_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
         lang_card,
         view_general_window_group(app, &def, ui),
         view_general_folder_group(app, &def, ui),
+        view_general_boundary_nav_group(app, &def, ui),
+        view_general_file_state_group(app, &def, ui),
         slideshow_group,
         data_group,
     ]
@@ -313,7 +531,12 @@ fn accent_swatch_button<'a>(
     };
     let (check_color, _) = best_text_on_accent(color);
     let inner: Element<'a, Message> = if selected {
-        icon(IconName::Check, ui.tokens.scaled(12.0), check_color.to_iced()).into()
+        icon(
+            IconName::Check,
+            ui.tokens.scaled(12.0),
+            check_color.to_iced(),
+        )
+        .into()
     } else {
         Space::new().into()
     };
@@ -509,7 +732,11 @@ fn view_accent_block<'a>(
     let block = container(body)
         .width(Length::Fill)
         .padding(ui.tokens.control.row_padding);
-    with_accent_bar(ui, app.config.accent_color != def.accent_color, block.into())
+    with_accent_bar(
+        ui,
+        app.config.accent_color != def.accent_color,
+        block.into(),
+    )
 }
 
 fn view_panels_and_backdrop_group<'a>(
@@ -521,6 +748,12 @@ fn view_panels_and_backdrop_group<'a>(
     let style_opts = [
         SegmentedOption::new(BottomBarStyle::Docked, t!("settings.style_docked")),
         SegmentedOption::new(BottomBarStyle::Capsule, t!("settings.style_capsule")),
+    ];
+    let shadow_opts = [
+        SegmentedOption::new(UiShadowLevel::Off, t!("settings.shadow_off")),
+        SegmentedOption::new(UiShadowLevel::Subtle, t!("settings.shadow_subtle")),
+        SegmentedOption::new(UiShadowLevel::Medium, t!("settings.shadow_medium")),
+        SegmentedOption::new(UiShadowLevel::Strong, t!("settings.shadow_strong")),
     ];
     let backdrop_opts = vec![
         DropdownOption::new(BackdropMode::Auto, t!("settings.backdrop_auto")),
@@ -551,6 +784,19 @@ fn view_panels_and_backdrop_group<'a>(
             ),
             setting_row_item(
                 ui,
+                Some(IconName::Moon),
+                t!("settings.panel_shadows"),
+                Some(t!("settings.panel_shadows_desc").into_owned()),
+                layout.panel_shadows != def.ui_layout.panel_shadows,
+                segmented_control(
+                    ui,
+                    &shadow_opts,
+                    &layout.panel_shadows,
+                    Message::SetPanelShadows,
+                ),
+            ),
+            setting_row_item(
+                ui,
                 Some(IconName::Checkerboard),
                 t!("settings.backdrop"),
                 Some(t!("settings.backdrop_desc").into_owned()),
@@ -572,8 +818,14 @@ pub fn view_appearance_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
     let def = KadrjConfig::default();
     let tint = app.config.background_tint;
     let tint_control = row![
-        container(ui_slider(ui, 0u8..=100u8, tint, 5u8, Message::SetBackgroundTint))
-            .width(Length::Fixed(ui.tokens.scaled(160.0))),
+        container(ui_slider(
+            ui,
+            0u8..=100u8,
+            tint,
+            5u8,
+            Message::SetBackgroundTint
+        ))
+        .width(Length::Fixed(ui.tokens.scaled(160.0))),
         text(format!("{tint}%"))
             .size(ui.tokens.text.caption)
             .font(ui.tokens.fonts.tabular)
@@ -641,7 +893,7 @@ fn toggle_chip<'a>(
     active: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
-    let accent = ui.palette.accent.to_iced();
+    let accent_border = ui.palette.accent_border.to_iced();
     let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
     let hover_bg = ui.palette.surface_hover.to_iced();
     let border_idle = ui.palette.border_strong.to_iced();
@@ -656,11 +908,7 @@ fn toggle_chip<'a>(
     if active {
         content = content.push(icon(IconName::Check, ui.tokens.scaled(12.0), fg));
     }
-    content = content.push(
-        text(label.into())
-            .size(ui.tokens.text.caption)
-            .color(fg),
-    );
+    content = content.push(text(label.into()).size(ui.tokens.text.caption).color(fg));
 
     button(content)
         .padding(Padding::from([4.0, 9.0]))
@@ -677,7 +925,7 @@ fn toggle_chip<'a>(
                 })),
                 text_color: fg,
                 border: Border {
-                    color: if active { accent } else { border_idle },
+                    color: if active { accent_border } else { border_idle },
                     width: 1.0,
                     radius: radius.into(),
                 },
@@ -866,44 +1114,49 @@ fn view_top_right_buttons_group<'a>(
     ui: &UiTheme,
 ) -> Element<'a, Message> {
     let layout = &app.config.ui_layout;
-    settings_group(
+    let mut rows = Vec::new();
+
+    if always_on_top_supported(app.backend) {
+        #[cfg(windows)]
+        let pin_desc = t!("settings.top_pin_desc_win").into_owned();
+        #[cfg(not(windows))]
+        let pin_desc = t!("settings.top_pin_desc").into_owned();
+        rows.push(setting_row_item(
+            ui,
+            Some(IconName::Pin),
+            t!("settings.top_pin"),
+            Some(pin_desc),
+            layout.show_top_pin != def.ui_layout.show_top_pin,
+            toggle_switch(ui, layout.show_top_pin, Some(Message::ToggleTopPin)),
+        ));
+    }
+
+    rows.push(setting_row_item(
         ui,
-        Some(t!("settings.group_top_right").into_owned()),
-        vec![
-            setting_row_item(
-                ui,
-                Some(IconName::Pin),
-                t!("settings.top_pin"),
-                Some(t!("settings.top_pin_desc").into_owned()),
-                layout.show_top_pin != def.ui_layout.show_top_pin,
-                toggle_switch(ui, layout.show_top_pin, Some(Message::ToggleTopPin)),
-            ),
-            setting_row_item(
-                ui,
-                Some(IconName::Sun),
-                t!("settings.top_theme"),
-                Some(t!("settings.top_theme_desc").into_owned()),
-                layout.show_top_theme_toggle != def.ui_layout.show_top_theme_toggle,
-                toggle_switch(
-                    ui,
-                    layout.show_top_theme_toggle,
-                    Some(Message::ToggleTopThemeToggle),
-                ),
-            ),
-            setting_row_item(
-                ui,
-                Some(IconName::Sliders),
-                t!("settings.top_accent"),
-                Some(t!("settings.top_accent_desc").into_owned()),
-                layout.show_top_accent_cycle != def.ui_layout.show_top_accent_cycle,
-                toggle_switch(
-                    ui,
-                    layout.show_top_accent_cycle,
-                    Some(Message::ToggleTopAccentCycle),
-                ),
-            ),
-        ],
-    )
+        Some(IconName::Sun),
+        t!("settings.top_theme"),
+        Some(t!("settings.top_theme_desc").into_owned()),
+        layout.show_top_theme_toggle != def.ui_layout.show_top_theme_toggle,
+        toggle_switch(
+            ui,
+            layout.show_top_theme_toggle,
+            Some(Message::ToggleTopThemeToggle),
+        ),
+    ));
+    rows.push(setting_row_item(
+        ui,
+        Some(IconName::Sliders),
+        t!("settings.top_accent"),
+        Some(t!("settings.top_accent_desc").into_owned()),
+        layout.show_top_accent_cycle != def.ui_layout.show_top_accent_cycle,
+        toggle_switch(
+            ui,
+            layout.show_top_accent_cycle,
+            Some(Message::ToggleTopAccentCycle),
+        ),
+    ));
+
+    settings_group(ui, Some(t!("settings.group_top_right").into_owned()), rows)
 }
 
 fn view_edge_nav_group<'a>(
@@ -916,15 +1169,21 @@ fn view_edge_nav_group<'a>(
         DropdownOption::new(EdgeNavMode::Off, t!("settings.edge_nav_off")),
         DropdownOption::new(EdgeNavMode::Hover, t!("settings.edge_nav_hover")),
         DropdownOption::new(EdgeNavMode::Always, t!("settings.edge_nav_always")),
-        DropdownOption::new(EdgeNavMode::FullscreenOnly, t!("settings.edge_nav_fullscreen")),
+        DropdownOption::new(
+            EdgeNavMode::FullscreenOnly,
+            t!("settings.edge_nav_fullscreen"),
+        ),
     ];
     let style_opts = [
         SegmentedOption::new(EdgeNavIconStyle::Chevron, t!("settings.edge_style_chevron"))
             .with_icon(IconName::ChevronRight),
         SegmentedOption::new(EdgeNavIconStyle::Arrow, t!("settings.edge_style_arrow"))
             .with_icon(IconName::ArrowRight),
-        SegmentedOption::new(EdgeNavIconStyle::Triangle, t!("settings.edge_style_triangle"))
-            .with_icon(IconName::TriangleRight),
+        SegmentedOption::new(
+            EdgeNavIconStyle::Triangle,
+            t!("settings.edge_style_triangle"),
+        )
+        .with_icon(IconName::TriangleRight),
         SegmentedOption::new(
             EdgeNavIconStyle::DoubleChevron,
             t!("settings.edge_style_double"),
@@ -990,7 +1249,7 @@ fn view_edge_nav_group<'a>(
                 toggle_switch(
                     ui,
                     viewer.edge_nav_shadow,
-                    (!viewer.edge_nav_backdrop).then_some(Message::ToggleEdgeNavShadow),
+                    Some(Message::ToggleEdgeNavShadow),
                 ),
             ),
             setting_row_item(
@@ -1013,6 +1272,69 @@ fn view_edge_nav_group<'a>(
                 Some(t!("settings.edge_nav_size_desc").into_owned()),
                 size_px != def.viewer.edge_nav_size_px,
                 size_control,
+            ),
+        ],
+    )
+}
+
+fn view_default_zoom_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let viewer = &app.config.viewer;
+    let img_opts = vec![
+        DropdownOption::new(
+            ImageDefaultZoom::FitDownscaleOnly,
+            t!("settings.img_zoom_fit_downscale"),
+        ),
+        DropdownOption::new(
+            ImageDefaultZoom::FitStretch,
+            t!("settings.img_zoom_fit_stretch"),
+        ),
+        DropdownOption::new(
+            ImageDefaultZoom::FitWidth,
+            t!("settings.img_zoom_fit_width"),
+        ),
+        DropdownOption::new(ImageDefaultZoom::Actual100, t!("settings.img_zoom_actual")),
+    ];
+    let pdf_opts = vec![
+        DropdownOption::new(PdfDefaultZoom::FitWindow, t!("settings.pdf_zoom_fit")),
+        DropdownOption::new(PdfDefaultZoom::FitWidth, t!("settings.pdf_zoom_fit_width")),
+        DropdownOption::new(PdfDefaultZoom::Actual100, t!("settings.pdf_zoom_actual")),
+    ];
+    let width = Length::Fixed(ui.tokens.scaled(260.0));
+    settings_group(
+        ui,
+        Some(t!("settings.group_default_zoom").into_owned()),
+        vec![
+            setting_row_item(
+                ui,
+                Some(IconName::Image),
+                t!("settings.default_image_zoom"),
+                Some(t!("settings.default_image_zoom_desc").into_owned()),
+                viewer.default_image_zoom != def.viewer.default_image_zoom,
+                dropdown(
+                    ui,
+                    img_opts,
+                    Some(&viewer.default_image_zoom),
+                    width,
+                    Message::SetDefaultImageZoom,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::FilePdf),
+                t!("settings.default_pdf_zoom"),
+                Some(t!("settings.default_pdf_zoom_desc").into_owned()),
+                viewer.default_pdf_zoom != def.viewer.default_pdf_zoom,
+                dropdown(
+                    ui,
+                    pdf_opts,
+                    Some(&viewer.default_pdf_zoom),
+                    width,
+                    Message::SetDefaultPdfZoom,
+                ),
             ),
         ],
     )
@@ -1072,6 +1394,7 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
 
     column![
         view_page_header(app, ui),
+        view_default_zoom_group(app, &def, ui),
         header_group,
         view_top_right_buttons_group(app, &def, ui),
         view_edge_nav_group(app, &def, ui),
@@ -1267,7 +1590,11 @@ fn view_action_matrix_row<'a>(
     } else {
         mouse::Interaction::Grab
     };
-    let grip_icon = icon(IconName::GripVertical, ui.tokens.control.icon_sm, grip_color);
+    let grip_icon = icon(
+        IconName::GripVertical,
+        ui.tokens.control.icon_sm,
+        grip_color,
+    );
     let grip = mouse_area(
         container(grip_icon)
             .width(Length::Fixed(ui.tokens.scaled(24.0)))
@@ -1343,6 +1670,17 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
         ),
     ];
 
+    let pos_desc = match layout.floating_toolbar_rel {
+        Some((rx, ry)) => {
+            format!(
+                "{}: {}% × {}%",
+                t!("settings.floating_pos_custom"),
+                rx / 10,
+                ry / 10,
+            )
+        }
+        None => t!("settings.floating_pos_default").into_owned(),
+    };
     let floating_group = settings_group(
         ui,
         Some(t!("settings.group_floating").into_owned()),
@@ -1370,6 +1708,22 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
                     &orient_opts,
                     &layout.floating_toolbar_orientation,
                     Message::SetFloatingOrientation,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Refresh),
+                t!("settings.floating_pos"),
+                Some(pos_desc),
+                layout.floating_toolbar_rel.is_some(),
+                action_button(
+                    ui,
+                    t!("settings.floating_pos_reset"),
+                    Some(IconName::Refresh),
+                    ButtonTone::Secondary,
+                    layout
+                        .floating_toolbar_rel
+                        .map(|_| Message::ResetFloatingToolbarPosition),
                 ),
             ),
         ],
@@ -1501,7 +1855,10 @@ fn view_fullscreen_mouse_group<'a>(
     let viewer = &app.config.viewer;
     let opts = vec![
         DropdownOption::new(FullscreenClickNav::Off, t!("settings.fs_click_off")),
-        DropdownOption::new(FullscreenClickNav::ScreenHalves, t!("settings.fs_click_halves")),
+        DropdownOption::new(
+            FullscreenClickNav::ScreenHalves,
+            t!("settings.fs_click_halves"),
+        ),
         DropdownOption::new(
             FullscreenClickNav::LeftNextRightPrev,
             t!("settings.fs_click_lr"),
@@ -1888,7 +2245,10 @@ pub fn view_about_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Me
                 ui,
                 Some(IconName::Refresh),
                 t!("settings.reset_all"),
-                Some(format!("{}: {total_changed}", t!("settings.reset_all_desc"))),
+                Some(format!(
+                    "{}: {total_changed}",
+                    t!("settings.reset_all_desc")
+                )),
                 false,
                 action_button(
                     ui,

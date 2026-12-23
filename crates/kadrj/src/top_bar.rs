@@ -104,7 +104,7 @@ fn bar_icon_button<'a>(
     active: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
-    let accent = ui.palette.accent.to_iced();
+    let accent_fg = ui.palette.accent_fg.to_iced();
     let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
     let hover_bg = ui.palette.surface_hover.to_iced();
     let fg_normal = ui.palette.text_secondary.to_iced();
@@ -115,7 +115,7 @@ fn bar_icon_button<'a>(
         container(icon(
             icon_name,
             icon_px,
-            if active { accent } else { fg_normal },
+            if active { accent_fg } else { fg_normal },
         ))
         .width(Length::Fixed(width_px))
         .height(Length::Fixed(height_px))
@@ -134,7 +134,7 @@ fn bar_icon_button<'a>(
             Color::TRANSPARENT
         };
         let label_color = if active {
-            accent
+            accent_fg
         } else if hovered {
             fg_hover
         } else {
@@ -422,26 +422,26 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
     }
     if show_pin {
         quick_row = quick_row.push(bar_icon_button(
-                ui,
-                IconName::Pin,
-                ui.tokens.scaled(PIN_BTN_WIDTH),
-                ui.tokens.scaled(26.0),
-                ui.tokens.scaled(14.0),
-                app.config.viewer.always_on_top,
-                Message::ToggleAlwaysOnTop,
+            ui,
+            IconName::Pin,
+            ui.tokens.scaled(PIN_BTN_WIDTH),
+            ui.tokens.scaled(26.0),
+            ui.tokens.scaled(14.0),
+            app.config.viewer.always_on_top,
+            Message::ToggleAlwaysOnTop,
         ));
         has_quick = true;
     }
     if has_quick {
         right = right.push(
             container(quick_row)
-            .padding(Padding {
-                top: 0.0,
-                right: 4.0,
-                bottom: 0.0,
-                left: 0.0,
-            })
-            .align_y(Vertical::Center),
+                .padding(Padding {
+                    top: 0.0,
+                    right: 4.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .align_y(Vertical::Center),
         );
     }
 

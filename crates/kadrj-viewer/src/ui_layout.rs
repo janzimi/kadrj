@@ -219,7 +219,10 @@ pub fn reorder_tool_action(
     };
     let item = ordered.remove(from_idx);
     ordered.insert(to_idx, item);
-    cfg.action_order = ordered.into_iter().map(|act| act.id().to_string()).collect();
+    cfg.action_order = ordered
+        .into_iter()
+        .map(|act| act.id().to_string())
+        .collect();
     true
 }
 

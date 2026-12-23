@@ -5,13 +5,14 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
     Column, Id, Image, Space, button, column, container, opaque, row, scrollable, text, text_input,
 };
-use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
+use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
 use kadrj_platform::{FilmstripThumbSize, UiLayoutConfig};
 use kadrj_ui::{IconName, UiTheme, hairline_h, hairline_v, icon};
 use kadrj_viewer::{format_aspect_ratio, format_file_size};
 use rust_i18n::t;
 
 use crate::app::{FilmstripTab, KadrjApp, Message};
+use crate::overlays::{PanelShadowKind, ui_panel_shadow};
 
 const RIGHT_SIDEBAR_WIDTH: f32 = 274.0;
 const FILMSTRIP_PAD_TOP: f32 = 8.0;
@@ -140,7 +141,8 @@ fn tab_chip<'a>(
 
 fn page_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, page_index: usize) -> Element<'a, Message> {
     let active = page_index == app.current_page;
-    let accent = ui.palette.accent.to_iced();
+    let accent_border = ui.palette.accent_border.to_iced();
+    let accent_fg = ui.palette.accent_fg.to_iced();
     let hover_border = ui.palette.border_strong.to_iced();
     let box_bg = ui.palette.surface_sunken.to_iced();
     let box_h = ui.tokens.scaled(thumb_box_height(
@@ -173,7 +175,7 @@ fn page_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, page_index: usize) -> Ele
             },
             20.0,
             if active {
-                accent
+                accent_fg
             } else {
                 ui.palette.text_muted.to_iced()
             },
@@ -192,7 +194,11 @@ fn page_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, page_index: usize) -> Ele
         .style(move |_| container::Style {
             background: Some(Background::Color(box_bg)),
             border: Border {
-                color: if active { accent } else { Color::TRANSPARENT },
+                color: if active {
+                    accent_border
+                } else {
+                    Color::TRANSPARENT
+                },
                 width: 2.0,
                 radius: 6.0.into(),
             },
@@ -209,7 +215,7 @@ fn page_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, page_index: usize) -> Ele
                     ui.tokens.fonts.tabular
                 })
                 .color(if active {
-                    accent
+                    accent_fg
                 } else {
                     ui.palette.text_muted.to_iced()
                 }),
@@ -254,7 +260,8 @@ fn page_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, page_index: usize) -> Ele
 fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> Element<'a, Message> {
     let entry = &app.catalog.entries()[entry_index];
     let active = app.catalog.current_index() == Some(entry_index);
-    let accent = ui.palette.accent.to_iced();
+    let accent_border = ui.palette.accent_border.to_iced();
+    let accent_fg = ui.palette.accent_fg.to_iced();
     let hover_border = ui.palette.border_strong.to_iced();
     let box_bg = ui.palette.surface_sunken.to_iced();
     let box_h = ui.tokens.scaled(thumb_box_height(
@@ -284,7 +291,7 @@ fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> El
             icon_kind,
             20.0,
             if active {
-                accent
+                accent_fg
             } else {
                 ui.palette.text_muted.to_iced()
             },
@@ -303,7 +310,11 @@ fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> El
         .style(move |_| container::Style {
             background: Some(Background::Color(box_bg)),
             border: Border {
-                color: if active { accent } else { Color::TRANSPARENT },
+                color: if active {
+                    accent_border
+                } else {
+                    Color::TRANSPARENT
+                },
                 width: 2.0,
                 radius: 6.0.into(),
             },
@@ -321,7 +332,7 @@ fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> El
                     ui.tokens.fonts.regular
                 })
                 .color(if active {
-                    accent
+                    accent_fg
                 } else {
                     ui.palette.text_muted.to_iced()
                 }),
@@ -388,7 +399,7 @@ fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
 
     let input_bg = ui.palette.canvas.to_iced();
     let border_strong = ui.palette.border_strong.to_iced();
-    let accent = ui.palette.accent.to_iced();
+    let accent_border = ui.palette.accent_border.to_iced();
     let accent_soft = ui.palette.accent.to_iced_alpha(0.28);
     let text_primary = ui.palette.text_primary.to_iced();
     let text_muted = ui.palette.text_muted.to_iced();
@@ -411,7 +422,11 @@ fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
             text_input::Style {
                 background: Background::Color(input_bg),
                 border: Border {
-                    color: if is_focused { accent } else { border_strong },
+                    color: if is_focused {
+                        accent_border
+                    } else {
+                        border_strong
+                    },
                     width: 1.0,
                     radius: 4.0.into(),
                 },
@@ -525,7 +540,9 @@ pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         }
     }
 
-    let width_px = ui.tokens.scaled(f32::from(app.config.ui_layout.sidebar_width_px));
+    let width_px = ui
+        .tokens
+        .scaled(f32::from(app.config.ui_layout.sidebar_width_px));
     let panel_body = container(
         column![
             header,
@@ -619,7 +636,15 @@ pub fn view_properties_panel<'a>(
     overlay: bool,
 ) -> Element<'a, Message> {
     let panel_bg = ui.palette.surface.to_iced();
-    let shadow_col = ui.palette.shadow_color.to_iced_alpha(0.42);
+    let drawer_shadow = if overlay {
+        ui_panel_shadow(
+            ui,
+            app.config.ui_layout.panel_shadows,
+            PanelShadowKind::SideDrawer,
+        )
+    } else {
+        Shadow::default()
+    };
 
     let header = container(
         row![
@@ -719,15 +744,7 @@ pub fn view_properties_panel<'a>(
     .height(Length::Fill)
     .style(move |_| container::Style {
         background: Some(Background::Color(panel_bg)),
-        shadow: if overlay {
-            Shadow {
-                color: shadow_col,
-                offset: Vector::new(-8.0, 0.0),
-                blur_radius: 24.0,
-            }
-        } else {
-            Shadow::default()
-        },
+        shadow: drawer_shadow,
         ..container::Style::default()
     });
 

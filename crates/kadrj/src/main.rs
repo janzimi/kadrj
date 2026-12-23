@@ -18,8 +18,8 @@ use std::sync::Mutex;
 
 use iced::{Point, Size, window};
 use kadrj_platform::{
-    ConfigStore, KadrjConfig, STARTUP_WAIT, StartupConfigLoader, detect_display_backend,
-    query_monitors, restore_window_placement,
+    ConfigStore, DisplayBackend, KadrjConfig, MonitorWorkArea, STARTUP_WAIT, StartupConfigLoader,
+    WindowBehaviorMode, detect_display_backend, query_monitors, restore_window_placement,
 };
 
 use crate::app::KadrjApp;
@@ -31,6 +31,36 @@ fn parse_cli_target() -> Option<PathBuf> {
         .skip(1)
         .find(|arg| !arg.to_string_lossy().starts_with('-'))
         .map(PathBuf::from)
+}
+
+fn startup_window_geometry(
+    config: &KadrjConfig,
+    monitors: &[MonitorWorkArea],
+    backend: DisplayBackend,
+) -> (Size, window::Position, bool) {
+    let restored = restore_window_placement(config.window_placement.as_ref(), monitors, backend);
+    let restored_size = Size::new(
+        restored.logical_size.0 as f32,
+        restored.logical_size.1 as f32,
+    );
+    let restored_pos = restored
+        .position
+        .map_or(window::Position::Centered, |(x, y)| {
+            window::Position::Specific(Point::new(x as f32, y as f32))
+        });
+
+    match config.viewer.window_behavior {
+        WindowBehaviorMode::RememberLast => (restored_size, restored_pos, restored.maximized),
+        WindowBehaviorMode::AutoFitImage => (restored_size, restored_pos, false),
+        WindowBehaviorMode::StartMaximized => (restored_size, restored_pos, true),
+        WindowBehaviorMode::FixedSize => {
+            let fixed = Size::new(
+                config.viewer.fixed_window_width as f32,
+                config.viewer.fixed_window_height as f32,
+            );
+            (fixed, window::Position::Centered, false)
+        }
+    }
 }
 
 fn main() -> iced::Result {
@@ -47,16 +77,8 @@ fn main() -> iced::Result {
 
     let monitors = query_monitors();
     let backend = detect_display_backend();
-    let restored = restore_window_placement(config.window_placement.as_ref(), &monitors, backend);
-    let initial_size = Size::new(
-        restored.logical_size.0 as f32,
-        restored.logical_size.1 as f32,
-    );
-    let position = restored
-        .position
-        .map_or(window::Position::Centered, |(x, y)| {
-            window::Position::Specific(Point::new(x as f32, y as f32))
-        });
+    let (initial_size, position, initial_maximized) =
+        startup_window_geometry(&config, &monitors, backend);
 
     #[cfg(windows)]
     let decorations = false;
@@ -68,7 +90,7 @@ fn main() -> iced::Result {
         position,
         min_size: Some(Size::new(320.0, 240.0)),
         decorations,
-        maximized: restored.maximized,
+        maximized: initial_maximized,
         exit_on_close_request: false,
         ..window::Settings::default()
     };
@@ -78,17 +100,18 @@ fn main() -> iced::Result {
         store,
         pending_loader,
         initial_size,
+        initial_maximized,
         cli_target,
     )));
 
     iced::application(
         move || {
-            let (cfg, st, pending, sz, cli) = boot_bundle
+            let (cfg, st, pending, sz, max, cli) = boot_bundle
                 .lock()
                 .expect("boot mutex poisoned")
                 .take()
                 .expect("application boot closure runs once");
-            KadrjApp::boot(cfg, st, pending, sz, cli)
+            KadrjApp::boot(cfg, st, pending, sz, max, cli)
         },
         KadrjApp::update,
         KadrjApp::view,
@@ -102,8 +125,10 @@ fn main() -> iced::Result {
 
 #[cfg(test)]
 mod tests {
-    use kadrj_platform::LanguageMode;
+    use iced::Size;
+    use kadrj_platform::{DisplayBackend, KadrjConfig, LanguageMode, WindowBehaviorMode};
 
+    use super::startup_window_geometry;
     use crate::app::apply_locale;
 
     #[test]
@@ -113,5 +138,24 @@ mod tests {
 
         apply_locale(LanguageMode::Ru);
         assert_eq!(rust_i18n::t!("menu.file"), "Файл");
+    }
+
+    #[test]
+    fn startup_window_geometry_respects_behavior_modes() {
+        let mut cfg = KadrjConfig::default();
+        cfg.viewer.window_behavior = WindowBehaviorMode::StartMaximized;
+        let (_, _, maximized) = startup_window_geometry(&cfg, &[], DisplayBackend::Standard);
+        assert!(maximized);
+
+        cfg.viewer.window_behavior = WindowBehaviorMode::FixedSize;
+        cfg.viewer.fixed_window_width = 1280;
+        cfg.viewer.fixed_window_height = 720;
+        let (size, _, fixed_max) = startup_window_geometry(&cfg, &[], DisplayBackend::Standard);
+        assert_eq!(size, Size::new(1280.0, 720.0));
+        assert!(!fixed_max);
+
+        cfg.viewer.window_behavior = WindowBehaviorMode::AutoFitImage;
+        let (_, _, autofit_max) = startup_window_geometry(&cfg, &[], DisplayBackend::Standard);
+        assert!(!autofit_max);
     }
 }

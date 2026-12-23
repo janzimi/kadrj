@@ -1,34 +1,66 @@
+[CmdletBinding()]
 param(
     [switch]$Check
 )
 
 $ErrorActionPreference = 'Stop'
+
 $raw = Get-Clipboard -Raw
 if ([string]::IsNullOrWhiteSpace($raw)) {
-    Write-Error "Clipboard is empty."
+    [Console]::Error.WriteLine("Clipboard is empty.")
     exit 1
 }
 
-$fence = ([char]96).ToString() * 3
+$tick = [char]96
+$openBacktickPattern = "^([ \t]*)(${tick}{3,})[^${tick}]*$"
+$openTildePattern = "^([ \t]*)(~{3,}).*$"
+
 $lines = ($raw -replace "`r`n", "`n" -replace "`r", "`n") -split "`n"
 $start = 0
 $end = $lines.Length - 1
-while ($start -le $end -and [string]::IsNullOrWhiteSpace($lines[$start])) { $start++ }
-if ($start -le $end -and $lines[$start].TrimStart().StartsWith($fence)) { $start++ }
-while ($end -ge $start -and [string]::IsNullOrWhiteSpace($lines[$end])) { $end-- }
-if ($end -ge $start -and $lines[$end].Trim() -eq $fence) { $end-- }
+$openIndent = ""
+$openedFence = $null
+
+while ($start -le $end -and [string]::IsNullOrWhiteSpace($lines[$start])) {
+    $start++
+}
+if ($start -le $end) {
+    if ($lines[$start] -match $openBacktickPattern -or $lines[$start] -match $openTildePattern) {
+        $openIndent = $Matches[1]
+        $openedFence = $Matches[2]
+        $start++
+    }
+}
+
+while ($end -ge $start -and [string]::IsNullOrWhiteSpace($lines[$end])) {
+    $end--
+}
+if ($null -ne $openedFence -and $end -ge $start) {
+    $fenceChar = [regex]::Escape($openedFence.Substring(0, 1))
+    $minLen = $openedFence.Length
+    $closeFencePattern = "^$([regex]::Escape($openIndent))${fenceChar}{$minLen,}[ \t]*$"
+    if ($lines[$end] -match $closeFencePattern) {
+        $end--
+    }
+}
 
 if ($start -gt $end) {
-    Write-Error "No unified diff found in clipboard."
+    [Console]::Error.WriteLine("No unified diff found in clipboard.")
     exit 1
 }
 
 $clean = ($lines[$start..$end] -join "`n") + "`n"
+if ($clean -notmatch '(?m)^(diff --git |---[ \t])') {
+    [Console]::Error.WriteLine("Clipboard does not contain a unified diff.")
+    exit 1
+}
+
 $tmp = [System.IO.Path]::GetTempFileName()
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 try {
     [System.IO.File]::WriteAllText($tmp, $clean, $utf8NoBom)
+
     $gitArgs = @('apply', '--recount', '--ignore-whitespace', '--whitespace=fix')
     if ($Check) {
         $gitArgs += '--check'
@@ -37,13 +69,31 @@ try {
     }
     $gitArgs += $tmp
 
-    & git @gitArgs
-    $code = $LASTEXITCODE
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & git @gitArgs
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
 
-    $rejFiles = Get-ChildItem -Recurse -Filter '*.rej' -ErrorAction SilentlyContinue
-    if ($rejFiles) {
-        Write-Warning "Some hunks were rejected (.rej):"
-        $rejFiles | ForEach-Object { Write-Host "  $($_.FullName)" -ForegroundColor Yellow }
+    if (-not $Check -and $code -ne 0) {
+        $root = (Get-Location).ProviderPath
+        $rootPrefix = $root.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        $rejFiles = @(Get-ChildItem -Recurse -File -Filter '*.rej' -ErrorAction SilentlyContinue | Where-Object {
+            $relPath = if ($_.FullName.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $_.FullName.Substring($rootPrefix.Length)
+            } else {
+                $_.FullName
+            }
+            $relPath -notmatch '(^|\\|/)(\.git|target)(\\|/)'
+        })
+        if ($rejFiles.Count -gt 0) {
+            Write-Warning "Some hunks were rejected (.rej):"
+            $rejFiles | ForEach-Object { Write-Host "  $($_.FullName)" -ForegroundColor Yellow }
+        }
     }
 
     if ($code -ne 0) {

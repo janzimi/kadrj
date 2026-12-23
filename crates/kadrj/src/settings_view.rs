@@ -6,7 +6,7 @@ use iced::widget::{
     Column, Space, column, container, mouse_area, opaque, row, scrollable, stack, text, text_input,
 };
 use iced::{Background, Border, Color, Element, Length, Padding};
-use kadrj_platform::KadrjConfig;
+use kadrj_platform::{KadrjConfig, always_on_top_supported, detect_display_backend};
 use kadrj_ui::{
     ButtonTone, IconName, UiTheme, action_button, card, divider, hairline_h, hairline_v, icon,
     icon_button, modal_dialog, nav_item, setting_row_item, settings_group,
@@ -88,9 +88,15 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::General,
-        title_key: "settings.autofit",
-        desc_key: Some("settings.autofit_desc"),
-        keywords: "window geometry autofit окно размер",
+        title_key: "settings.window_behavior",
+        desc_key: Some("settings.window_behavior_desc"),
+        keywords: "window geometry autofit maximized fixed size окно размер автоподгонка развёрнутым",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.reset_zoom_on_shrink",
+        desc_key: Some("settings.reset_zoom_on_shrink_desc"),
+        keywords: "window shrink unmaximize fit zoom reset уменьшение окна вписать масштаб сброс",
     },
     SearchEntry {
         tab: SettingsTab::General,
@@ -98,6 +104,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         desc_key: Some("settings.single_instance_desc"),
         keywords: "single instance window одно окно",
     },
+    #[cfg(not(windows))]
     SearchEntry {
         tab: SettingsTab::General,
         title_key: "settings.linux_decorations",
@@ -113,7 +120,10 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry {
         tab: SettingsTab::General,
         title_key: "settings.follow_fm_sort",
-        desc_key: Some("settings.follow_fm_sort_desc"),
+        #[cfg(windows)]
+        desc_key: Some("settings.follow_fm_sort_desc_win"),
+        #[cfg(not(windows))]
+        desc_key: Some("settings.follow_fm_sort_desc_linux"),
         keywords: "sort explorer dolphin сортировка проводник",
     },
     SearchEntry {
@@ -127,6 +137,18 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         title_key: "settings.loop_folder",
         desc_key: Some("settings.loop_folder_desc"),
         keywords: "loop wrap folder кольцо цикл папка",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.group_boundary_nav",
+        desc_key: Some("settings.boundary_nav_tiff_desc"),
+        keywords: "boundary navigation pdf tiff images ask off перелистывание границы сквозное спрашивать",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
+        title_key: "settings.remember_file_state",
+        desc_key: Some("settings.remember_file_state_desc"),
+        keywords: "remember file state memory zoom page rotation clear память состояние файл масштаб страница",
     },
     SearchEntry {
         tab: SettingsTab::General,
@@ -171,16 +193,34 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         keywords: "bottom bar docked capsule нижняя панель капсула",
     },
     SearchEntry {
+        tab: SettingsTab::Appearance,
+        title_key: "settings.panel_shadows",
+        desc_key: Some("settings.panel_shadows_desc"),
+        keywords: "shadow drop elevation capsule floating arrows тени панели кнопки",
+    },
+    SearchEntry {
         tab: SettingsTab::Actions,
         title_key: "settings.floating_bar",
         desc_key: Some("settings.floating_bar_desc"),
-        keywords: "floating toolbar orientation плавающая панель",
+        keywords: "floating toolbar orientation position drag reset плавающая панель позиция перетаскивание сброс",
     },
     SearchEntry {
         tab: SettingsTab::Appearance,
         title_key: "settings.backdrop",
         desc_key: Some("settings.backdrop_desc"),
         keywords: "backdrop checker transparency подложка шахматка прозрачность",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "settings.default_image_zoom",
+        desc_key: Some("settings.default_image_zoom_desc"),
+        keywords: "default zoom image fit stretch width 100 scale масштаб по умолчанию фото вписать ширина",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "settings.default_pdf_zoom",
+        desc_key: Some("settings.default_pdf_zoom_desc"),
+        keywords: "default zoom pdf fit width 100 масштаб по умолчанию документ страница",
     },
     SearchEntry {
         tab: SettingsTab::Viewer,
@@ -269,15 +309,30 @@ const SEARCH_INDEX: &[SearchEntry] = &[
 ];
 
 fn general_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    #[cfg(not(windows))]
+    let linux_deco_changed =
+        usize::from(cfg.viewer.linux_system_decorations != def.viewer.linux_system_decorations);
+    #[cfg(windows)]
+    let linux_deco_changed = 0;
+
     usize::from(cfg.language != def.language)
-        + usize::from(cfg.viewer.auto_fit_window != def.viewer.auto_fit_window)
+        + usize::from(cfg.viewer.window_behavior != def.viewer.window_behavior)
+        + usize::from(cfg.viewer.fixed_window_width != def.viewer.fixed_window_width)
+        + usize::from(cfg.viewer.fixed_window_height != def.viewer.fixed_window_height)
+        + usize::from(
+            cfg.viewer.reset_zoom_on_window_shrink != def.viewer.reset_zoom_on_window_shrink,
+        )
         + usize::from(cfg.viewer.single_instance != def.viewer.single_instance)
-        + usize::from(cfg.viewer.linux_system_decorations != def.viewer.linux_system_decorations)
+        + linux_deco_changed
         + usize::from(cfg.viewer.taskbar_progress != def.viewer.taskbar_progress)
         + usize::from(cfg.viewer.follow_file_manager_sort != def.viewer.follow_file_manager_sort)
         + usize::from(cfg.viewer.fallback_sort_field != def.viewer.fallback_sort_field)
         + usize::from(cfg.viewer.fallback_sort_descending != def.viewer.fallback_sort_descending)
         + usize::from(cfg.viewer.loop_folder != def.viewer.loop_folder)
+        + usize::from(cfg.viewer.nav_boundary_images != def.viewer.nav_boundary_images)
+        + usize::from(cfg.viewer.nav_boundary_tiff != def.viewer.nav_boundary_tiff)
+        + usize::from(cfg.viewer.nav_boundary_pdf != def.viewer.nav_boundary_pdf)
+        + usize::from(cfg.viewer.remember_file_state != def.viewer.remember_file_state)
         + usize::from(cfg.viewer.slideshow_interval_secs != def.viewer.slideshow_interval_secs)
         + usize::from(cfg.viewer.slideshow_loop != def.viewer.slideshow_loop)
 }
@@ -289,12 +344,19 @@ fn appearance_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.background_tint != def.background_tint)
         + usize::from(cfg.ui_scale_percent != def.ui_scale_percent)
         + usize::from(cfg.ui_layout.bottom_bar_style != def.ui_layout.bottom_bar_style)
+        + usize::from(cfg.ui_layout.panel_shadows != def.ui_layout.panel_shadows)
         + usize::from(cfg.viewer.backdrop != def.viewer.backdrop)
 }
 
 fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
-    usize::from(cfg.ui_layout.qat_actions != def.ui_layout.qat_actions)
-        + usize::from(cfg.ui_layout.show_top_pin != def.ui_layout.show_top_pin)
+    let pin_changed = usize::from(
+        always_on_top_supported(detect_display_backend())
+            && cfg.ui_layout.show_top_pin != def.ui_layout.show_top_pin,
+    );
+    usize::from(cfg.viewer.default_image_zoom != def.viewer.default_image_zoom)
+        + usize::from(cfg.viewer.default_pdf_zoom != def.viewer.default_pdf_zoom)
+        + usize::from(cfg.ui_layout.qat_actions != def.ui_layout.qat_actions)
+        + pin_changed
         + usize::from(cfg.ui_layout.show_top_theme_toggle != def.ui_layout.show_top_theme_toggle)
         + usize::from(cfg.ui_layout.show_top_accent_cycle != def.ui_layout.show_top_accent_cycle)
         + usize::from(cfg.viewer.title_template != def.viewer.title_template)
@@ -321,11 +383,13 @@ fn sidebar_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
 }
 
 fn actions_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
-    usize::from(
-        cfg.ui_layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled,
-    ) + usize::from(
-        cfg.ui_layout.floating_toolbar_orientation != def.ui_layout.floating_toolbar_orientation,
-    ) + usize::from(cfg.ui_layout.action_placements != def.ui_layout.action_placements)
+    usize::from(cfg.ui_layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled)
+        + usize::from(
+            cfg.ui_layout.floating_toolbar_orientation
+                != def.ui_layout.floating_toolbar_orientation,
+        )
+        + usize::from(cfg.ui_layout.floating_toolbar_rel != def.ui_layout.floating_toolbar_rel)
+        + usize::from(cfg.ui_layout.action_placements != def.ui_layout.action_placements)
         + usize::from(cfg.ui_layout.action_order != def.ui_layout.action_order)
 }
 
@@ -368,6 +432,14 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
         SettingsTab::General => {
             cfg.language = def.language;
             cfg.viewer.auto_fit_window = def.viewer.auto_fit_window;
+            cfg.viewer.window_behavior = def.viewer.window_behavior;
+            cfg.viewer.fixed_window_width = def.viewer.fixed_window_width;
+            cfg.viewer.fixed_window_height = def.viewer.fixed_window_height;
+            cfg.viewer.reset_zoom_on_window_shrink = def.viewer.reset_zoom_on_window_shrink;
+            cfg.viewer.remember_file_state = def.viewer.remember_file_state;
+            cfg.viewer.nav_boundary_images = def.viewer.nav_boundary_images;
+            cfg.viewer.nav_boundary_tiff = def.viewer.nav_boundary_tiff;
+            cfg.viewer.nav_boundary_pdf = def.viewer.nav_boundary_pdf;
             cfg.viewer.single_instance = def.viewer.single_instance;
             cfg.viewer.linux_system_decorations = def.viewer.linux_system_decorations;
             cfg.viewer.taskbar_progress = def.viewer.taskbar_progress;
@@ -385,9 +457,12 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.background_tint = def.background_tint;
             cfg.ui_scale_percent = def.ui_scale_percent;
             cfg.ui_layout.bottom_bar_style = def.ui_layout.bottom_bar_style;
+            cfg.ui_layout.panel_shadows = def.ui_layout.panel_shadows;
             cfg.viewer.backdrop = def.viewer.backdrop;
         }
         SettingsTab::Viewer => {
+            cfg.viewer.default_image_zoom = def.viewer.default_image_zoom;
+            cfg.viewer.default_pdf_zoom = def.viewer.default_pdf_zoom;
             cfg.ui_layout.qat_actions = def.ui_layout.qat_actions;
             cfg.ui_layout.show_top_pin = def.ui_layout.show_top_pin;
             cfg.ui_layout.show_top_theme_toggle = def.ui_layout.show_top_theme_toggle;
@@ -414,6 +489,8 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
         SettingsTab::Actions => {
             cfg.ui_layout.floating_toolbar_enabled = def.ui_layout.floating_toolbar_enabled;
             cfg.ui_layout.floating_toolbar_orientation = def.ui_layout.floating_toolbar_orientation;
+            cfg.ui_layout.floating_toolbar_position = def.ui_layout.floating_toolbar_position;
+            cfg.ui_layout.floating_toolbar_rel = def.ui_layout.floating_toolbar_rel;
             cfg.ui_layout.action_placements = def.ui_layout.action_placements;
             cfg.ui_layout.action_order = def.ui_layout.action_order;
         }
@@ -659,9 +736,7 @@ fn view_search_results<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
     ]
     .align_y(Vertical::Center);
 
-    let mut content = Column::new()
-        .spacing(ui.tokens.spacing.lg)
-        .push(header);
+    let mut content = Column::new().spacing(ui.tokens.spacing.lg).push(header);
 
     if matches.is_empty() {
         content = content.push(card(

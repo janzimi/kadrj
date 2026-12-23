@@ -34,7 +34,7 @@ pub(crate) fn text_field_style(
     style.placeholder = pal.text_muted.to_iced();
     style.selection = pal.accent.to_iced_alpha(0.35);
     let (color, width_px) = match status {
-        text_input::Status::Focused { .. } => (pal.accent.to_iced(), focus_width),
+        text_input::Status::Focused { .. } => (pal.accent_border.to_iced(), focus_width),
         text_input::Status::Hovered => (pal.border_strong.to_iced(), border_width),
         text_input::Status::Active | text_input::Status::Disabled => {
             (pal.border.to_iced(), border_width)

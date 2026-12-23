@@ -190,7 +190,9 @@ fn scan_bigtiff_ifd(
 ) -> Result<BytePatch, DecodeError> {
     for current_idx in 0..=page_index {
         if ifd_offset == 0 {
-            return Err(DecodeError::new("BigTIFF IFD offset missing for target page"));
+            return Err(DecodeError::new(
+                "BigTIFF IFD offset missing for target page",
+            ));
         }
         reader
             .seek(SeekFrom::Start(ifd_offset))
@@ -294,7 +296,9 @@ fn decode_patched_ifd_samples(
         .map_err(|err| DecodeError::new(format!("TIFF patched decoder init failed: {err}")))?;
     if page_index > 0 {
         decoder.seek_to_image(page_index).map_err(|err| {
-            DecodeError::new(format!("TIFF patched seek to page {page_index} failed: {err}"))
+            DecodeError::new(format!(
+                "TIFF patched seek to page {page_index} failed: {err}"
+            ))
         })?;
     }
     decoder
@@ -609,9 +613,11 @@ fn samples_to_rgba(
         ColorType::CMYK(_) => Ok(cmyk_to_rgba(samples, pixel_count)),
         ColorType::CMYKA(_) => Ok(cmyka_to_rgba(samples, pixel_count)),
         ColorType::YCbCr(_) => Ok(ycbcr_to_rgba(samples, pixel_count)),
-        ColorType::Multiband { num_samples, .. } => {
-            Ok(multiband_to_rgba(samples, pixel_count, usize::from(num_samples)))
-        }
+        ColorType::Multiband { num_samples, .. } => Ok(multiband_to_rgba(
+            samples,
+            pixel_count,
+            usize::from(num_samples),
+        )),
         _ => Err(DecodeError::new(format!(
             "unsupported TIFF color type: {color_type:?}"
         ))),

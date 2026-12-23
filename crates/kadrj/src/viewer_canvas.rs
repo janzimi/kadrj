@@ -302,12 +302,7 @@ pub fn pdf_layout_origin(
     (origin_x, origin_y)
 }
 
-fn draw_pdf_content(
-    frame: &mut Frame,
-    bounds: Size,
-    ui: &UiTheme,
-    pdf: &PdfDrawData<'_>,
-) {
+fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDrawData<'_>) {
     let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
 
     let shadow_color = Color::from_rgba(0.0, 0.0, 0.0, 0.28);

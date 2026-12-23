@@ -132,6 +132,80 @@ impl ImageFitter {
     }
 
     #[must_use]
+    pub const fn allow_upscale_on_fit(&self) -> bool {
+        self.allow_upscale_on_fit
+    }
+
+    #[must_use]
+    pub const fn manual_scale(&self) -> f64 {
+        self.manual_scale
+    }
+
+    pub fn apply_default_zoom(
+        &mut self,
+        mode: ZoomMode,
+        allow_upscale_on_fit: bool,
+        viewport: ViewportSize,
+        reserved: ReservedSpace,
+    ) {
+        self.allow_upscale_on_fit = allow_upscale_on_fit;
+        match mode {
+            ZoomMode::FitWindow => self.set_fit_window(),
+            ZoomMode::FitWidth => self.set_fit_width(),
+            ZoomMode::Manual => self.set_actual_size(viewport, reserved),
+        }
+    }
+
+    pub fn restore_view_raw(&mut self, saved: &Self) {
+        self.mode = saved.mode;
+        self.manual_scale = clamp_scale(saved.manual_scale);
+        self.pan_x = if saved.pan_x.is_finite() {
+            saved.pan_x
+        } else {
+            0.0
+        };
+        self.pan_y = if saved.pan_y.is_finite() {
+            saved.pan_y
+        } else {
+            0.0
+        };
+        self.allow_upscale_on_fit = saved.allow_upscale_on_fit;
+    }
+
+    pub fn restore_state(
+        &mut self,
+        mode: ZoomMode,
+        manual_scale: f64,
+        pan: (f64, f64),
+        allow_upscale_on_fit: bool,
+        viewport: ViewportSize,
+        reserved: ReservedSpace,
+    ) {
+        self.mode = mode;
+        self.manual_scale = clamp_scale(manual_scale);
+        self.pan_x = if pan.0.is_finite() { pan.0 } else { 0.0 };
+        self.pan_y = if pan.1.is_finite() { pan.1 } else { 0.0 };
+        self.allow_upscale_on_fit = allow_upscale_on_fit;
+        self.clamp_pan(viewport, reserved);
+    }
+
+    #[must_use]
+    pub fn autofit_window_size(
+        &self,
+        reserved: ReservedSpace,
+        work_area_logical: (u32, u32),
+        min_window_logical: (u32, u32),
+    ) -> (u32, u32) {
+        compute_autofit_window_size(
+            self.content_width.round() as u32,
+            self.content_height.round() as u32,
+            reserved,
+            work_area_logical,
+            min_window_logical,
+        )
+    }
+
+    #[must_use]
     pub const fn mode(&self) -> ZoomMode {
         self.mode
     }
@@ -403,5 +477,26 @@ mod tests {
 
         let tiny = compute_autofit_window_size(64, 64, reserved, (1920, 1040), (320, 240));
         assert_eq!(tiny, (320, 240));
+    }
+
+    #[test]
+    fn fullscreen_upscale_and_restore_view_preserves_windowed_zoom() {
+        let windowed = ViewportSize::new(1000.0, 700.0);
+        let fullscreen = ViewportSize::new(1920.0, 1080.0);
+        let reserved = ReservedSpace::default();
+
+        let mut fitter = ImageFitter::new(400, 300);
+        fitter.apply_default_zoom(ZoomMode::FitWindow, false, windowed, reserved);
+        assert_eq!(fitter.zoom_percent(windowed, reserved), 100);
+
+        let saved = fitter;
+        fitter.apply_default_zoom(ZoomMode::FitWindow, true, fullscreen, reserved);
+        assert_eq!(fitter.zoom_percent(fullscreen, reserved), 360);
+
+        fitter.restore_view_raw(&saved);
+        fitter.clamp_pan(windowed, reserved);
+        assert!(!fitter.allow_upscale_on_fit());
+        assert_eq!(fitter.mode(), ZoomMode::FitWindow);
+        assert_eq!(fitter.zoom_percent(windowed, reserved), 100);
     }
 }

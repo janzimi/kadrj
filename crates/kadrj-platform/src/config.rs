@@ -296,6 +296,18 @@ pub fn parse_config_str(raw_text: &str) -> Result<(KadrjConfig, Option<(u32, u32
     };
 
     let migrated = apply_migrations(&mut map);
+    if let Some(Value::Object(viewer)) = map.get_mut("viewer")
+        && !viewer.contains_key("window_behavior")
+        && viewer
+            .get("auto_fit_window")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        viewer.insert(
+            "window_behavior".to_string(),
+            Value::String("auto_fit_image".to_string()),
+        );
+    }
     let config = serde_json::from_value::<KadrjConfig>(Value::Object(map))
         .map(KadrjConfig::normalized)
         .map_err(|err| err.to_string())?;
@@ -702,5 +714,19 @@ mod tests {
             report.config.keymap,
             crate::viewer_config::KeymapConfig::default()
         );
+    }
+
+    #[test]
+    fn legacy_autofit_flag_upgrades_to_autofit_window_behavior() {
+        let raw = r#"{
+            "version": 2,
+            "viewer": { "auto_fit_window": true }
+        }"#;
+        let (cfg, _) = super::parse_config_str(raw).unwrap();
+        assert_eq!(
+            cfg.viewer.window_behavior,
+            crate::viewer_config::WindowBehaviorMode::AutoFitImage
+        );
+        assert!(cfg.viewer.auto_fit_window);
     }
 }

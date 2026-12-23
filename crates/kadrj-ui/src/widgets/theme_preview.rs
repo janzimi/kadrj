@@ -271,7 +271,7 @@ pub fn theme_preview_card<'a, Message: Clone + 'a>(
         .on_press(on_press)
         .style(move |_theme, status| {
             let border_color = if selected {
-                pal.accent.to_iced()
+                pal.accent_border.to_iced()
             } else if matches!(status, button::Status::Hovered) {
                 pal.border_strong.to_iced()
             } else {

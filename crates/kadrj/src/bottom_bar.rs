@@ -3,18 +3,18 @@
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Row, Space, button, column, container, row, stack, text, tooltip};
-use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
+use iced::{Background, Border, Color, Element, Length, Padding};
 use kadrj_platform::{
     ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle, PdfViewMode,
 };
 use kadrj_ui::{ButtonTone, IconName, UiTheme, action_button, hairline_h, icon, toolbar_separator};
 use kadrj_viewer::{
-    ActionId, SEPARATOR_ITEM, ToolActionId, actions_in_placement,
-    resolved_block_items,
+    ActionId, SEPARATOR_ITEM, ToolActionId, actions_in_placement, resolved_block_items,
 };
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PopoverKind};
+use crate::overlays::{PanelShadowKind, ui_panel_shadow};
 use crate::viewer_canvas::backdrop_colors;
 
 #[must_use]
@@ -42,7 +42,7 @@ fn bar_btn<'a>(
     compact: bool,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
-    let accent = ui.palette.accent.to_iced();
+    let accent_fg = ui.palette.accent_fg.to_iced();
     let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
     let danger_col = ui.palette.danger.to_iced();
     let danger_soft = ui.palette.danger.to_iced_alpha(0.14);
@@ -56,7 +56,7 @@ fn bar_btn<'a>(
     let icon_color = if on_press.is_none() {
         muted_fg
     } else if active {
-        accent
+        accent_fg
     } else {
         normal_fg
     };
@@ -110,12 +110,12 @@ fn mini_chip_button<'a>(
     active: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
-    let accent = ui.palette.accent.to_iced();
+    let accent_fg = ui.palette.accent_fg.to_iced();
     let accent_soft = ui.palette.accent.to_iced_alpha(0.18);
     let hover_bg = ui.palette.surface_hover.to_iced();
     let normal_fg = ui.palette.text_primary.to_iced();
     let border_col = if active {
-        accent
+        ui.palette.accent_border.to_iced()
     } else {
         ui.palette.border.to_iced()
     };
@@ -124,7 +124,7 @@ fn mini_chip_button<'a>(
         text(label.into())
             .size(ui.tokens.text.caption)
             .font(ui.tokens.fonts.tabular)
-            .color(if active { accent } else { normal_fg }),
+            .color(if active { accent_fg } else { normal_fg }),
     )
     .padding(Padding::from([3.0, 8.0]))
     .on_press(on_press)
@@ -138,7 +138,7 @@ fn mini_chip_button<'a>(
             } else {
                 Color::TRANSPARENT
             })),
-            text_color: if active { accent } else { normal_fg },
+            text_color: if active { accent_fg } else { normal_fg },
             border: Border {
                 color: border_col,
                 width: 1.0,
@@ -406,7 +406,7 @@ fn nav_pill_segment<'a>(
     is_center_fs: bool,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
-    let accent = ui.palette.accent.to_iced();
+    let accent_border = ui.palette.accent_border.to_iced();
     let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
     let accent_hover = ui.palette.accent.to_iced_alpha(0.28);
     let hover_bg = ui.palette.surface_hover.to_iced();
@@ -445,7 +445,7 @@ fn nav_pill_segment<'a>(
             text_color: fg_normal,
             border: Border {
                 color: if is_center_fs && hovered {
-                    accent
+                    accent_border
                 } else {
                     Color::TRANSPARENT
                 },
@@ -459,17 +459,8 @@ fn nav_pill_segment<'a>(
 }
 
 fn build_nav_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let can_nav = app.catalog.len() > 1 || app.total_pages() > 1;
-    let can_prev = if app.is_multipage_active() {
-        app.current_page > 0 || app.catalog.len() > 1
-    } else {
-        can_nav
-    };
-    let can_next = if app.is_multipage_active() {
-        app.current_page + 1 < app.total_pages() || app.catalog.len() > 1
-    } else {
-        can_nav
-    };
+    let can_prev = app.can_step_item(-1);
+    let can_next = app.can_step_item(1);
 
     let sep_col = ui.palette.border.to_iced();
     let v_sep = || {
@@ -486,7 +477,11 @@ fn build_nav_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
 
     let bg = ui.palette.surface_raised.to_iced();
     let border_col = ui.palette.border_strong.to_iced();
-    let shadow_col = ui.palette.shadow_color.to_iced_alpha(0.24);
+    let pill_shadow = ui_panel_shadow(
+        ui,
+        app.config.ui_layout.panel_shadows,
+        PanelShadowKind::NavPill,
+    );
 
     let inner = row![
         nav_pill_segment(
@@ -527,11 +522,7 @@ fn build_nav_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
                 width: 1.0,
                 radius: 999.0.into(),
             },
-            shadow: Shadow {
-                color: shadow_col,
-                offset: Vector::new(0.0, 2.0),
-                blur_radius: 10.0,
-            },
+            shadow: pill_shadow,
             ..container::Style::default()
         })
         .into()
@@ -647,7 +638,11 @@ pub fn view_bottom_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
 
     if app.config.ui_layout.bottom_bar_style == BottomBarStyle::Capsule && !app.edit_ui_mode {
         let capsule_bg = ui.palette.overlay_surface.to_iced();
-        let shadow_col = ui.palette.shadow_color.to_iced_alpha(0.38);
+        let bar_shadow = ui_panel_shadow(
+            ui,
+            app.config.ui_layout.panel_shadows,
+            PanelShadowKind::Capsule,
+        );
         let capsule = container(
             row![
                 first,
@@ -669,11 +664,7 @@ pub fn view_bottom_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
                 width: 1.0,
                 radius: 999.0.into(),
             },
-            shadow: Shadow {
-                color: shadow_col,
-                offset: Vector::new(0.0, 8.0),
-                blur_radius: 24.0,
-            },
+            shadow: bar_shadow,
             ..container::Style::default()
         });
 
@@ -811,8 +802,13 @@ fn view_fs_progress_overlay<'a>(
 pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let capsule_bg = ui.palette.overlay_surface.to_iced();
     let border_col = ui.palette.overlay_border.to_iced();
-    let shadow_col = ui.palette.shadow_color.to_iced_alpha(0.45);
-    let can_nav = app.catalog.len() > 1 || app.total_pages() > 1;
+    let fs_shadow = ui_panel_shadow(
+        ui,
+        app.config.ui_layout.panel_shadows,
+        PanelShadowKind::Capsule,
+    );
+    let can_prev = app.can_step_item(-1);
+    let can_next = app.can_step_item(1);
     let interval_secs = app.config.viewer.slideshow_interval_secs;
 
     let interval_btn = mini_chip_button(
@@ -841,7 +837,7 @@ pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
                 false,
                 false,
                 false,
-                can_nav.then_some(Message::TriggerAction(ActionId::PrevItem)),
+                can_prev.then_some(Message::TriggerAction(ActionId::PrevItem)),
             ),
             view_fs_play_button(ui, app.slideshow_playing),
             bar_btn(
@@ -850,7 +846,7 @@ pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
                 false,
                 false,
                 false,
-                can_nav.then_some(Message::TriggerAction(ActionId::NextItem)),
+                can_next.then_some(Message::TriggerAction(ActionId::NextItem)),
             ),
             toolbar_separator(ui, ui.tokens.scaled(18.0)),
             interval_btn,
@@ -889,11 +885,7 @@ pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
             width: 1.0,
             radius: 999.0.into(),
         },
-        shadow: Shadow {
-            color: shadow_col,
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 24.0,
-        },
+        shadow: fs_shadow,
         ..container::Style::default()
     });
 

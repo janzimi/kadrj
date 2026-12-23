@@ -66,7 +66,12 @@ pub fn toggle_switch<'a, Message: Clone + 'a>(
                     button::Status::Pressed => pal.accent_pressed,
                     _ => pal.accent,
                 };
-                (fill.to_iced(), Color::TRANSPARENT)
+                let checked_border = if pal.accent_border == pal.accent {
+                    Color::TRANSPARENT
+                } else {
+                    pal.accent_border.to_iced()
+                };
+                (fill.to_iced(), checked_border)
             } else {
                 let fill = match status {
                     button::Status::Hovered => pal.surface_hover,

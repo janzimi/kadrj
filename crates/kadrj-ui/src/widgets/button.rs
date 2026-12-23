@@ -53,7 +53,7 @@ pub(crate) fn button_colors(
             pal.accent_hover,
             pal.accent_pressed,
             pal.accent_text,
-            pal.accent,
+            pal.accent_border,
         ),
         ButtonTone::Secondary => (
             pal.surface_raised,

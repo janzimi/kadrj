@@ -24,14 +24,17 @@ use kadrj_pdf::{
 use kadrj_platform::{
     ActionPlacement, BackdropMode, BottomBarStyle, ClipboardRgba, ConfigStore,
     DEFAULT_TITLE_TEMPLATE, DarkVariant, DisplayBackend, EdgeNavIconStyle, EdgeNavMode,
-    FallbackSortField, FileManagerSort, FilmstripThumbSize, FloatingBarOrientation,
-    FullscreenClickNav, KadrjConfig, KeymapConfig, KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX,
-    MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_SIDEBAR_WIDTH_PX, PdfViewMode, PhysicalRect,
-    SidebarDefaultTab, StartupConfigLoader, SystemPrefs, SystemTheme, TaskbarProgress, TaskbarState,
-    ThemePreference, WheelAction, Win32Chrome, always_on_top_supported, capture_window_placement,
-    copy_rgba_image, copy_text, detect_display_backend, detect_preloader_budget_bytes,
-    detect_system_prefs, folder_position_state, move_to_trash, open_allowed_url, open_local_path,
-    paste_rgba_image, query_folder_sort_async,
+    FallbackSortField, FileManagerSort, FileNavBoundaryMode, FileStateStore, FileViewState,
+    FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KadrjConfig,
+    KeymapConfig, KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT,
+    MAX_FIXED_WINDOW_WIDTH, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT,
+    MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfViewMode, PhysicalRect,
+    SavedZoomMode, SidebarDefaultTab, StartupConfigLoader, SystemPrefs, SystemTheme,
+    TaskbarProgress, TaskbarState, ThemePreference, UiShadowLevel, WheelAction, Win32Chrome,
+    WindowBehaviorMode, always_on_top_supported, capture_window_placement, copy_rgba_image,
+    copy_text, detect_display_backend, detect_preloader_budget_bytes, detect_system_prefs,
+    folder_position_state, move_to_trash, open_allowed_url, open_local_path, paste_rgba_image,
+    query_folder_sort_async, query_monitors,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, IconName, MAX_UI_SCALE_PERCENT,
@@ -43,7 +46,7 @@ use kadrj_viewer::{
     FolderCatalog, FolderWatcher, ImageFitter, InputMode, Keymap, MediaKind, MediaProperties,
     MouseButton, MouseInput, PhysicalKey, PreloadOutcome, Preloader, QatActionId, ReservedSpace,
     RgbaFrame, SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId, ViewportSize,
-    WatchEvent, classify_path, decode_image_path, format_label_from_path, format_title,
+    WatchEvent, ZoomMode, classify_path, decode_image_path, format_label_from_path, format_title,
     read_properties, reorder_tool_action, reset_bottom_bar_layout, set_action_placement,
     toggle_qat_action, toggle_token,
 };
@@ -51,7 +54,11 @@ use rust_i18n::t;
 
 use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_capsule};
 use crate::input::{map_modifiers, map_physical_key};
-use crate::overlays::{view_active_popover, view_edge_nav_buttons, view_floating_toolbar};
+use crate::overlays::{
+    floating_toolbar_bounds_size, floating_toolbar_origin, px_to_floating_rel,
+    rel_permille_from_ratio, view_active_popover, view_boundary_nav_confirm_dialog,
+    view_edge_nav_buttons, view_floating_toolbar,
+};
 use crate::settings_sections::parse_hex_accent;
 use crate::settings_view::{
     SettingsTab, reset_tab_defaults, view_reset_all_confirm_dialog, view_settings_overlay,
@@ -87,6 +94,7 @@ const PDF_RESERVED: ReservedSpace = ReservedSpace::new(20.0, 20.0, 20.0, 20.0);
 const FULLSCREEN_HIDE_SECS: u64 = 2;
 const OSD_VISIBLE_MS: u64 = 1200;
 const TOAST_VISIBLE_SECS: u64 = 3;
+const FILE_STATES_SAVE_DEBOUNCE_MS: u64 = 1500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
@@ -134,6 +142,7 @@ pub enum Message {
     ToggleEditUiMode,
     ResetBottomBarLayout,
     SetBottomBarStyle(BottomBarStyle),
+    SetPanelShadows(UiShadowLevel),
     ToggleQat(QatActionId),
     SetActionPlacement(ToolActionId, ActionPlacement),
     MatrixDragStart(ToolActionId),
@@ -141,6 +150,11 @@ pub enum Message {
     ToggleFloatingToolbar,
     ToggleFloatingOrientation,
     SetFloatingOrientation(FloatingBarOrientation),
+    FloatingBarDragStart,
+    ResetFloatingToolbarPosition,
+    EdgeNavBtnHover(EdgeHoverZone),
+    ConfirmBoundaryNav,
+    CancelBoundaryNav,
     RunToolAction(ToolActionId),
     ToggleSlideshow,
     SetSlideshowInterval(u16),
@@ -158,8 +172,19 @@ pub enum Message {
     SettingsSearchChanged(String),
     ResetSettingsTab(SettingsTab),
     SetLanguage(LanguageMode),
-    ToggleAutoFitWindow,
+    SetWindowBehavior(WindowBehaviorMode),
+    SetFixedWindowWidth(String),
+    SetFixedWindowHeight(String),
+    ToggleResetZoomOnWindowShrink,
+    ToggleRememberFileState,
+    ClearFileStates,
+    SetDefaultImageZoom(ImageDefaultZoom),
+    SetDefaultPdfZoom(PdfDefaultZoom),
+    SetNavBoundaryImages(FileNavBoundaryMode),
+    SetNavBoundaryTiff(FileNavBoundaryMode),
+    SetNavBoundaryPdf(FileNavBoundaryMode),
     ToggleSingleInstance,
+    #[cfg(not(windows))]
     ToggleLinuxDecorations,
     ToggleTaskbarProgress,
     ToggleFollowFmSort,
@@ -261,6 +286,29 @@ pub(crate) struct SvgOverlay {
     _allocation: Option<Allocation>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FloatingDragState {
+    pub(crate) start_px: (f32, f32),
+    pub(crate) anchor_cursor: Option<Point>,
+    pub(crate) current_rel: (f32, f32),
+    pub(crate) moved: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FullscreenReturnState {
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) fitter: ImageFitter,
+    pub(crate) pdf_scroll: (f32, f32),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingBoundaryNav {
+    pub(crate) catalog_index: usize,
+    pub(crate) file_name: String,
+    pub(crate) target_page: TargetPage,
+    pub(crate) forward: bool,
+}
+
 pub struct KadrjApp {
     pub(crate) window_id: Option<window::Id>,
     pub(crate) backend: DisplayBackend,
@@ -271,6 +319,10 @@ pub struct KadrjApp {
     pub(crate) system_prefs: SystemPrefs,
     pub(crate) keymap: Keymap,
     pub(crate) taskbar: TaskbarProgress,
+    pub(crate) file_states: FileStateStore,
+    pub(crate) file_states_save_due: Option<Instant>,
+    pub(crate) pending_file_state: Option<FileViewState>,
+    pub(crate) pending_tiff_state: Option<FileViewState>,
 
     pub(crate) catalog: FolderCatalog,
     catalog_rx: Option<mpsc::Receiver<BgScanResult>>,
@@ -331,6 +383,10 @@ pub struct KadrjApp {
     pub(crate) win_max_hovered: bool,
     pub(crate) fullscreen: bool,
     pub(crate) fullscreen_bar_visible: bool,
+    pub(crate) fullscreen_return: Option<FullscreenReturnState>,
+    pub(crate) pending_pdf_scroll_restore: Option<(f32, f32)>,
+    pub(crate) pending_autofit_dims: Option<(u32, u32)>,
+    pub(crate) skip_next_shrink_reset: bool,
     pub(crate) last_pointer_move: Instant,
     pub(crate) drop_hovered: bool,
 
@@ -342,12 +398,16 @@ pub struct KadrjApp {
     pub(crate) active_popover: Option<PopoverKind>,
     pub(crate) edit_ui_mode: bool,
     pub(crate) matrix_drag_action: Option<ToolActionId>,
+    pub(crate) floating_drag: Option<FloatingDragState>,
     pub(crate) settings_open: bool,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) settings_search: String,
     pub(crate) settings_accent_hex: String,
+    pub(crate) settings_fixed_width: String,
+    pub(crate) settings_fixed_height: String,
     pub(crate) settings_accent_picker_open: bool,
     pub(crate) settings_reset_confirm: bool,
+    pub(crate) pending_boundary_nav: Option<PendingBoundaryNav>,
     pub(crate) filmstrip_visible: bool,
     pub(crate) filmstrip_tab: FilmstripTab,
     pub(crate) filmstrip_scroll_state: Option<(f32, f32)>,
@@ -356,6 +416,7 @@ pub struct KadrjApp {
     pub(crate) last_canvas_window_cursor: Option<Point>,
     pub(crate) context_menu_pos: Option<Point>,
     pub(crate) edge_nav_hover: EdgeHoverZone,
+    pub(crate) edge_nav_btn_hover: EdgeHoverZone,
 
     pub(crate) held_modifiers: kadrj_viewer::Modifiers,
     pub(crate) space_held: bool,
@@ -367,12 +428,78 @@ pub fn apply_locale(mode: LanguageMode) {
     rust_i18n::set_locale(mode.resolve().code());
 }
 
+fn filter_global_event(
+    event: Event,
+    status: iced::event::Status,
+    include_cursor_move: bool,
+) -> Option<Message> {
+    match event {
+        Event::Window(
+            window::Event::Resized(_)
+            | window::Event::Moved(_)
+            | window::Event::Unfocused
+            | window::Event::FileHovered(_)
+            | window::Event::FilesHoveredLeft
+            | window::Event::FileDropped(_)
+            | window::Event::CloseRequested,
+        )
+        | Event::Mouse(
+            iced::mouse::Event::CursorLeft
+            | iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
+        )
+        | Event::Keyboard(
+            keyboard::Event::ModifiersChanged(_) | keyboard::Event::KeyReleased { .. },
+        ) => Some(Message::GlobalEvent(event)),
+        Event::Mouse(iced::mouse::Event::CursorMoved { .. }) if include_cursor_move => {
+            Some(Message::GlobalEvent(event))
+        }
+        Event::Keyboard(keyboard::Event::KeyPressed { .. })
+            if status != iced::event::Status::Captured =>
+        {
+            Some(Message::GlobalEvent(event))
+        }
+        _ => None,
+    }
+}
+
+fn listen_events_idle(
+    event: Event,
+    status: iced::event::Status,
+    _id: window::Id,
+) -> Option<Message> {
+    filter_global_event(event, status, false)
+}
+
+fn listen_events_dragging(
+    event: Event,
+    status: iced::event::Status,
+    _id: window::Id,
+) -> Option<Message> {
+    filter_global_event(event, status, true)
+}
+
+struct BootInit {
+    config: KadrjConfig,
+    store: Option<ConfigStore>,
+    pending_loader: Option<StartupConfigLoader>,
+    initial_size: Size,
+    initial_maximized: bool,
+    system_prefs: SystemPrefs,
+    backend: DisplayBackend,
+    keymap: Keymap,
+    preloader: Preloader<DecodedMedia>,
+    pdf_cache: PdfPageCache,
+    taskbar: TaskbarProgress,
+    now: Instant,
+}
+
 impl KadrjApp {
     pub fn boot(
         initial_config: KadrjConfig,
         store: Option<ConfigStore>,
         pending_loader: Option<StartupConfigLoader>,
         initial_size: Size,
+        initial_maximized: bool,
         cli_target: Option<PathBuf>,
     ) -> (Self, Task<Message>) {
         let system_prefs = detect_system_prefs();
@@ -386,29 +513,56 @@ impl KadrjApp {
         });
         let pdf_cache = PdfPageCache::spawn(budget);
         let taskbar = TaskbarProgress::new(initial_config.viewer.taskbar_progress);
-        let initial_filmstrip = initial_config.ui_layout.show_left_filmstrip;
-        let initial_accent_hex = initial_config
+        let app = Self::from_boot(BootInit {
+            config: initial_config,
+            store,
+            pending_loader,
+            initial_size,
+            initial_maximized,
+            system_prefs,
+            backend,
+            keymap,
+            preloader,
+            pdf_cache,
+            taskbar,
+            now: Instant::now(),
+        });
+        let init_tasks = Task::batch([
+            window::oldest().map(Message::WindowIdReady),
+            Task::done(Message::BootstrapTarget(cli_target)),
+        ]);
+        (app, init_tasks)
+    }
+
+    fn from_boot(init: BootInit) -> Self {
+        let initial_filmstrip = init.config.ui_layout.show_left_filmstrip;
+        let initial_accent_hex = init
+            .config
             .accent_color
             .clone()
             .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
-        let now = Instant::now();
-
-        let app = Self {
+        let initial_fixed_width = init.config.viewer.fixed_window_width.to_string();
+        let initial_fixed_height = init.config.viewer.fixed_window_height.to_string();
+        Self {
             window_id: None,
-            backend,
-            pending_loader,
-            store,
+            backend: init.backend,
+            pending_loader: init.pending_loader,
+            store: init.store,
             user_modified: false,
-            config: initial_config,
-            system_prefs,
-            keymap,
-            taskbar,
+            config: init.config,
+            system_prefs: init.system_prefs,
+            keymap: init.keymap,
+            taskbar: init.taskbar,
+            file_states: FileStateStore::load_default(),
+            file_states_save_due: None,
+            pending_file_state: None,
+            pending_tiff_state: None,
             catalog: FolderCatalog::default(),
             catalog_rx: None,
             fm_sort_rx: None,
             watcher: None,
-            preloader,
-            pdf_cache,
+            preloader: init.preloader,
+            pdf_cache: init.pdf_cache,
             file_thumb_worker: FileThumbWorker::spawn(),
             file_thumb_generation: 0,
             file_thumbs: HashMap::new(),
@@ -427,7 +581,7 @@ impl KadrjApp {
             pending_target_page: TargetPage::First,
             anim_frame_index: 0,
             anim_paused: false,
-            anim_last_step: now,
+            anim_last_step: init.now,
             svg_overlay: None,
             svg_last_region: None,
             svg_debounce: None,
@@ -446,36 +600,44 @@ impl KadrjApp {
             pdf_last_request: Vec::new(),
             pdf_zoom_debounce: None,
             pdf_region_debounce: None,
-            pdf_wheel_accum: (0.0, now),
+            pdf_wheel_accum: (0.0, init.now),
             pdf_scroll_x: 0.0,
             pdf_scroll_y: 0.0,
             fitter: ImageFitter::default(),
             viewport_size: ViewportSize::new(
-                f64::from(initial_size.width),
-                f64::from(initial_size.height),
+                f64::from(init.initial_size.width),
+                f64::from(init.initial_size.height),
             ),
             window_pos: (0, 0),
-            window_size: initial_size,
-            window_maximized: false,
+            window_size: init.initial_size,
+            window_maximized: init.initial_maximized,
             win_chrome: Win32Chrome::new(),
             win_max_hovered: false,
             fullscreen: false,
             fullscreen_bar_visible: true,
-            last_pointer_move: now,
+            fullscreen_return: None,
+            pending_pdf_scroll_restore: None,
+            pending_autofit_dims: None,
+            skip_next_shrink_reset: false,
+            last_pointer_move: init.now,
             drop_hovered: false,
             slideshow_playing: false,
             slideshow_elapsed: 0.0,
-            last_tick: now,
+            last_tick: init.now,
             inline_menu_open: false,
             active_popover: None,
             edit_ui_mode: false,
             matrix_drag_action: None,
+            floating_drag: None,
             settings_open: false,
             settings_tab: SettingsTab::General,
             settings_search: String::new(),
             settings_accent_hex: initial_accent_hex,
+            settings_fixed_width: initial_fixed_width,
+            settings_fixed_height: initial_fixed_height,
             settings_accent_picker_open: false,
             settings_reset_confirm: false,
+            pending_boundary_nav: None,
             filmstrip_visible: initial_filmstrip,
             filmstrip_tab: FilmstripTab::Files,
             filmstrip_scroll_state: None,
@@ -484,18 +646,12 @@ impl KadrjApp {
             last_canvas_window_cursor: None,
             context_menu_pos: None,
             edge_nav_hover: EdgeHoverZone::None,
+            edge_nav_btn_hover: EdgeHoverZone::None,
             held_modifiers: kadrj_viewer::Modifiers::NONE,
             space_held: false,
             osd_message: None,
             toast: None,
-        };
-
-        let init_tasks = Task::batch([
-            window::oldest().map(Message::WindowIdReady),
-            Task::done(Message::BootstrapTarget(cli_target)),
-        ]);
-
-        (app, init_tasks)
+        }
     }
 
     pub fn app_title(&self) -> String {
@@ -556,6 +712,7 @@ impl KadrjApp {
             || self.pdf_zoom_debounce.is_some()
             || self.pdf_region_debounce.is_some()
             || self.svg_debounce.is_some()
+            || self.file_states_save_due.is_some()
             || self.osd_message.is_some()
             || self.toast.is_some()
             || (self.fullscreen && self.fullscreen_bar_visible)
@@ -568,29 +725,11 @@ impl KadrjApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let events = iced::event::listen_with(|event, status, _id| match event {
-            Event::Window(
-                window::Event::Resized(_)
-                | window::Event::Moved(_)
-                | window::Event::FileHovered(_)
-                | window::Event::FilesHoveredLeft
-                | window::Event::FileDropped(_)
-                | window::Event::CloseRequested,
-            )
-            | Event::Mouse(
-                iced::mouse::Event::CursorLeft
-                    | iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left),
-            )
-            | Event::Keyboard(
-                keyboard::Event::ModifiersChanged(_) | keyboard::Event::KeyReleased { .. },
-            ) => Some(Message::GlobalEvent(event)),
-            Event::Keyboard(keyboard::Event::KeyPressed { .. })
-                if status != iced::event::Status::Captured =>
-            {
-                Some(Message::GlobalEvent(event))
-            }
-            _ => None,
-        });
+        let events = if self.floating_drag.is_some() {
+            iced::event::listen_with(listen_events_dragging)
+        } else {
+            iced::event::listen_with(listen_events_idle)
+        };
         if let Some(interval_ms) = self.poll_interval_ms() {
             let ticker = time::every(Duration::from_millis(interval_ms)).map(Message::Tick);
             Subscription::batch([events, ticker])
@@ -630,6 +769,291 @@ impl KadrjApp {
         } else {
             ReservedSpace::default()
         }
+    }
+
+    fn image_fit_allows_upscale(&self) -> bool {
+        self.fullscreen || self.config.viewer.default_image_zoom == ImageDefaultZoom::FitStretch
+    }
+
+    fn apply_default_zoom_for_image(&mut self) {
+        let (mode, allow_upscale) = if self.fullscreen {
+            (ZoomMode::FitWindow, true)
+        } else {
+            match self.config.viewer.default_image_zoom {
+                ImageDefaultZoom::FitDownscaleOnly => (ZoomMode::FitWindow, false),
+                ImageDefaultZoom::FitStretch => (ZoomMode::FitWindow, true),
+                ImageDefaultZoom::FitWidth => (ZoomMode::FitWidth, false),
+                ImageDefaultZoom::Actual100 => (ZoomMode::Manual, false),
+            }
+        };
+        self.fitter.apply_default_zoom(
+            mode,
+            allow_upscale,
+            self.viewport_size,
+            ReservedSpace::default(),
+        );
+    }
+
+    fn apply_default_zoom_for_pdf(&mut self) {
+        let mode = if self.fullscreen {
+            ZoomMode::FitWindow
+        } else {
+            match self.config.viewer.default_pdf_zoom {
+                PdfDefaultZoom::FitWindow => ZoomMode::FitWindow,
+                PdfDefaultZoom::FitWidth => ZoomMode::FitWidth,
+                PdfDefaultZoom::Actual100 => ZoomMode::Manual,
+            }
+        };
+        self.fitter
+            .apply_default_zoom(mode, true, self.viewport_size, PDF_RESERVED);
+    }
+
+    fn saved_zoom_from_mode(mode: ZoomMode) -> SavedZoomMode {
+        match mode {
+            ZoomMode::FitWindow => SavedZoomMode::FitWindow,
+            ZoomMode::FitWidth => SavedZoomMode::FitWidth,
+            ZoomMode::Manual => SavedZoomMode::Manual,
+        }
+    }
+
+    fn zoom_mode_from_saved(mode: SavedZoomMode) -> ZoomMode {
+        match mode {
+            SavedZoomMode::FitWindow => ZoomMode::FitWindow,
+            SavedZoomMode::FitWidth => ZoomMode::FitWidth,
+            SavedZoomMode::Manual => ZoomMode::Manual,
+        }
+    }
+
+    fn apply_saved_fitter_state(&mut self, saved: &FileViewState, is_pdf: bool) {
+        let mode = Self::zoom_mode_from_saved(saved.zoom_mode);
+        let allow_upscale = if is_pdf {
+            true
+        } else {
+            self.image_fit_allows_upscale()
+        };
+        let reserved = if is_pdf {
+            PDF_RESERVED
+        } else {
+            ReservedSpace::default()
+        };
+        self.fitter.restore_state(
+            mode,
+            saved.manual_scale,
+            (saved.pan_x, saved.pan_y),
+            allow_upscale,
+            self.viewport_size,
+            reserved,
+        );
+    }
+
+    fn record_active_file_state(&mut self) {
+        if !self.config.viewer.remember_file_state {
+            return;
+        }
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+        if self.active_handle.is_none() && self.pdf_info.is_none() {
+            return;
+        }
+        let (fitter_src, pdf_scroll) = if self.fullscreen {
+            if let Some(ret) = &self.fullscreen_return
+                && ret.path.as_deref() == Some(path.as_path())
+            {
+                (ret.fitter, ret.pdf_scroll)
+            } else {
+                let prev = self.file_states.get(&path).cloned().unwrap_or_default();
+                let state = FileViewState {
+                    page_index: self.current_page,
+                    quarter_turns_cw: self.view_transform.quarter_turns_cw % 4,
+                    flip_x: self.view_transform.flip_x,
+                    last_opened_secs: 0,
+                    ..prev
+                };
+                self.file_states.upsert(&path, state);
+                self.file_states_save_due =
+                    Some(Instant::now() + Duration::from_millis(FILE_STATES_SAVE_DEBOUNCE_MS));
+                return;
+            }
+        } else {
+            (self.fitter, (self.pdf_scroll_x, self.pdf_scroll_y))
+        };
+        let (pan_horiz, pan_vert) = fitter_src.pan();
+        let state = FileViewState {
+            zoom_mode: Self::saved_zoom_from_mode(fitter_src.mode()),
+            manual_scale: fitter_src.manual_scale(),
+            pan_x: pan_horiz,
+            pan_y: pan_vert,
+            pdf_scroll_x: pdf_scroll.0,
+            pdf_scroll_y: pdf_scroll.1,
+            page_index: self.current_page,
+            quarter_turns_cw: self.view_transform.quarter_turns_cw % 4,
+            flip_x: self.view_transform.flip_x,
+            last_opened_secs: 0,
+        };
+        self.file_states.upsert(&path, state);
+        self.file_states_save_due =
+            Some(Instant::now() + Duration::from_millis(FILE_STATES_SAVE_DEBOUNCE_MS));
+    }
+
+    pub(crate) fn active_boundary_mode(&self) -> FileNavBoundaryMode {
+        if self.is_pdf_active() {
+            self.config.viewer.nav_boundary_pdf
+        } else if self.active_media.as_deref().is_some_and(
+            |media| matches!(media, DecodedMedia::MultiPageTiff(doc) if doc.page_count() > 1),
+        ) {
+            self.config.viewer.nav_boundary_tiff
+        } else {
+            self.config.viewer.nav_boundary_images
+        }
+    }
+
+    fn find_adjacent_catalog_index(&self, delta: isize, images_only: bool) -> Option<usize> {
+        let len = self.catalog.len();
+        if len <= 1 || delta == 0 {
+            return None;
+        }
+        let cur = self.catalog.current_index()?;
+        let step: isize = if delta > 0 { 1 } else { -1 };
+        let loop_folder = self.config.viewer.loop_folder;
+        let mut probe = cur as isize;
+        for _ in 0..len.saturating_sub(1) {
+            probe += step;
+            if probe < 0 {
+                if loop_folder {
+                    probe = (len as isize) - 1;
+                } else {
+                    return None;
+                }
+            } else if probe >= len as isize {
+                if loop_folder {
+                    probe = 0;
+                } else {
+                    return None;
+                }
+            }
+            let idx = probe as usize;
+            if idx == cur {
+                return None;
+            }
+            let entry = &self.catalog.entries()[idx];
+            if !images_only || !entry.kind.is_document() {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn can_step_item(&self, delta: isize) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let pages = self.total_pages();
+        if pages > 1 {
+            if delta > 0 && self.current_page + 1 < pages {
+                return true;
+            }
+            if delta < 0 && self.current_page > 0 {
+                return true;
+            }
+        }
+        match self.active_boundary_mode() {
+            FileNavBoundaryMode::Off => false,
+            FileNavBoundaryMode::ImagesOnly => {
+                self.find_adjacent_catalog_index(delta, true).is_some()
+            }
+            FileNavBoundaryMode::AllFiles | FileNavBoundaryMode::Ask => {
+                self.find_adjacent_catalog_index(delta, false).is_some()
+            }
+        }
+    }
+
+    fn chrome_reserved_space(&self) -> ReservedSpace {
+        let ui = self.ui_theme();
+        let top = f64::from(ui.tokens.scaled(36.0) + 1.0);
+        let bottom = if self.config.ui_layout.bottom_bar_style == BottomBarStyle::Docked
+            || self.edit_ui_mode
+        {
+            f64::from(ui.tokens.scaled(46.0) + 1.0)
+        } else {
+            0.0
+        };
+        let left = if self.filmstrip_visible {
+            f64::from(
+                ui.tokens
+                    .scaled(f32::from(self.config.ui_layout.sidebar_width_px))
+                    + 1.0,
+            )
+        } else {
+            0.0
+        };
+        let right =
+            if self.config.ui_layout.show_properties_panel && self.window_size.width >= 900.0 {
+                f64::from(ui.tokens.scaled(274.0) + 1.0)
+            } else {
+                0.0
+            };
+        if self.is_pdf_active() {
+            ReservedSpace::new(
+                top + PDF_RESERVED.top,
+                bottom + PDF_RESERVED.bottom,
+                left + PDF_RESERVED.left,
+                right + PDF_RESERVED.right,
+            )
+        } else {
+            ReservedSpace::new(top, bottom, left, right)
+        }
+    }
+
+    fn autofit_work_area_logical(&self) -> (u32, u32) {
+        let monitors = query_monitors();
+        let chosen = monitors
+            .iter()
+            .find(|mon| {
+                let rect = mon.work_rect;
+                let pos_horiz = i64::from(self.window_pos.0);
+                let pos_vert = i64::from(self.window_pos.1);
+                pos_horiz >= i64::from(rect.left)
+                    && pos_horiz < rect.right()
+                    && pos_vert >= i64::from(rect.top)
+                    && pos_vert < rect.bottom()
+            })
+            .or_else(|| monitors.iter().find(|mon| mon.is_primary))
+            .or_else(|| monitors.first());
+        let Some(mon) = chosen else {
+            return (1600, 960);
+        };
+        let scale = if mon.scale_factor.is_finite() && mon.scale_factor > 0.25 {
+            mon.scale_factor
+        } else {
+            1.0
+        };
+        let max_w = ((f64::from(mon.work_rect.width) / scale) * 0.94).round() as u32;
+        let max_h = ((f64::from(mon.work_rect.height) / scale) * 0.94).round() as u32;
+        (max_w.max(320), max_h.max(240))
+    }
+
+    fn maybe_autofit_window(&mut self, content_dims: (u32, u32)) -> Task<Message> {
+        if self.config.viewer.window_behavior != WindowBehaviorMode::AutoFitImage
+            || self.fullscreen
+            || self.window_maximized
+        {
+            return Task::none();
+        }
+        let Some(id) = self.window_id else {
+            self.pending_autofit_dims = Some(content_dims);
+            return Task::none();
+        };
+        let reserved = self.chrome_reserved_space();
+        let work_area = self.autofit_work_area_logical();
+        let (target_w, target_h) = ImageFitter::new(content_dims.0, content_dims.1)
+            .autofit_window_size(reserved, work_area, (320, 240));
+        let width_diff = (target_w as f32 - self.window_size.width).abs();
+        let height_diff = (target_h as f32 - self.window_size.height).abs();
+        if width_diff <= 2.0 && height_diff <= 2.0 {
+            return Task::none();
+        }
+        window::resize(id, Size::new(target_w as f32, target_h as f32))
     }
 
     pub(crate) fn total_pages(&self) -> usize {
@@ -745,6 +1169,8 @@ impl KadrjApp {
                 .accent_color
                 .clone()
                 .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
+            self.settings_fixed_width = disk_config.viewer.fixed_window_width.to_string();
+            self.settings_fixed_height = disk_config.viewer.fixed_window_height.to_string();
             self.config = disk_config;
         }
     }
@@ -860,7 +1286,10 @@ impl KadrjApp {
         if let Some((_, vp_h)) = self.filmstrip_scroll_state {
             self.filmstrip_scroll_state = Some((target_y, vp_h));
         }
-        let offset = AbsoluteOffset { x: Some(0.0), y: Some(target_y) };
+        let offset = AbsoluteOffset {
+            x: Some(0.0),
+            y: Some(target_y),
+        };
         operation::scroll_to(filmstrip_scroll_id(), offset)
     }
 
@@ -897,10 +1326,14 @@ impl KadrjApp {
             let (second_top, _) = filmstrip_item_span(&ui, &self.config.ui_layout, true, 1);
             let stride = (second_top - first_top).max(1.0);
             let first_vis = ((scroll_y - first_top).max(0.0) / stride).floor() as usize;
-            let last_vis = (((scroll_y + vp_h - first_top).max(0.0) / stride).ceil() as usize)
-                .min(last_idx);
+            let last_vis =
+                (((scroll_y + vp_h - first_top).max(0.0) / stride).ceil() as usize).min(last_idx);
             let center = usize::midpoint(first_vis, last_vis);
-            (first_vis.saturating_sub(2), (last_vis + 2).min(last_idx), center)
+            (
+                first_vis.saturating_sub(2),
+                (last_vis + 2).min(last_idx),
+                center,
+            )
         } else {
             (
                 self.current_page.saturating_sub(TIFF_THUMB_WINDOW_RADIUS),
@@ -938,13 +1371,27 @@ impl KadrjApp {
     }
 
     fn begin_load_file(&mut self, path: PathBuf, target_page: TargetPage) -> Task<Message> {
+        self.record_active_file_state();
+        self.pending_boundary_nav = None;
+        self.pending_tiff_state = None;
+        let saved_state = self
+            .config
+            .viewer
+            .remember_file_state
+            .then(|| self.file_states.get(&path).cloned())
+            .flatten();
+        let effective_target = match (&saved_state, target_page) {
+            (Some(st), TargetPage::First) if st.page_index > 0 => TargetPage::Exact(st.page_index),
+            _ => target_page,
+        };
+        self.pending_file_state = saved_state;
         self.media_generation = self.media_generation.saturating_add(1);
         let generation = self.media_generation;
         self.active_path = Some(path.clone());
         self.load_error = None;
         self.active_properties = None;
         self.view_transform = ViewTransform::IDENTITY;
-        self.pending_target_page = target_page;
+        self.pending_target_page = effective_target;
         self.current_page = 0;
         self.anim_frame_index = 0;
         self.anim_paused = false;
@@ -958,6 +1405,7 @@ impl KadrjApp {
         self.pdf_zoom_debounce = None;
         self.pdf_scroll_x = 0.0;
         self.pdf_scroll_y = 0.0;
+        self.pending_pdf_scroll_restore = None;
 
         let props_path = path.clone();
         let props_task = Task::perform(
@@ -981,7 +1429,7 @@ impl KadrjApp {
         self.clear_pdf_buffers();
 
         if let Some(cached) = self.preloader.get_cached(&path) {
-            let page_task = self.activate_decoded_media(&cached, target_page);
+            let page_task = self.activate_decoded_media(&cached, effective_target);
             self.refocus_preloader();
             return Task::batch([props_task, page_task]);
         }
@@ -1064,6 +1512,7 @@ impl KadrjApp {
         let next_dims = (transformed.width, transformed.height);
         if prev_dims != Some(next_dims) {
             self.fitter.set_content_size(next_dims.0, next_dims.1);
+            self.apply_default_zoom_for_image();
         }
         self.active_handle = Some(ImageHandle::from_rgba(
             transformed.width,
@@ -1087,6 +1536,7 @@ impl KadrjApp {
     ) -> Task<Message> {
         self.is_loading = false;
         self.load_error = None;
+        let saved_state = self.pending_file_state.take();
         let pages = media.page_count().max(1);
         let page_idx = match target_page {
             TargetPage::First => 0,
@@ -1095,6 +1545,12 @@ impl KadrjApp {
         };
         self.current_page = page_idx;
         self.apply_filmstrip_auto_visibility(pages > 1);
+        if let Some(st) = &saved_state {
+            self.view_transform = ViewTransform {
+                quarter_turns_cw: st.quarter_turns_cw % 4,
+                flip_x: st.flip_x,
+            };
+        }
 
         self.svg_overlay = None;
         self.svg_last_region = None;
@@ -1102,9 +1558,19 @@ impl KadrjApp {
         let primary = media.primary_frame().clone();
         let (dim_w, dim_h) = self.set_active_frame(&primary);
         self.fitter.set_content_size(dim_w, dim_h);
+        if let Some(st) = &saved_state
+            && !self.fullscreen
+        {
+            self.apply_saved_fitter_state(st, false);
+        } else {
+            self.apply_default_zoom_for_image();
+        }
         self.active_media = Some(Arc::clone(media));
 
-        let mut tasks = vec![self.ensure_filmstrip_item_visible(true)];
+        let mut tasks = vec![
+            self.ensure_filmstrip_item_visible(true),
+            self.maybe_autofit_window((dim_w, dim_h)),
+        ];
         if let DecodedMedia::MultiPageTiff(doc) = media.as_ref() {
             let doc_clone = doc.clone();
             if doc_clone.page_count() > 1 {
@@ -1112,6 +1578,7 @@ impl KadrjApp {
                 self.sync_tiff_page_thumbs();
             }
             if page_idx > 0 {
+                self.pending_tiff_state = saved_state;
                 tasks.push(self.request_tiff_page(doc_clone, page_idx));
             }
         } else if matches!(media.as_ref(), DecodedMedia::VectorSvg(_)) {
@@ -1273,8 +1740,10 @@ impl KadrjApp {
     fn refresh_pdf_view_mode(&mut self) -> Task<Message> {
         self.persist();
         self.sync_pdf_fitter_for_mode();
+        self.apply_default_zoom_for_pdf();
         self.pdf_scroll_x = 0.0;
         self.pdf_scroll_y = 0.0;
+        self.pending_pdf_scroll_restore = None;
         self.pdf_zoom_debounce = None;
         self.pdf_region_debounce = None;
         self.pdf_regions.clear();
@@ -1347,6 +1816,7 @@ impl KadrjApp {
         });
         let anchor = self.find_pdf_anchor(focus_pt);
         update_fitter(&mut self.fitter, self.viewport_size, PDF_RESERVED);
+        self.pending_pdf_scroll_restore = None;
         self.rebuild_pdf_layout_only();
 
         if let (Some((page_idx, u, v)), Some(layout)) = (anchor, &self.pdf_layout)
@@ -1558,14 +2028,16 @@ impl KadrjApp {
             return;
         }
         let bounds = Size::new(vp_w, vp_h);
-        let (origin_x, origin_y) = pdf_layout_origin(layout, bounds, (self.pdf_scroll_x, self.pdf_scroll_y));
+        let (origin_x, origin_y) =
+            pdf_layout_origin(layout, bounds, (self.pdf_scroll_x, self.pdf_scroll_y));
         let base_threshold = (PDF_INTERACTIVE_MAX_SIDE as f32) * 1.05;
 
         let mut regions = Vec::new();
         let mut active_region_pages = HashSet::new();
         for row in &layout.rows {
             let row_y = origin_y + row.top;
-            if row_y + row.height < -PDF_REGION_OVERSCAN_PX || row_y > vp_h + PDF_REGION_OVERSCAN_PX {
+            if row_y + row.height < -PDF_REGION_OVERSCAN_PX || row_y > vp_h + PDF_REGION_OVERSCAN_PX
+            {
                 continue;
             }
             for page in &row.pages {
@@ -1590,21 +2062,35 @@ impl KadrjApp {
                     ((rect_right - page_x) / page_w).clamp(0.0, 1.0),
                     ((rect_bottom - page_y) / page_h).clamp(0.0, 1.0),
                 ];
-                let raw_w = ((rect_right - rect_left) * PDF_REGION_SUPERSAMPLE).round().max(16.0);
-                let raw_h = ((rect_bottom - rect_top) * PDF_REGION_SUPERSAMPLE).round().max(16.0);
-                let cap = (MAX_REGION_DIM as f32 / raw_w).min(MAX_REGION_DIM as f32 / raw_h).min(1.0);
+                let raw_w = ((rect_right - rect_left) * PDF_REGION_SUPERSAMPLE)
+                    .round()
+                    .max(16.0);
+                let raw_h = ((rect_bottom - rect_top) * PDF_REGION_SUPERSAMPLE)
+                    .round()
+                    .max(16.0);
+                let cap = (MAX_REGION_DIM as f32 / raw_w)
+                    .min(MAX_REGION_DIM as f32 / raw_h)
+                    .min(1.0);
                 let out_w = ((raw_w * cap).round() as u32).max(16);
                 let out_h = ((raw_h * cap).round() as u32).max(16);
                 active_region_pages.insert(page.page_index);
-                regions.push(PdfRegionKey::from_uv(page.page_index, region_uv, out_w, out_h));
+                regions.push(PdfRegionKey::from_uv(
+                    page.page_index,
+                    region_uv,
+                    out_w,
+                    out_h,
+                ));
             }
         }
 
-        self.pdf_regions.retain(|idx, _| active_region_pages.contains(idx));
-        self.pdf_region_allocs.retain(|idx, _| self.pdf_regions.contains_key(idx));
+        self.pdf_regions
+            .retain(|idx, _| active_region_pages.contains(idx));
+        self.pdf_region_allocs
+            .retain(|idx, _| self.pdf_regions.contains_key(idx));
         if regions != self.pdf_last_region_request {
             self.pdf_last_region_request.clone_from(&regions);
-            self.pdf_cache.request_regions(self.pdf_generation, &regions);
+            self.pdf_cache
+                .request_regions(self.pdf_generation, &regions);
         }
     }
 
@@ -1634,9 +2120,61 @@ impl KadrjApp {
         pages_task
     }
 
+    fn open_catalog_entry_at(&mut self, index: usize, target_page: TargetPage) -> Task<Message> {
+        if let Some(entry) = self.catalog.select_index(index) {
+            let path = entry.path.clone();
+            return self.begin_load_file(path, target_page);
+        }
+        Task::none()
+    }
+
+    fn step_across_file_boundary(&mut self, delta: isize) -> Task<Message> {
+        let target_page = if delta > 0 {
+            TargetPage::First
+        } else {
+            TargetPage::Last
+        };
+        match self.active_boundary_mode() {
+            FileNavBoundaryMode::Off => Task::none(),
+            FileNavBoundaryMode::AllFiles => self
+                .find_adjacent_catalog_index(delta, false)
+                .map_or_else(Task::none, |idx| {
+                    self.open_catalog_entry_at(idx, target_page)
+                }),
+            FileNavBoundaryMode::ImagesOnly => self
+                .find_adjacent_catalog_index(delta, true)
+                .map_or_else(Task::none, |idx| {
+                    self.open_catalog_entry_at(idx, target_page)
+                }),
+            FileNavBoundaryMode::Ask => {
+                let Some(idx) = self.find_adjacent_catalog_index(delta, false) else {
+                    return Task::none();
+                };
+                if self.slideshow_playing {
+                    return self.open_catalog_entry_at(idx, target_page);
+                }
+                let file_name = self.catalog.entries()[idx].file_name.clone();
+                self.pending_boundary_nav = Some(PendingBoundaryNav {
+                    catalog_index: idx,
+                    file_name,
+                    target_page,
+                    forward: delta > 0,
+                });
+                Task::none()
+            }
+        }
+    }
+
     fn step_navigation(&mut self, delta: isize, files_only: bool) -> Task<Message> {
-        if !files_only
-            && self.is_pdf_active()
+        if files_only {
+            return self
+                .find_adjacent_catalog_index(delta, false)
+                .map_or_else(Task::none, |idx| {
+                    self.open_catalog_entry_at(idx, TargetPage::First)
+                });
+        }
+
+        if self.is_pdf_active()
             && let Some(info) = &self.pdf_info
         {
             let mode = self.config.viewer.pdf_view_mode;
@@ -1659,37 +2197,19 @@ impl KadrjApp {
             if let Some(page) = next_page {
                 return self.select_page(page);
             }
-        }
-
-        if files_only {
-            if let Some(next_idx) = self
-                .catalog
-                .step_file(delta, self.config.viewer.loop_folder)
-                && let Some(entry) = self.catalog.entries().get(next_idx)
-            {
-                let path = entry.path.clone();
-                return self.begin_load_file(path, TargetPage::First);
-            }
-            return Task::none();
+            return self.step_across_file_boundary(delta);
         }
 
         let total_pages = self.total_pages();
-        if let Some(step) = self.catalog.step_page_or_file(
-            delta,
-            self.current_page,
-            total_pages,
-            self.config.viewer.loop_folder,
-        ) {
-            if step.file_changed {
-                if let Some(entry) = self.catalog.entries().get(step.file_index) {
-                    let path = entry.path.clone();
-                    return self.begin_load_file(path, step.page);
-                }
-            } else if let TargetPage::Exact(page_idx) = step.page {
-                return self.select_page(page_idx);
+        if total_pages > 1 {
+            if delta > 0 && self.current_page + 1 < total_pages {
+                return self.select_page(self.current_page + 1);
+            }
+            if delta < 0 && self.current_page > 0 {
+                return self.select_page(self.current_page - 1);
             }
         }
-        Task::none()
+        self.step_across_file_boundary(delta)
     }
 
     fn select_page(&mut self, page_index: usize) -> Task<Message> {
@@ -1698,6 +2218,7 @@ impl KadrjApp {
             return Task::none();
         }
         self.current_page = page_index;
+        self.pending_pdf_scroll_restore = None;
         self.sync_page_input();
         let scroll_task = self.ensure_filmstrip_item_visible(false);
 
@@ -1730,10 +2251,7 @@ impl KadrjApp {
         {
             let doc_clone = doc.clone();
             self.sync_tiff_page_thumbs();
-            return Task::batch([
-                scroll_task,
-                self.request_tiff_page(doc_clone, page_index),
-            ]);
+            return Task::batch([scroll_task, self.request_tiff_page(doc_clone, page_index)]);
         }
         scroll_task
     }
@@ -1840,6 +2358,59 @@ impl KadrjApp {
         }
     }
 
+    fn handle_pdf_document_opened(
+        &mut self,
+        info: PdfDocumentInfo,
+        tasks: &mut Vec<Task<Message>>,
+    ) {
+        self.is_loading = false;
+        let saved_state = self.pending_file_state.take();
+        let page_idx = match self.pending_target_page {
+            TargetPage::First => 0,
+            TargetPage::Last => info.page_count.saturating_sub(1),
+            TargetPage::Exact(idx) => idx.min(info.page_count.saturating_sub(1)),
+        };
+        self.current_page = page_idx;
+        let is_multipage = info.page_count > 1;
+        let primary_dims = info
+            .pages
+            .get(page_idx)
+            .map(|metric| metric.logical_size_at_zoom(1.0));
+        self.pdf_info = Some(info);
+        self.sync_pdf_fitter_for_mode();
+        if let Some(st) = &saved_state
+            && !self.fullscreen
+        {
+            self.apply_saved_fitter_state(st, true);
+        } else {
+            self.apply_default_zoom_for_pdf();
+        }
+        self.apply_filmstrip_auto_visibility(is_multipage);
+        if let Some((page_w, page_h)) = primary_dims {
+            tasks.push(self.maybe_autofit_window((page_w.round() as u32, page_h.round() as u32)));
+        }
+        self.rebuild_pdf_layout_only();
+        if let Some(st) = saved_state
+            && !self.fullscreen
+            && (st.pdf_scroll_x > 0.5 || st.pdf_scroll_y > 0.5)
+        {
+            self.pdf_scroll_x = st.pdf_scroll_x;
+            self.pdf_scroll_y = st.pdf_scroll_y;
+        } else if matches!(
+            self.config.viewer.pdf_view_mode,
+            PdfViewMode::Continuous | PdfViewMode::ContinuousSpread
+        ) && let Some(top) = self
+            .pdf_layout
+            .as_ref()
+            .and_then(|layout| layout.scroll_top_for_page(self.current_page))
+        {
+            self.pdf_scroll_y = top;
+        }
+        self.clamp_pdf_scroll();
+        tasks.push(self.sync_pdf_visible_pages(true));
+        tasks.push(self.ensure_filmstrip_item_visible(true));
+    }
+
     fn poll_preload_and_pdf(&mut self, tasks: &mut Vec<Task<Message>>) {
         for event in self.preloader.poll_events() {
             if self.active_path.as_deref() == Some(event.path.as_path()) {
@@ -1861,31 +2432,7 @@ impl KadrjApp {
                 PdfCacheEvent::DocumentOpened { generation, info }
                     if generation == self.pdf_generation =>
                 {
-                    self.is_loading = false;
-                    let page_idx = match self.pending_target_page {
-                        TargetPage::First => 0,
-                        TargetPage::Last => info.page_count.saturating_sub(1),
-                        TargetPage::Exact(idx) => idx.min(info.page_count.saturating_sub(1)),
-                    };
-                    self.current_page = page_idx;
-                    let is_multipage = info.page_count > 1;
-                    self.pdf_info = Some(info);
-                    self.sync_pdf_fitter_for_mode();
-                    self.apply_filmstrip_auto_visibility(is_multipage);
-                    self.rebuild_pdf_layout_only();
-                    if matches!(
-                        self.config.viewer.pdf_view_mode,
-                        PdfViewMode::Continuous | PdfViewMode::ContinuousSpread
-                    ) && let Some(top) = self
-                        .pdf_layout
-                        .as_ref()
-                        .and_then(|layout| layout.scroll_top_for_page(self.current_page))
-                    {
-                        self.pdf_scroll_y = top;
-                    }
-                    self.clamp_pdf_scroll();
-                    tasks.push(self.sync_pdf_visible_pages(true));
-                    tasks.push(self.ensure_filmstrip_item_visible(true));
+                    self.handle_pdf_document_opened(info, tasks);
                 }
                 PdfCacheEvent::DocumentFailed {
                     generation, error, ..
@@ -2000,6 +2547,12 @@ impl KadrjApp {
             self.svg_debounce = None;
             tasks.push(self.maybe_rerender_svg());
         }
+        if let Some(due) = self.file_states_save_due
+            && now >= due
+        {
+            self.file_states_save_due = None;
+            let _ = self.file_states.save_if_dirty();
+        }
 
         if let Some(toast) = &self.toast
             && now.duration_since(toast.created_at) >= Duration::from_secs(TOAST_VISIBLE_SECS)
@@ -2039,7 +2592,11 @@ impl KadrjApp {
             if page_ready.generation == self.media_generation {
                 self.tiff_thumbs.insert(
                     page_ready.page_index,
-                    ImageHandle::from_rgba(page_ready.frame.width, page_ready.frame.height, page_ready.frame.pixels),
+                    ImageHandle::from_rgba(
+                        page_ready.frame.width,
+                        page_ready.frame.height,
+                        page_ready.frame.pixels,
+                    ),
                 );
             }
         }
@@ -2059,10 +2616,13 @@ impl KadrjApp {
             ActionId::ZoomOut => self.apply_zoom_factor(1.0 / DEFAULT_ZOOM_STEP, None),
             ActionId::ZoomResetFit => {
                 if self.is_pdf_active() {
-                    return Some(
-                        self.apply_pdf_zoom(None, true, |fitter, _, _| fitter.set_fit_window()),
-                    );
+                    return Some(self.apply_pdf_zoom(None, true, |fitter, _, _| {
+                        fitter.set_allow_upscale_on_fit(true);
+                        fitter.set_fit_window();
+                    }));
                 }
+                self.fitter
+                    .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
                 self.fitter.set_fit_window();
                 self.maybe_rerender_svg()
             }
@@ -2096,7 +2656,9 @@ impl KadrjApp {
         self.active_popover = None;
         self.inline_menu_open = false;
         self.matrix_drag_action = None;
+        self.floating_drag = None;
         self.edge_nav_hover = EdgeHoverZone::None;
+        self.edge_nav_btn_hover = EdgeHoverZone::None;
         self.settings_open = true;
         if let Some(target) = tab {
             self.settings_tab = target;
@@ -2177,7 +2739,9 @@ impl KadrjApp {
                 Task::none()
             }
             ActionId::EscapeOrExit => {
-                if self.settings_reset_confirm {
+                if self.pending_boundary_nav.is_some() {
+                    self.pending_boundary_nav = None;
+                } else if self.settings_reset_confirm {
                     self.settings_reset_confirm = false;
                 } else if self.settings_open {
                     self.settings_open = false;
@@ -2204,9 +2768,7 @@ impl KadrjApp {
                 let next_scale = fitter.effective_scale(vp, reserved) * factor;
                 fitter.set_manual_scale(next_scale, vp, reserved);
             });
-            let pct = self
-                .fitter
-                .zoom_percent(self.viewport_size, PDF_RESERVED);
+            let pct = self.fitter.zoom_percent(self.viewport_size, PDF_RESERVED);
             self.show_osd(format!("{pct}%"));
             return task;
         }
@@ -2239,6 +2801,7 @@ impl KadrjApp {
         if (next_y - self.pdf_scroll_y).abs() < 0.01 && (next_x - self.pdf_scroll_x).abs() < 0.01 {
             return Task::none();
         }
+        self.pending_pdf_scroll_restore = None;
         self.pdf_scroll_y = next_y;
         self.pdf_scroll_x = next_x;
         let mut tasks = Vec::new();
@@ -2256,22 +2819,85 @@ impl KadrjApp {
     }
 
     fn toggle_fullscreen(&mut self) -> Task<Message> {
-        self.fullscreen = !self.fullscreen;
+        let entering = !self.fullscreen;
+        self.fullscreen = entering;
         self.fullscreen_bar_visible = true;
         self.last_pointer_move = Instant::now();
-        if !self.fullscreen {
+        self.floating_drag = None;
+        self.edge_nav_hover = EdgeHoverZone::None;
+        self.edge_nav_btn_hover = EdgeHoverZone::None;
+
+        let mut tasks = Vec::new();
+        if entering {
+            self.fullscreen_return = Some(FullscreenReturnState {
+                path: self.active_path.clone(),
+                fitter: self.fitter,
+                pdf_scroll: (self.pdf_scroll_x, self.pdf_scroll_y),
+            });
+            self.pending_pdf_scroll_restore = None;
+            self.fitter.set_allow_upscale_on_fit(true);
+            self.fitter.set_fit_window();
+            if self.is_pdf_active() {
+                self.rebuild_pdf_layout_only();
+                if let Some(top) = self
+                    .pdf_layout
+                    .as_ref()
+                    .and_then(|layout| layout.scroll_top_for_page(self.current_page))
+                {
+                    self.pdf_scroll_x = 0.0;
+                    self.pdf_scroll_y = top;
+                }
+                self.clamp_pdf_scroll();
+                self.pdf_zoom_debounce =
+                    Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
+            } else {
+                self.schedule_svg_rerender();
+            }
+        } else {
             self.slideshow_playing = false;
             self.slideshow_elapsed = 0.0;
+            self.restore_after_fullscreen(&mut tasks);
         }
-        let Some(id) = self.window_id else {
-            return Task::none();
-        };
-        let mode = if self.fullscreen {
-            window::Mode::Fullscreen
+
+        if let Some(id) = self.window_id {
+            let mode = if self.fullscreen {
+                window::Mode::Fullscreen
+            } else {
+                window::Mode::Windowed
+            };
+            tasks.push(window::set_mode(id, mode));
+        }
+        Task::batch(tasks)
+    }
+
+    fn restore_after_fullscreen(&mut self, tasks: &mut Vec<Task<Message>>) {
+        let same_file_saved = self
+            .fullscreen_return
+            .take()
+            .filter(|saved| saved.path == self.active_path);
+        if let Some(saved) = same_file_saved {
+            self.skip_next_shrink_reset = true;
+            self.fitter.restore_view_raw(&saved.fitter);
+            if self.is_pdf_active() {
+                self.pending_pdf_scroll_restore = Some(saved.pdf_scroll);
+                self.pdf_scroll_x = saved.pdf_scroll.0;
+                self.pdf_scroll_y = saved.pdf_scroll.1;
+                self.rebuild_pdf_layout_only();
+                self.pdf_zoom_debounce =
+                    Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
+            } else {
+                self.schedule_svg_rerender();
+            }
         } else {
-            window::Mode::Windowed
-        };
-        window::set_mode(id, mode)
+            self.pending_pdf_scroll_restore = None;
+            if self.is_pdf_active() {
+                self.apply_default_zoom_for_pdf();
+                tasks.push(self.rebuild_pdf_layout_and_request());
+            } else {
+                self.apply_default_zoom_for_image();
+                self.schedule_svg_rerender();
+            }
+        }
     }
 
     fn toggle_always_on_top(&mut self) -> Task<Message> {
@@ -2339,6 +2965,7 @@ impl KadrjApp {
         self.apply_filmstrip_auto_visibility(false);
         let (w, h) = self.set_active_frame(&frame);
         self.fitter.set_content_size(w, h);
+        self.apply_default_zoom_for_image();
         self.active_media = Some(Arc::new(DecodedMedia::Static(frame)));
         self.show_toast(ToastTone::Info, t!("msg.pasted_image"), None);
     }
@@ -2352,6 +2979,7 @@ impl KadrjApp {
             self.show_toast(ToastTone::Danger, err.to_string(), None);
             return Task::none();
         }
+        self.file_states.remove(&path);
         self.preloader.invalidate_path(&path);
         let _ = self.catalog.remove_current();
         self.show_toast(ToastTone::Info, t!("msg.moved_to_trash"), None);
@@ -2372,10 +3000,109 @@ impl KadrjApp {
         Task::none()
     }
 
+    fn start_floating_bar_drag(&mut self) {
+        let ui = self.ui_theme();
+        let (start_px, start_rel) = floating_toolbar_origin(self, &ui);
+        self.floating_drag = Some(FloatingDragState {
+            start_px,
+            anchor_cursor: None,
+            current_rel: start_rel,
+            moved: false,
+        });
+    }
+
+    fn update_floating_bar_drag(&mut self, position: Point) {
+        let Some(mut drag) = self.floating_drag else {
+            return;
+        };
+        if let Some(anchor) = drag.anchor_cursor {
+            let dx = position.x - anchor.x;
+            let dy = position.y - anchor.y;
+            let ui = self.ui_theme();
+            let bar_size = floating_toolbar_bounds_size(self, &ui);
+            let vp = (
+                self.viewport_size.width as f32,
+                self.viewport_size.height as f32,
+            );
+            let raw = (drag.start_px.0 + dx, drag.start_px.1 + dy);
+            drag.current_rel = px_to_floating_rel(raw, vp, bar_size);
+            if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                drag.moved = true;
+            }
+        } else {
+            drag.anchor_cursor = Some(position);
+        }
+        self.floating_drag = Some(drag);
+    }
+
+    fn finish_floating_bar_drag(&mut self) {
+        if let Some(drag) = self.floating_drag.take()
+            && drag.moved
+        {
+            self.config.ui_layout.floating_toolbar_rel =
+                Some(rel_permille_from_ratio(drag.current_rel));
+            self.config.ui_layout.floating_toolbar_position = None;
+            self.persist();
+        }
+    }
+
+    fn reset_zoom_on_window_shrink(&mut self) {
+        if self.fitter.mode() == ZoomMode::FitWindow {
+            return;
+        }
+        if self.is_pdf_active() {
+            self.pending_pdf_scroll_restore = None;
+            self.fitter.set_allow_upscale_on_fit(true);
+            self.fitter.set_fit_window();
+            self.rebuild_pdf_layout_only();
+            if let Some(top) = self
+                .pdf_layout
+                .as_ref()
+                .and_then(|layout| layout.scroll_top_for_page(self.current_page))
+            {
+                self.pdf_scroll_x = 0.0;
+                self.pdf_scroll_y = top;
+            }
+            self.clamp_pdf_scroll();
+            self.pdf_zoom_debounce =
+                Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
+        } else if self.active_handle.is_some() {
+            self.fitter
+                .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
+            self.fitter.set_fit_window();
+            self.schedule_svg_rerender();
+        }
+    }
+
+    fn handle_boundary_dialog_key(
+        &mut self,
+        physical_key: keyboard::key::Physical,
+    ) -> Task<Message> {
+        match physical_key {
+            keyboard::key::Physical::Code(keyboard::key::Code::Escape) => {
+                self.pending_boundary_nav = None;
+                Task::none()
+            }
+            keyboard::key::Physical::Code(
+                keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
+            ) => self.confirm_boundary_nav(),
+            _ => Task::none(),
+        }
+    }
+
     fn handle_global_event(&mut self, event: Event) -> Task<Message> {
         match event {
             Event::Window(window::Event::Resized(size)) => {
+                let prev_size = self.window_size;
                 self.window_size = size;
+                let shrunk =
+                    size.width < prev_size.width - 2.0 || size.height < prev_size.height - 2.0;
+                if !self.fullscreen {
+                    let skip = std::mem::take(&mut self.skip_next_shrink_reset);
+                    if !skip && shrunk && self.config.viewer.reset_zoom_on_window_shrink {
+                        self.reset_zoom_on_window_shrink();
+                    }
+                }
                 self.sync_win32_chrome();
                 self.record_window_placement();
                 Task::none()
@@ -2403,10 +3130,17 @@ impl KadrjApp {
                 self.win_chrome.clear_max_hover();
                 self.win_max_hovered = false;
                 self.edge_nav_hover = EdgeHoverZone::None;
+                self.edge_nav_btn_hover = EdgeHoverZone::None;
                 Task::none()
             }
-            Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                self.update_floating_bar_drag(position);
+                Task::none()
+            }
+            Event::Window(window::Event::Unfocused)
+            | Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
                 self.matrix_drag_action = None;
+                self.finish_floating_bar_drag();
                 Task::none()
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
@@ -2419,6 +3153,9 @@ impl KadrjApp {
                 ..
             }) => {
                 self.held_modifiers = map_modifiers(modifiers);
+                if self.pending_boundary_nav.is_some() {
+                    return self.handle_boundary_dialog_key(physical_key);
+                }
                 if let Some(key) = map_physical_key(physical_key) {
                     if key == PhysicalKey::Space {
                         self.space_held = true;
@@ -2546,10 +3283,30 @@ impl KadrjApp {
                     ViewportSize::new(f64::from(size.width), f64::from(size.height));
                 if self.is_pdf_active() {
                     self.rebuild_pdf_layout_only();
+                    if let Some((scroll_horiz, scroll_vert)) =
+                        self.pending_pdf_scroll_restore.take()
+                    {
+                        self.pdf_scroll_x = scroll_horiz;
+                        self.pdf_scroll_y = scroll_vert;
+                    } else if self.fullscreen
+                        && matches!(
+                            self.config.viewer.pdf_view_mode,
+                            PdfViewMode::Continuous | PdfViewMode::ContinuousSpread
+                        )
+                        && let Some(top) = self
+                            .pdf_layout
+                            .as_ref()
+                            .and_then(|layout| layout.scroll_top_for_page(self.current_page))
+                    {
+                        self.pdf_scroll_x = 0.0;
+                        self.pdf_scroll_y = top;
+                    }
                     self.clamp_pdf_scroll();
                     self.pdf_zoom_debounce =
                         Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
                 } else {
+                    self.fitter
+                        .clamp_pan(self.viewport_size, ReservedSpace::default());
                     self.schedule_svg_rerender();
                 }
                 Task::none()
@@ -2622,7 +3379,16 @@ impl KadrjApp {
         self.persist();
     }
 
+    fn confirm_boundary_nav(&mut self) -> Task<Message> {
+        let Some(pending) = self.pending_boundary_nav.take() else {
+            return Task::none();
+        };
+        self.open_catalog_entry_at(pending.catalog_index, pending.target_page)
+    }
+
     fn shutdown_and_exit(&mut self) -> Task<Message> {
+        self.record_active_file_state();
+        let _ = self.file_states.save_if_dirty();
         self.record_window_placement();
         if let Some(store) = &self.store {
             let _ = store.flush();
@@ -2660,6 +3426,10 @@ impl KadrjApp {
             Message::SetBottomBarStyle(style) => {
                 self.config.ui_layout.bottom_bar_style = *style;
                 self.active_popover = None;
+                self.persist();
+            }
+            Message::SetPanelShadows(level) => {
+                self.config.ui_layout.panel_shadows = *level;
                 self.persist();
             }
             Message::ToggleQat(action) => {
@@ -2717,6 +3487,21 @@ impl KadrjApp {
                     self.persist();
                 }
             }
+            Message::FloatingBarDragStart => self.start_floating_bar_drag(),
+            Message::ResetFloatingToolbarPosition => {
+                self.floating_drag = None;
+                if self.config.ui_layout.floating_toolbar_rel.is_some()
+                    || self.config.ui_layout.floating_toolbar_position.is_some()
+                {
+                    self.config.ui_layout.floating_toolbar_rel = None;
+                    self.config.ui_layout.floating_toolbar_position = None;
+                    self.persist();
+                }
+                self.show_osd(t!("settings.floating_pos_reset"));
+            }
+            Message::EdgeNavBtnHover(zone) => {
+                self.edge_nav_btn_hover = *zone;
+            }
             Message::PageInputChanged(raw) => {
                 self.page_input_value = raw.chars().filter(char::is_ascii_digit).take(5).collect();
             }
@@ -2744,14 +3529,11 @@ impl KadrjApp {
                 apply_locale(*mode);
                 self.persist();
             }
-            Message::ToggleAutoFitWindow => {
-                self.config.viewer.auto_fit_window = !self.config.viewer.auto_fit_window;
-                self.persist();
-            }
             Message::ToggleSingleInstance => {
                 self.config.viewer.single_instance = !self.config.viewer.single_instance;
                 self.persist();
             }
+            #[cfg(not(windows))]
             Message::ToggleLinuxDecorations => {
                 self.config.viewer.linux_system_decorations =
                     !self.config.viewer.linux_system_decorations;
@@ -2805,6 +3587,83 @@ impl KadrjApp {
         true
     }
 
+    fn update_settings_zoom_and_nav(&mut self, message: &Message) -> bool {
+        match message {
+            Message::SetWindowBehavior(mode) => {
+                self.config.viewer.window_behavior = *mode;
+                self.config.viewer.auto_fit_window = *mode == WindowBehaviorMode::AutoFitImage;
+                self.persist();
+            }
+            Message::SetFixedWindowWidth(raw) => {
+                let digits: String = raw.chars().filter(char::is_ascii_digit).take(4).collect();
+                self.settings_fixed_width.clone_from(&digits);
+                if let Ok(val) = digits.parse::<u32>()
+                    && (MIN_FIXED_WINDOW_WIDTH..=MAX_FIXED_WINDOW_WIDTH).contains(&val)
+                {
+                    self.config.viewer.fixed_window_width = val;
+                    self.persist();
+                }
+            }
+            Message::SetFixedWindowHeight(raw) => {
+                let digits: String = raw.chars().filter(char::is_ascii_digit).take(4).collect();
+                self.settings_fixed_height.clone_from(&digits);
+                if let Ok(val) = digits.parse::<u32>()
+                    && (MIN_FIXED_WINDOW_HEIGHT..=MAX_FIXED_WINDOW_HEIGHT).contains(&val)
+                {
+                    self.config.viewer.fixed_window_height = val;
+                    self.persist();
+                }
+            }
+            Message::ToggleResetZoomOnWindowShrink => {
+                self.config.viewer.reset_zoom_on_window_shrink =
+                    !self.config.viewer.reset_zoom_on_window_shrink;
+                self.persist();
+            }
+            Message::ToggleRememberFileState => {
+                self.config.viewer.remember_file_state = !self.config.viewer.remember_file_state;
+                self.persist();
+            }
+            Message::ClearFileStates => {
+                self.file_states_save_due = None;
+                let _ = self.file_states.clear();
+                self.show_toast(ToastTone::Info, t!("settings.file_state_cleared"), None);
+            }
+            Message::SetDefaultImageZoom(mode) => {
+                self.config.viewer.default_image_zoom = *mode;
+                if !self.fullscreen && !self.is_pdf_active() && self.active_handle.is_some() {
+                    self.apply_default_zoom_for_image();
+                    self.schedule_svg_rerender();
+                }
+                self.persist();
+            }
+            Message::SetDefaultPdfZoom(mode) => {
+                self.config.viewer.default_pdf_zoom = *mode;
+                if !self.fullscreen && self.is_pdf_active() && self.pdf_info.is_some() {
+                    self.apply_default_zoom_for_pdf();
+                    self.rebuild_pdf_layout_only();
+                    self.clamp_pdf_scroll();
+                    self.pdf_zoom_debounce =
+                        Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
+                }
+                self.persist();
+            }
+            Message::SetNavBoundaryImages(mode) => {
+                self.config.viewer.nav_boundary_images = *mode;
+                self.persist();
+            }
+            Message::SetNavBoundaryTiff(mode) => {
+                self.config.viewer.nav_boundary_tiff = *mode;
+                self.persist();
+            }
+            Message::SetNavBoundaryPdf(mode) => {
+                self.config.viewer.nav_boundary_pdf = *mode;
+                self.persist();
+            }
+            _ => return false,
+        }
+        true
+    }
+
     fn update_settings_appearance_and_viewer(&mut self, message: &Message) -> bool {
         match message {
             Message::SetThemePreference(pref) => {
@@ -2817,9 +3676,7 @@ impl KadrjApp {
             }
             Message::SetAccentColor(color) => {
                 self.config.accent_color.clone_from(color);
-                self.settings_accent_hex = color
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
+                self.settings_accent_hex = color.clone().unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
                 self.persist();
             }
             Message::ToggleAccentPicker => {
@@ -2864,6 +3721,7 @@ impl KadrjApp {
                 self.config.viewer.edge_nav_mode = *mode;
                 if *mode != EdgeNavMode::Hover {
                     self.edge_nav_hover = EdgeHoverZone::None;
+                    self.edge_nav_btn_hover = EdgeHoverZone::None;
                 }
                 self.persist();
             }
@@ -3049,6 +3907,7 @@ impl KadrjApp {
 
     fn update_settings_message(&mut self, message: &Message) -> bool {
         if self.update_settings_general(message)
+            || self.update_settings_zoom_and_nav(message)
             || self.update_settings_appearance_and_viewer(message)
             || self.update_settings_sidebar(message)
             || self.update_settings_input_and_about(message)
@@ -3082,6 +3941,8 @@ impl KadrjApp {
                     .accent_color
                     .clone()
                     .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
+                self.settings_fixed_width = self.config.viewer.fixed_window_width.to_string();
+                self.settings_fixed_height = self.config.viewer.fixed_window_height.to_string();
                 if *tab == SettingsTab::Sidebar {
                     self.filmstrip_last_revealed = None;
                     self.apply_filmstrip_auto_visibility(self.is_multipage_active());
@@ -3103,6 +3964,8 @@ impl KadrjApp {
                 self.taskbar
                     .set_enabled(self.config.viewer.taskbar_progress, None);
                 self.settings_accent_hex = DEFAULT_ACCENT.to_hex();
+                self.settings_fixed_width = self.config.viewer.fixed_window_width.to_string();
+                self.settings_fixed_height = self.config.viewer.fixed_window_height.to_string();
                 self.settings_accent_picker_open = false;
                 self.settings_reset_confirm = false;
                 self.filmstrip_last_revealed = None;
@@ -3116,44 +3979,44 @@ impl KadrjApp {
         true
     }
 
-    fn update_window_and_async(&mut self, message: Message) -> Task<Message> {
-        match message {
-            Message::WindowDrag => self.window_id.map_or_else(Task::none, window::drag),
-            Message::WindowMinimize => self
-                .window_id
-                .map_or_else(Task::none, |id| window::minimize(id, true)),
-            Message::WindowToggleMaximize => {
-                self.window_maximized = !self.window_maximized;
-                self.window_id
-                    .map_or_else(Task::none, window::toggle_maximize)
-            }
-            Message::WindowClose => self.shutdown_and_exit(),
-            Message::FilmstripScrolled(viewport) => {
-                let offset = viewport.absolute_offset();
-                let bounds = viewport.bounds();
-                self.filmstrip_scroll_state = Some((offset.y, bounds.height));
-                if self.filmstrip_tab == FilmstripTab::Pages {
-                    self.sync_tiff_page_thumbs();
+    fn handle_tiff_page_decoded(
+        &mut self,
+        generation: u64,
+        page_index: usize,
+        frame: Result<RgbaFrame, String>,
+    ) -> Task<Message> {
+        if generation == self.media_generation && page_index == self.current_page {
+            match frame {
+                Ok(rgba) => {
+                    self.insert_tiff_thumb_from_frame(page_index, &rgba);
+                    let prev_dims = self
+                        .active_rgba
+                        .as_ref()
+                        .map(|prev| (prev.width, prev.height));
+                    let (w, h) = self.set_active_frame(&rgba);
+                    self.fitter.set_content_size(w, h);
+                    if let Some(st) = self.pending_tiff_state.take()
+                        && !self.fullscreen
+                    {
+                        self.apply_saved_fitter_state(&st, false);
+                    } else if prev_dims != Some((w, h)) || self.fullscreen {
+                        self.apply_default_zoom_for_image();
+                    }
+                    return self.maybe_autofit_window((w, h));
                 }
-                Task::none()
+                Err(err) => self.show_toast(ToastTone::Warning, err, None),
             }
+        }
+        Task::none()
+    }
+
+    fn handle_async_media_message(&mut self, message: Message) -> Task<Message> {
+        match message {
             Message::TiffPageDecoded {
                 generation,
                 page_index,
                 frame,
-            } => {
-                if generation == self.media_generation && page_index == self.current_page {
-                    match frame {
-                        Ok(rgba) => {
-                            self.insert_tiff_thumb_from_frame(page_index, &rgba);
-                            let (w, h) = self.set_active_frame(&rgba);
-                            self.fitter.set_content_size(w, h);
-                        }
-                        Err(err) => self.show_toast(ToastTone::Warning, err, None),
-                    }
-                }
-                Task::none()
-            }
+            } => self.handle_tiff_page_decoded(generation, page_index, frame),
             Message::SvgRerendered {
                 generation,
                 region_uv,
@@ -3215,8 +4078,10 @@ impl KadrjApp {
                 allocation,
             } => {
                 self.pdf_region_allocating.remove(&key);
-                if generation == self.pdf_generation && self.pdf_last_region_request.contains(&key) {
-                    self.pdf_regions.insert(key.page_index, (handle, key.region_uv()));
+                if generation == self.pdf_generation && self.pdf_last_region_request.contains(&key)
+                {
+                    self.pdf_regions
+                        .insert(key.page_index, (handle, key.region_uv()));
                     if let Some(gpu_alloc) = allocation {
                         self.pdf_region_allocs.insert(key.page_index, gpu_alloc);
                     }
@@ -3233,6 +4098,36 @@ impl KadrjApp {
         }
     }
 
+    fn update_window_and_async(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::WindowDrag => self.window_id.map_or_else(Task::none, window::drag),
+            Message::WindowMinimize => self
+                .window_id
+                .map_or_else(Task::none, |id| window::minimize(id, true)),
+            Message::WindowToggleMaximize => {
+                self.window_maximized = !self.window_maximized;
+                self.window_id
+                    .map_or_else(Task::none, window::toggle_maximize)
+            }
+            Message::WindowClose => self.shutdown_and_exit(),
+            Message::ConfirmBoundaryNav => self.confirm_boundary_nav(),
+            Message::CancelBoundaryNav => {
+                self.pending_boundary_nav = None;
+                Task::none()
+            }
+            Message::FilmstripScrolled(viewport) => {
+                let offset = viewport.absolute_offset();
+                let bounds = viewport.bounds();
+                self.filmstrip_scroll_state = Some((offset.y, bounds.height));
+                if self.filmstrip_tab == FilmstripTab::Pages {
+                    self.sync_tiff_page_thumbs();
+                }
+                Task::none()
+            }
+            other => self.handle_async_media_message(other),
+        }
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         if self.update_ui_layout_message(&message) || self.update_settings_message(&message) {
             return Task::none();
@@ -3245,13 +4140,17 @@ impl KadrjApp {
             Message::WindowIdReady(id) => {
                 self.window_id = id;
                 self.sync_win32_chrome();
+                let mut tasks = Vec::new();
                 if self.config.viewer.always_on_top
                     && always_on_top_supported(self.backend)
                     && let Some(win) = id
                 {
-                    return window::set_level(win, window::Level::AlwaysOnTop);
+                    tasks.push(window::set_level(win, window::Level::AlwaysOnTop));
                 }
-                Task::none()
+                if let Some(dims) = self.pending_autofit_dims.take() {
+                    tasks.push(self.maybe_autofit_window(dims));
+                }
+                Task::batch(tasks)
             }
             Message::Tick(now) => self.poll_workers(now),
             Message::GlobalEvent(ev) => self.handle_global_event(ev),
@@ -3292,11 +4191,8 @@ impl KadrjApp {
                         fitter.set_manual_scale(scale, vp, reserved);
                     });
                 }
-                self.fitter.set_manual_scale(
-                    scale,
-                    self.viewport_size,
-                    ReservedSpace::default(),
-                );
+                self.fitter
+                    .set_manual_scale(scale, self.viewport_size, ReservedSpace::default());
                 self.schedule_svg_rerender();
                 Task::none()
             }
@@ -3635,6 +4531,9 @@ impl KadrjApp {
         }
         if self.settings_reset_confirm {
             layers = layers.push(view_reset_all_confirm_dialog(&ui));
+        }
+        if let Some(pending) = &self.pending_boundary_nav {
+            layers = layers.push(view_boundary_nav_confirm_dialog(pending, &ui));
         }
         if let Some(toast) = &self.toast {
             let toast_el = container(toast_card(

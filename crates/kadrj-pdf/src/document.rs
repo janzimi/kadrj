@@ -313,8 +313,13 @@ pub fn render_page_region_rgba(
 
     let target_w = out_width.clamp(MIN_RENDER_DIM, MAX_REGION_DIM);
     let target_h = out_height.clamp(MIN_RENDER_DIM, MAX_REGION_DIM);
-    let (scale_x, scale_y, offset_x, offset_y) =
-        compute_region_transform(page.width().value, page.height().value, region_uv, target_w, target_h);
+    let (scale_x, scale_y, offset_x, offset_y) = compute_region_transform(
+        page.width().value,
+        page.height().value,
+        region_uv,
+        target_w,
+        target_h,
+    );
 
     // PdfRenderConfig::new() enables FPDF_REVERSE_BYTE_ORDER; bitmap buffer is already RGBA.
     let config = PdfRenderConfig::new()
@@ -386,7 +391,8 @@ mod tests {
 
     #[test]
     fn region_transform_maps_region_corners_into_output_bitmap() {
-        let (sx, sy, tx, ty) = compute_region_transform(600.0, 800.0, [0.25, 0.5, 0.75, 1.0], 900, 1200);
+        let (sx, sy, tx, ty) =
+            compute_region_transform(600.0, 800.0, [0.25, 0.5, 0.75, 1.0], 900, 1200);
         let top_left_x = 0.25 * 600.0 * sx + tx;
         let top_left_y = 0.5 * 800.0 * sy + ty;
         let bottom_right_x = 0.75 * 600.0 * sx + tx;
