@@ -33,7 +33,7 @@ fn show_custom_window_controls(app: &KadrjApp) -> bool {
     }
     #[cfg(not(windows))]
     {
-        !app.config.viewer.linux_system_decorations
+        !app.startup_linux_decorations
     }
 }
 

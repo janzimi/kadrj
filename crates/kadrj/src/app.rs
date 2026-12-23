@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
@@ -310,6 +312,43 @@ pub(crate) struct SvgOverlay {
     _allocation: Option<Allocation>,
 }
 
+#[derive(Default)]
+pub(crate) struct SvgRenderState {
+    pub(crate) overlay: Option<SvgOverlay>,
+    pub(crate) last_region: Option<([i32; 4], u32, u32)>,
+    pub(crate) debounce: Option<Instant>,
+}
+
+impl SvgRenderState {
+    fn clear(&mut self) {
+        self.overlay = None;
+        self.last_region = None;
+        self.debounce = None;
+    }
+}
+
+pub(crate) struct AnimPlaybackState {
+    pub(crate) frame_index: usize,
+    pub(crate) paused: bool,
+    pub(crate) last_step: Instant,
+}
+
+impl AnimPlaybackState {
+    const fn new(now: Instant) -> Self {
+        Self {
+            frame_index: 0,
+            paused: false,
+            last_step: now,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.frame_index = 0;
+        self.paused = false;
+        self.last_step = Instant::now();
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PendingImageZoom {
     DefaultImage,
@@ -452,12 +491,8 @@ pub struct KadrjApp {
 
     pub(crate) current_page: usize,
     pub(crate) pending_target_page: TargetPage,
-    pub(crate) anim_frame_index: usize,
-    pub(crate) anim_paused: bool,
-    pub(crate) anim_last_step: Instant,
-    pub(crate) svg_overlay: Option<SvgOverlay>,
-    pub(crate) svg_last_region: Option<([i32; 4], u32, u32)>,
-    pub(crate) svg_debounce: Option<Instant>,
+    pub(crate) anim: AnimPlaybackState,
+    pub(crate) svg_state: SvgRenderState,
 
     pub(crate) pdf_generation: u64,
     pub(crate) pdf_info: Option<PdfDocumentInfo>,
@@ -483,6 +518,8 @@ pub struct KadrjApp {
     pub(crate) window_pos: (i32, i32),
     pub(crate) window_size: Size,
     pub(crate) window_maximized: bool,
+    #[cfg(not(windows))]
+    pub(crate) startup_linux_decorations: bool,
     pub(crate) win_chrome: Win32Chrome,
     pub(crate) win_max_hovered: bool,
     pub(crate) fullscreen: bool,
@@ -608,6 +645,8 @@ struct BootInit {
     initial_size: Size,
     viewport_size: ViewportSize,
     initial_maximized: bool,
+    #[cfg(not(windows))]
+    startup_linux_decorations: bool,
     initial_filmstrip: bool,
     initial_accent_hex: String,
     initial_fixed_width: String,
@@ -644,6 +683,8 @@ impl KadrjApp {
             Err(mpsc::TryRecvError::Disconnected) => (FileStateStore::empty_default(), None),
         };
         let initial_filmstrip = boot.config.ui_layout.show_left_filmstrip;
+        #[cfg(not(windows))]
+        let startup_linux_decorations = boot.config.viewer.linux_system_decorations;
         let initial_accent_hex = boot
             .config
             .accent_color
@@ -664,6 +705,8 @@ impl KadrjApp {
             initial_size: boot.initial_size,
             viewport_size,
             initial_maximized: boot.initial_maximized,
+            #[cfg(not(windows))]
+            startup_linux_decorations,
             initial_filmstrip,
             initial_accent_hex,
             initial_fixed_width,
@@ -731,12 +774,8 @@ impl KadrjApp {
             is_loading: false,
             current_page: 0,
             pending_target_page: TargetPage::First,
-            anim_frame_index: 0,
-            anim_paused: false,
-            anim_last_step: init.now,
-            svg_overlay: None,
-            svg_last_region: None,
-            svg_debounce: None,
+            anim: AnimPlaybackState::new(init.now),
+            svg_state: SvgRenderState::default(),
             pdf_generation: 0,
             pdf_info: None,
             pdf_layout: None,
@@ -760,6 +799,8 @@ impl KadrjApp {
             window_pos: (0, 0),
             window_size: init.initial_size,
             window_maximized: init.initial_maximized,
+            #[cfg(not(windows))]
+            startup_linux_decorations: init.startup_linux_decorations,
             win_chrome: Win32Chrome::new(),
             win_max_hovered: false,
             fullscreen: false,
@@ -858,7 +899,7 @@ impl KadrjApp {
     }
 
     fn is_animation_playing(&self) -> bool {
-        !self.anim_paused
+        !self.anim.paused
             && self.active_media.as_ref().is_some_and(|media| {
                 matches!(
                     media.as_ref(),
@@ -878,7 +919,7 @@ impl KadrjApp {
             || self.fm_sort_rx.is_some()
             || self.pdf_zoom_debounce.is_some()
             || self.pdf_region_debounce.is_some()
-            || self.svg_debounce.is_some()
+            || self.svg_state.debounce.is_some()
             || self.osd_message.is_some()
             || self.toast.is_some()
             || (self.fullscreen && self.fullscreen_bar_visible)
@@ -1622,12 +1663,8 @@ impl KadrjApp {
         self.view_transform = ViewTransform::IDENTITY;
         self.pending_target_page = effective_target;
         self.current_page = 0;
-        self.anim_frame_index = 0;
-        self.anim_paused = false;
-        self.anim_last_step = Instant::now();
-        self.svg_overlay = None;
-        self.svg_last_region = None;
-        self.svg_debounce = None;
+        self.anim.reset();
+        self.svg_state.clear();
         self.tiff_thumbs.clear();
         self.file_thumb_worker.reset_tiff_pages();
         self.filmstrip_last_revealed = None;
@@ -1809,9 +1846,7 @@ impl KadrjApp {
         else {
             return Task::none();
         };
-        self.svg_overlay = None;
-        self.svg_last_region = None;
-        self.svg_debounce = None;
+        self.svg_state.clear();
         update(&mut self.view_transform);
         let deg = self.view_transform.degrees_cw();
         let osd = if self.view_transform.flip_x {
@@ -1846,9 +1881,7 @@ impl KadrjApp {
             };
         }
 
-        self.svg_overlay = None;
-        self.svg_last_region = None;
-        self.svg_debounce = None;
+        self.svg_state.clear();
         self.active_media = Some(Arc::clone(media));
 
         let mut tasks = vec![self.ensure_filmstrip_item_visible(true)];
@@ -1897,7 +1930,7 @@ impl KadrjApp {
                 .as_ref()
                 .is_some_and(|media| matches!(media.as_ref(), DecodedMedia::VectorSvg(_)))
         {
-            self.svg_debounce =
+            self.svg_state.debounce =
                 Some(Instant::now() + Duration::from_millis(SVG_RERENDER_DEBOUNCE_MS));
         }
     }
@@ -1947,10 +1980,10 @@ impl KadrjApp {
         let out_w = ((raw_w * cap).round() as u32).max(1);
         let out_h = ((raw_h * cap).round() as u32).max(1);
         let cache_key = (region_uv.map(|v| (v * 1000.0).round() as i32), out_w, out_h);
-        if self.svg_last_region == Some(cache_key) {
+        if self.svg_state.last_region == Some(cache_key) {
             return Task::none();
         }
-        self.svg_last_region = Some(cache_key);
+        self.svg_state.last_region = Some(cache_key);
         let doc_clone = doc.clone();
         let generation = self.media_generation;
         Task::perform(
@@ -2780,16 +2813,16 @@ impl KadrjApp {
     }
 
     fn advance_timers(&mut self, now: Instant, tasks: &mut Vec<Task<Message>>) {
-        if !self.anim_paused
+        if !self.anim.paused
             && let Some(media) = &self.active_media
             && let DecodedMedia::Animated(anim) = media.as_ref()
             && !anim.frames.is_empty()
         {
-            let cur_delay = anim.frames[self.anim_frame_index % anim.frames.len()].delay;
-            if now.duration_since(self.anim_last_step) >= cur_delay {
-                self.anim_frame_index = anim.next_index(self.anim_frame_index);
-                self.anim_last_step = now;
-                let frame = anim.frames[self.anim_frame_index].frame.clone();
+            let cur_delay = anim.frames[self.anim.frame_index % anim.frames.len()].delay;
+            if now.duration_since(self.anim.last_step) >= cur_delay {
+                self.anim.frame_index = anim.next_index(self.anim.frame_index);
+                self.anim.last_step = now;
+                let frame = anim.frames[self.anim.frame_index].frame.clone();
                 tasks.push(self.schedule_frame_commit(
                     &frame,
                     PendingImageZoom::Unchanged,
@@ -2837,10 +2870,10 @@ impl KadrjApp {
             self.pdf_region_debounce = None;
             self.sync_pdf_highres_regions();
         }
-        if let Some(due) = self.svg_debounce
+        if let Some(due) = self.svg_state.debounce
             && now >= due
         {
-            self.svg_debounce = None;
+            self.svg_state.debounce = None;
             tasks.push(self.maybe_rerender_svg());
         }
         if let Some(due) = self.file_states_save_due
@@ -3086,7 +3119,7 @@ impl KadrjApp {
                 Task::none()
             }
             ActionId::ToggleAnimationPause => {
-                self.anim_paused = !self.anim_paused;
+                self.anim.paused = !self.anim.paused;
                 Task::none()
             }
             ActionId::OpenFile => self.open_file_dialog(),
@@ -3106,9 +3139,7 @@ impl KadrjApp {
                 } else if self.settings_reset_confirm {
                     self.settings_reset_confirm = false;
                 } else if self.settings_open {
-                    self.settings_open = false;
-                    self.matrix_drag_action = None;
-                    self.sync_win32_chrome();
+                    return self.close_settings();
                 } else if self.active_popover.is_some() || self.inline_menu_open {
                     self.close_all_menus_and_popovers();
                 } else if self.edit_ui_mode {
@@ -3319,9 +3350,7 @@ impl KadrjApp {
         self.pdf_cache.close_document();
         self.clear_pdf_buffers();
         self.active_path = None;
-        self.svg_overlay = None;
-        self.svg_last_region = None;
-        self.svg_debounce = None;
+        self.svg_state.clear();
         self.view_transform = ViewTransform::IDENTITY;
         self.apply_filmstrip_auto_visibility(false);
         self.active_media = Some(Arc::new(DecodedMedia::Static(frame.clone())));
@@ -3354,9 +3383,7 @@ impl KadrjApp {
         self.frame_state = FrameTransitionState::default();
         self.clear_pdf_buffers();
         self.pdf_zoom_debounce = None;
-        self.svg_overlay = None;
-        self.svg_last_region = None;
-        self.svg_debounce = None;
+        self.svg_state.clear();
         Task::none()
     }
 
@@ -3891,7 +3918,7 @@ impl KadrjApp {
         self.open_catalog_entry_at(pending.catalog_index, pending.target_page)
     }
 
-    fn shutdown_and_exit(&mut self) -> Task<Message> {
+    fn flush_before_exit(&mut self) {
         self.file_states_save_due = None;
         self.window_placement_save_due = None;
         self.record_active_file_state();
@@ -3900,7 +3927,47 @@ impl KadrjApp {
         if let Some(store) = &self.store {
             let _ = store.flush();
         }
+    }
+
+    fn shutdown_and_exit(&mut self) -> Task<Message> {
+        self.flush_before_exit();
         iced::exit()
+    }
+
+    #[cfg(not(windows))]
+    fn restart_with_active_file(&mut self) -> Task<Message> {
+        self.flush_before_exit();
+        let Ok(exe) = std::env::current_exe() else {
+            self.show_toast(ToastTone::Warning, t!("settings.restart_failed"), None);
+            return Task::none();
+        };
+        let mut cmd = Command::new(exe);
+        if let Some(path) = &self.active_path {
+            cmd.arg(path);
+        }
+        match cmd.spawn() {
+            Ok(_) => iced::exit(),
+            Err(err) => {
+                self.show_toast(
+                    ToastTone::Warning,
+                    t!("settings.restart_failed"),
+                    Some(err.to_string()),
+                );
+                Task::none()
+            }
+        }
+    }
+
+    fn close_settings(&mut self) -> Task<Message> {
+        self.settings_open = false;
+        self.settings_reset_confirm = false;
+        self.matrix_drag_action = None;
+        self.sync_win32_chrome();
+        #[cfg(not(windows))]
+        if self.config.viewer.linux_system_decorations != self.startup_linux_decorations {
+            return self.restart_with_active_file();
+        }
+        Task::none()
     }
 
     fn update_floating_bar_message(&mut self, message: &Message) -> bool {
@@ -4593,12 +4660,6 @@ impl KadrjApp {
         match message {
             Message::OpenSettings => self.open_settings(None),
             Message::OpenSettingsTab(tab) => self.open_settings(Some(*tab)),
-            Message::CloseSettings => {
-                self.settings_open = false;
-                self.settings_reset_confirm = false;
-                self.matrix_drag_action = None;
-                self.sync_win32_chrome();
-            }
             Message::SelectSettingsTab(tab) => {
                 self.settings_tab = *tab;
                 self.settings_search.clear();
@@ -4737,7 +4798,7 @@ impl KadrjApp {
                 allocation,
             } => {
                 if generation == self.media_generation && self.view_transform.is_identity() {
-                    self.svg_overlay = Some(SvgOverlay {
+                    self.svg_state.overlay = Some(SvgOverlay {
                         handle,
                         region_uv,
                         _allocation: allocation,
@@ -4853,6 +4914,7 @@ impl KadrjApp {
             Message::GlobalEvent(ev) => self.handle_global_event(ev),
             Message::Canvas(ev) => self.handle_canvas_event(ev),
             Message::OpenFileDialog => self.open_file_dialog(),
+            Message::CloseSettings => self.close_settings(),
             Message::TriggerAction(action) => self.handle_action(action),
             Message::SelectCatalogIndex(idx) => {
                 if let Some(entry) = self.catalog.select_index(idx) {
@@ -5008,7 +5070,8 @@ impl KadrjApp {
         }
         if let Some(handle) = &self.active_handle {
             let overlay = self
-                .svg_overlay
+                .svg_state
+                .overlay
                 .as_ref()
                 .map(|ov| (&ov.handle, ov.region_uv));
             return (
