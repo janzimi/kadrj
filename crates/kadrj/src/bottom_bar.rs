@@ -909,48 +909,16 @@ fn view_fs_progress_overlay<'a>(
         .into()
 }
 
-pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let capsule_bg = ui.palette.overlay_surface.to_iced();
-    let border_col = ui.palette.overlay_border.to_iced();
-    let fs_shadow = ui_panel_shadow(
-        ui,
-        app.config.ui_layout.panel_shadows,
-        PanelShadowKind::Capsule,
-    );
+fn view_fs_controls<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    interval_btn: Element<'a, Message>,
+    counter_text: String,
+) -> Element<'a, Message> {
     let can_prev = app.can_step_item(-1);
     let can_next = app.can_step_item(1);
-    let interval_secs = app.config.viewer.slideshow_interval_secs;
 
-    let interval_open = app.active_popover == Some(PopoverKind::SlideshowInterval);
-    let raw_interval_btn = mini_chip_button(
-        ui,
-        format!("{interval_secs}s ▾"),
-        interval_open,
-        Message::OpenPopover(PopoverKind::SlideshowInterval),
-    );
-    let interval_btn = if interval_open {
-        raw_interval_btn
-    } else {
-        ui_tooltip(
-            ui,
-            raw_interval_btn,
-            t!("fs.interval"),
-            TooltipPosition::Top,
-        )
-    };
-    let counter_text = if app.is_multipage_active() {
-        format!(
-            "{} {} / {}",
-            t!("sidebar.page_n"),
-            app.current_page + 1,
-            app.total_pages()
-        )
-    } else {
-        let cur = app.catalog.current_index().map_or(1, |idx| idx + 1);
-        format!("{cur} / {}", app.catalog.len().max(1))
-    };
-
-    let controls = container(
+    container(
         row![
             ui_tooltip(
                 ui,
@@ -1005,7 +973,50 @@ pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
     )
     .height(Length::Fixed(ui.tokens.scaled(44.0)))
     .padding(Padding::from([0.0, 12.0]))
-    .align_y(Vertical::Center);
+    .align_y(Vertical::Center)
+    .into()
+}
+
+pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let capsule_bg = ui.palette.overlay_surface.to_iced();
+    let border_col = ui.palette.overlay_border.to_iced();
+    let fs_shadow = ui_panel_shadow(
+        ui,
+        app.config.ui_layout.panel_shadows,
+        PanelShadowKind::Capsule,
+    );
+    let interval_secs = app.config.viewer.slideshow_interval_secs;
+
+    let interval_open = app.active_popover == Some(PopoverKind::SlideshowInterval);
+    let raw_interval_btn = mini_chip_button(
+        ui,
+        format!("{interval_secs}s ▾"),
+        interval_open,
+        Message::OpenPopover(PopoverKind::SlideshowInterval),
+    );
+    let interval_btn = if interval_open {
+        raw_interval_btn
+    } else {
+        ui_tooltip(
+            ui,
+            raw_interval_btn,
+            t!("fs.interval"),
+            TooltipPosition::Top,
+        )
+    };
+    let counter_text = if app.is_multipage_active() {
+        format!(
+            "{} {} / {}",
+            t!("sidebar.page_n"),
+            app.current_page + 1,
+            app.total_pages()
+        )
+    } else {
+        let cur = app.catalog.current_index().map_or(1, |idx| idx + 1);
+        format!("{cur} / {}", app.catalog.len().max(1))
+    };
+
+    let controls = view_fs_controls(app, ui, interval_btn, counter_text);
 
     let progress = view_fs_progress_overlay(
         ui,
