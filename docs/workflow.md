@@ -4,10 +4,11 @@
 
 ## 1. Окружение и репозиторий
 - **Локальные пути:** `C:\Projects\kadrj` (Windows 11 — основная разработка) и `~/projects/kadrj` (Альт Образование 11.2 — проверка на Linux).
-- **Git:** ветка `main`; единый `origin` с двойным push на `https://github.com/janzimi/kadrj.git` и `https://gitverse.ru/1oblivka/kadrj.git` (достаточно `git push origin main` и `git push origin v0.x.0`). Сообщения коммитов — строго на английском (`feat(v0.x.0): ...`, `fix: ...`, `docs: ...`).
+- **Git:** ветка `main`; единый `origin` с двойным push на `https://github.com/janzimi/kadrj.git` и `https://gitverse.ru/1oblivka/kadrj.git` (оба push-URL должны быть настроены и на Windows, и на Linux — тогда достаточно `git push origin main` и `git push origin v0.x.0`). Сообщения коммитов — строго на английском (`feat(v0.x.0): ...`, `fix: ...`, `docs: ...`).
 - **Сборка на Windows:** `rustc 1.100.0` (edition `2024`, `resolver = "3"`), `target-dir = "C:\\RustTarget"`, `VCPKG_ROOT = "C:/vcpkg"`, `VCPKGRS_TRIPLET = "x64-windows-static-md"`, статический `libheif 1.23.7` (`dav1d` + `libde265`), PDFium `C:\RustTarget\pdfium\win-x64\pdfium.dll` (`160.0.8193.0`, тег `chromium/8193`), Inno Setup 6 (`"$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"`).
 - **Сборка на Linux:** Альт Образование 11.2 (KDE Plasma 6.7.5, `libpdfium.so` в `/usr/local/lib64`, включая сенсорные школьные ноутбуки Pentium Gold / 4 ГБ ОЗУ) и Debian 13 (KDE Plasma 6), X11 и Wayland. Локальный `.rpm` на Альт 11.2 ставится через `su -` + `apt-get install`; при пересборке той же `Version-Release` предварительно выполнить `rpm -e --allmatches kadrj`.
 - **Локальные референсы на ПК:** `Arke`, `PicView`, `pdfcraft`, `SumatraPDF` (ИИ может запросить нужные файлы при проектировании).
+- **Исключено из Git (`.gitignore`):** каталог `_local/` (`tree.md`, `prompt_*.md`) и бандлы `_context_bundle*.txt` — не включать их в патчи и не коммитить.
 
 ## 2. Жёсткие границы кода и антиграбли Clippy / Iced
 - **Изоляция платформ (не ломать сборку на Linux):** любой Win32-код (`windows`, `HWND`, `WM_*`, COM) разрешён строго внутри `#[cfg(windows)]` в `kadrj-platform` или `kadrj-win-shell` с кроссплатформенной заглушкой `#[cfg(not(windows))]` и одинаковым публичным API.
@@ -27,7 +28,7 @@
 1. **Сначала аудит и план пакетов** — код не писать до согласования. Недостающие файлы запрашивать одной строкой `.\scripts\pack-context.ps1 ...`, не гадать.
 2. **Бюджет одного патча:** 1 логический шаг, до **~200–250 изменённых строк** и **1–3 связанных файла**. Крупную задачу разбивать на серию патчей (модель + тесты -> состояние -> UI -> локали/проводка).
 3. **Формат правок:** строго `unified diff` (`diff --git a/... b/...`, `--- a/...`, `+++ b/...`, минимум 3 строки точного контекста, без `...` и сокращений). Новые файлы — в том же формате (`--- /dev/null`).
-4. **Короткая памятка после каждого патча (на обычных шагах — только Windows; Linux-блок выдавать только на проверке под Linux):**
+4. **Короткая памятка после каждого патча (на обычных шагах — только Windows; Linux-блок выдавать только на проверке под Linux; команды не копировать, чтобы не затереть `diff` в буфере обмена):**
 
     Копируй diff -> в терминале VS Code (↑):
     .\scripts\apply-patch.ps1 -Check
@@ -53,7 +54,7 @@
 - **`cargo fmt` и `cargo fmt --check` запускать только в конце серии патчей**, чтобы автоформатирование не ломало контекст следующих `diff`.
 
 ## 5. Гейт закрытия этапа, Git и проверка на Linux
-Коммит делается один раз в конце этапа перед проверкой на Альт Образование 11.2 (или раньше по запросу ИИ, если нужна ранняя проверка Linux-специфики). Linux-команды выдаются только на этом шаге.
+Перед началом нового этапа на Windows обязательно подтянуть свежие коммиты (`git pull --ff-only`), особенно после правок на Linux. Коммит делается один раз в конце этапа перед проверкой на Альт Образование 11.2 (или раньше по запросу ИИ, если нужна ранняя проверка Linux-специфики). Linux-команды выдаются только на этом шаге.
 
 1. **Финал на Windows:**
 
@@ -62,7 +63,7 @@
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
 
-2. **Коммит и push (после бампа `version` в `Cargo.toml` и обновления `docs/spec.md`):**
+2. **Коммит и push (после бампа `version` в `[workspace.package]` корневого `Cargo.toml`, обновления `docs/spec.md` и раздела «Что уже работает» в `README.md`):**
 
     git status
     git add -A
@@ -76,13 +77,20 @@
     cargo test --workspace
     cargo run -p kadrj
 
-   При правках на Linux — дополнительный фикс-коммит `fix(linux): ...` и `git push origin main`.
+   При правках на Linux — проверить, что в `git remote -v` настроены оба push-URL (GitHub и GitVerse), затем сделать фикс-коммит `fix(linux): ...` и `git push origin main`, а на Windows выполнить `git pull --ff-only`.
 4. **Закрытие этапа (тег строго после успешной проверки на Альт 11.2):**
 
     git tag -a v0.x.0 -m "Release v0.x.0"
     git push origin v0.x.0
 
+- **Если GitHub и GitVerse разошлись (`non-fast-forward`):** не использовать `git pull --rebase` (переписывание уже отправленного коммита сломает второе зеркало) — объединять ветки обычным `git merge`, затем `git push origin main`.
+
 ## 6. Эстафета в новый чат
+- Перед стартом нового чата обновить `_local\tree.md` и собрать точечный контекст (только крейты текущего этапа + `lib.rs` смежных):
+
+    cmd /c "git ls-files --cached --others --exclude-standard > _local\tree.md"
+    .\scripts\pack-context.ps1 <пути и маски через пробел>
+
 - Промпт для переноса в новый чат всегда оборачивать внешним блоком из четырёх тильд (`~~~~markdown` ... `~~~~`) и **не вставлять** внутрь сырые тройные обратные кавычки.
 - Файл `docs/backlog.md` в рабочие чаты не прикладывать.
 - Шаблон подачи контекста в 2–3 сообщения (имена бандлов от `pack-context.ps1`: `_context_bundle.txt` или `_context_bundle_part1.txt`..`_partN.txt`):
