@@ -1,13 +1,15 @@
-//! Overlay widgets: toast notifications and modal dialogs.
+//! Overlay widgets: toast notifications, modal dialogs, and tooltips.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Column, Space, button, column, container, opaque, row, text};
+use iced::widget::{Column, Space, button, column, container, opaque, row, text, tooltip};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 
 use crate::icons::{IconName, icon};
 use crate::widgets::UiTheme;
 use crate::widgets::button::{ButtonTone, icon_button};
 use crate::widgets::surface::divider;
+
+pub use iced::widget::tooltip::Position as TooltipPosition;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastTone {
@@ -233,6 +235,41 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
         });
 
     opaque(backdrop)
+}
+
+#[must_use]
+pub fn ui_tooltip<'a, Message: 'a>(
+    ui: &UiTheme,
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<String>,
+    position: TooltipPosition,
+) -> Element<'a, Message> {
+    let tip_bg = ui.palette.overlay_surface.to_iced();
+    let tip_border = ui.palette.overlay_border.to_iced();
+    let tip_text = ui.palette.overlay_text.to_iced();
+    let radius = ui.tokens.radius.sm;
+
+    tooltip(
+        content,
+        container(
+            text(label.into())
+                .size(ui.tokens.text.micro)
+                .color(tip_text),
+        )
+        .padding(Padding::from([4.0, 8.0]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tip_bg)),
+            border: Border {
+                color: tip_border,
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..container::Style::default()
+        }),
+        position,
+    )
+    .gap(6.0)
+    .into()
 }
 
 #[cfg(test)]

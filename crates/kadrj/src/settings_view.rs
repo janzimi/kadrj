@@ -8,8 +8,9 @@ use iced::widget::{
 use iced::{Background, Border, Color, Element, Length, Padding};
 use kadrj_platform::{KadrjConfig, always_on_top_supported, detect_display_backend};
 use kadrj_ui::{
-    ButtonTone, IconName, UiTheme, action_button, card, divider, hairline_h, hairline_v, icon,
-    icon_button, modal_dialog, nav_item, setting_row_item, settings_group,
+    ButtonTone, IconName, TooltipPosition, UiTheme, action_button, card, divider, hairline_h,
+    hairline_v, icon, icon_button, modal_dialog, nav_item, setting_row_item, settings_group,
+    ui_tooltip,
 };
 use rust_i18n::t;
 
@@ -202,7 +203,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         tab: SettingsTab::Actions,
         title_key: "settings.floating_bar",
         desc_key: Some("settings.floating_bar_desc"),
-        keywords: "floating toolbar orientation position drag reset плавающая панель позиция перетаскивание сброс",
+        keywords: "floating toolbar orientation settings autohide hide position drag reset плавающая панель автоскрытие ориентация настройки позиция",
     },
     SearchEntry {
         tab: SettingsTab::Appearance,
@@ -244,7 +245,7 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         tab: SettingsTab::Viewer,
         title_key: "settings.pdf_mode",
         desc_key: Some("settings.pdf_mode_desc"),
-        keywords: "pdf single continuous spread cover разворот обложка",
+        keywords: "pdf single continuous spread cover switcher dropdown hover разворот обложка переключатель список",
     },
     SearchEntry {
         tab: SettingsTab::Viewer,
@@ -257,6 +258,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         title_key: "settings.sidebar_single_open",
         desc_key: Some("settings.sidebar_single_open_desc"),
         keywords: "sidebar filmstrip panel боковая панель лента миниатюры сайдбар",
+    },
+    SearchEntry {
+        tab: SettingsTab::Sidebar,
+        title_key: "settings.sidebar_doc_auto",
+        desc_key: Some("settings.sidebar_doc_auto_desc"),
+        keywords: "sidebar pdf single page multipage tiff auto open боковая панель одностраничный документ автооткрытие",
     },
     SearchEntry {
         tab: SettingsTab::Sidebar,
@@ -361,6 +368,7 @@ fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.ui_layout.show_top_accent_cycle != def.ui_layout.show_top_accent_cycle)
         + usize::from(cfg.viewer.title_template != def.viewer.title_template)
         + usize::from(cfg.viewer.pdf_view_mode != def.viewer.pdf_view_mode)
+        + usize::from(cfg.viewer.pdf_mode_switcher_style != def.viewer.pdf_mode_switcher_style)
         + usize::from(cfg.viewer.pdf_cover_separate != def.viewer.pdf_cover_separate)
         + usize::from(cfg.viewer.edge_nav_mode != def.viewer.edge_nav_mode)
         + usize::from(cfg.viewer.edge_nav_backdrop != def.viewer.edge_nav_backdrop)
@@ -371,9 +379,7 @@ fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
 
 fn sidebar_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
     usize::from(cfg.ui_layout.show_left_filmstrip != def.ui_layout.show_left_filmstrip)
-        + usize::from(
-            cfg.ui_layout.auto_open_multipage_sidebar != def.ui_layout.auto_open_multipage_sidebar,
-        )
+        + usize::from(cfg.ui_layout.sidebar_doc_auto_open != def.ui_layout.sidebar_doc_auto_open)
         + usize::from(cfg.ui_layout.sidebar_width_px != def.ui_layout.sidebar_width_px)
         + usize::from(cfg.ui_layout.sidebar_thumb_size != def.ui_layout.sidebar_thumb_size)
         + usize::from(cfg.ui_layout.sidebar_show_labels != def.ui_layout.sidebar_show_labels)
@@ -389,6 +395,18 @@ fn actions_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
                 != def.ui_layout.floating_toolbar_orientation,
         )
         + usize::from(cfg.ui_layout.floating_toolbar_rel != def.ui_layout.floating_toolbar_rel)
+        + usize::from(
+            cfg.ui_layout.floating_toolbar_show_orient
+                != def.ui_layout.floating_toolbar_show_orient,
+        )
+        + usize::from(
+            cfg.ui_layout.floating_toolbar_show_settings
+                != def.ui_layout.floating_toolbar_show_settings,
+        )
+        + usize::from(
+            cfg.ui_layout.floating_toolbar_autohide_secs
+                != def.ui_layout.floating_toolbar_autohide_secs,
+        )
         + usize::from(cfg.ui_layout.action_placements != def.ui_layout.action_placements)
         + usize::from(cfg.ui_layout.action_order != def.ui_layout.action_order)
 }
@@ -469,6 +487,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.ui_layout.show_top_accent_cycle = def.ui_layout.show_top_accent_cycle;
             cfg.viewer.title_template = def.viewer.title_template;
             cfg.viewer.pdf_view_mode = def.viewer.pdf_view_mode;
+            cfg.viewer.pdf_mode_switcher_style = def.viewer.pdf_mode_switcher_style;
             cfg.viewer.pdf_cover_separate = def.viewer.pdf_cover_separate;
             cfg.viewer.edge_nav_mode = def.viewer.edge_nav_mode;
             cfg.viewer.edge_nav_backdrop = def.viewer.edge_nav_backdrop;
@@ -479,6 +498,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
         SettingsTab::Sidebar => {
             cfg.ui_layout.show_left_filmstrip = def.ui_layout.show_left_filmstrip;
             cfg.ui_layout.auto_open_multipage_sidebar = def.ui_layout.auto_open_multipage_sidebar;
+            cfg.ui_layout.sidebar_doc_auto_open = def.ui_layout.sidebar_doc_auto_open;
             cfg.ui_layout.sidebar_width_px = def.ui_layout.sidebar_width_px;
             cfg.ui_layout.sidebar_thumb_size = def.ui_layout.sidebar_thumb_size;
             cfg.ui_layout.sidebar_show_labels = def.ui_layout.sidebar_show_labels;
@@ -491,6 +511,11 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.ui_layout.floating_toolbar_orientation = def.ui_layout.floating_toolbar_orientation;
             cfg.ui_layout.floating_toolbar_position = def.ui_layout.floating_toolbar_position;
             cfg.ui_layout.floating_toolbar_rel = def.ui_layout.floating_toolbar_rel;
+            cfg.ui_layout.floating_toolbar_show_orient = def.ui_layout.floating_toolbar_show_orient;
+            cfg.ui_layout.floating_toolbar_show_settings =
+                def.ui_layout.floating_toolbar_show_settings;
+            cfg.ui_layout.floating_toolbar_autohide_secs =
+                def.ui_layout.floating_toolbar_autohide_secs;
             cfg.ui_layout.action_placements = def.ui_layout.action_placements;
             cfg.ui_layout.action_order = def.ui_layout.action_order;
         }
@@ -576,11 +601,17 @@ fn view_settings_header<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
     .align_y(Vertical::Center);
 
     if !app.settings_search.is_empty() {
-        search_row = search_row.push(icon_button(
+        let clear_btn = icon_button(
             ui,
             IconName::Close,
             ButtonTone::Ghost,
             Some(Message::SettingsSearchChanged(String::new())),
+        );
+        search_row = search_row.push(ui_tooltip(
+            ui,
+            clear_btn,
+            t!("settings.search_clear"),
+            TooltipPosition::Bottom,
         ));
     }
 
@@ -605,11 +636,16 @@ fn view_settings_header<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
             .align_x(Horizontal::Left)
             .align_y(Vertical::Center),
         search_box,
-        container(icon_button(
+        container(ui_tooltip(
             ui,
-            IconName::Close,
-            ButtonTone::Ghost,
-            Some(Message::CloseSettings),
+            icon_button(
+                ui,
+                IconName::Close,
+                ButtonTone::Ghost,
+                Some(Message::CloseSettings),
+            ),
+            t!("btn.close"),
+            TooltipPosition::Bottom,
         ))
         .width(Length::FillPortion(1))
         .align_x(Horizontal::Right)

@@ -8,17 +8,19 @@ use iced::widget::{
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector, mouse};
 use kadrj_platform::{
     ActionPlacement, BottomBarStyle, EdgeNavIconStyle, EdgeNavMode, FloatingBarOrientation,
-    UiShadowLevel,
+    PdfViewMode, UiLayoutConfig, UiShadowLevel,
 };
-use kadrj_ui::{ButtonTone, IconName, UiTheme, action_button, divider, icon, modal_dialog};
+use kadrj_ui::{
+    ButtonTone, IconName, TooltipPosition, UiTheme, action_button, divider, icon, modal_dialog,
+    ui_tooltip,
+};
 use kadrj_viewer::{
-    ActionId, QatActionId, ReservedSpace, ToolActionId, ZoomMode, actions_in_placement,
-    active_qat_actions,
+    ActionId, QatActionId, ToolActionId, ZoomMode, actions_in_placement, active_qat_actions,
 };
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PendingBoundaryNav, PopoverKind};
-use crate::bottom_bar::tool_icon;
+use crate::bottom_bar::{pdf_mode_icon, tool_icon};
 use crate::settings_view::SettingsTab;
 use crate::top_bar::qat_icon;
 use crate::viewer_canvas::EdgeHoverZone;
@@ -85,7 +87,7 @@ pub(crate) fn tool_label(tool: ToolActionId) -> String {
     }
 }
 
-fn qat_label(qat: QatActionId) -> String {
+pub(crate) fn qat_label(qat: QatActionId) -> String {
     let key = match qat {
         QatActionId::Filmstrip => "qat.filmstrip",
         QatActionId::Print => "qat.print",
@@ -223,11 +225,67 @@ fn popover_shell<'a>(
     mouse_area(placed).on_press(Message::CloseOverlays).into()
 }
 
+#[derive(Clone, Copy)]
+struct HoverPopoverLayout {
+    align_x: Horizontal,
+    align_y: Vertical,
+    panel_width: f32,
+    outer_pad: Padding,
+    inner_pad: Padding,
+}
+
+fn hover_popover_shell<'a>(
+    ui: &UiTheme,
+    shadow_level: UiShadowLevel,
+    items: Vec<Element<'a, Message>>,
+    layout: HoverPopoverLayout,
+    on_hover: fn(bool) -> Message,
+) -> Element<'a, Message> {
+    let bg = ui.palette.surface_raised.to_iced();
+    let border_col = ui.palette.border_strong.to_iced();
+    let shadow = ui_panel_shadow(ui, shadow_level, PanelShadowKind::Capsule);
+
+    let panel = container(
+        Column::with_children(items)
+            .spacing(2)
+            .width(Length::Fixed(ui.tokens.scaled(layout.panel_width))),
+    )
+    .padding(6.0)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 9.0.into(),
+        },
+        shadow,
+        ..container::Style::default()
+    });
+
+    let panel_interactive = mouse_area(panel)
+        .on_enter(on_hover(true))
+        .on_exit(on_hover(false));
+
+    let placed = container(opaque(panel_interactive))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(layout.inner_pad)
+        .align_x(layout.align_x)
+        .align_y(layout.align_y);
+
+    let backdrop = mouse_area(placed).on_press(Message::CloseOverlays);
+    container(backdrop)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(layout.outer_pad)
+        .into()
+}
+
 fn view_zoom_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let mode = app.fitter.mode();
     let pct = app
         .fitter
-        .zoom_percent(app.viewport_size, ReservedSpace::default());
+        .zoom_percent(app.viewport_size, app.active_reserved_space());
 
     let mut items = vec![
         pop_item(
@@ -314,6 +372,86 @@ fn view_zoom_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     )
 }
 
+fn view_pdf_modes_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let mode = app.config.viewer.pdf_view_mode;
+    let modes = [
+        (PdfViewMode::Single, "pdf.single"),
+        (PdfViewMode::Continuous, "pdf.continuous"),
+        (PdfViewMode::Spread, "pdf.spread"),
+        (PdfViewMode::ContinuousSpread, "pdf.continuous_spread"),
+    ];
+    let mut items: Vec<Element<'a, Message>> = modes
+        .into_iter()
+        .map(|(variant, label_key)| {
+            pop_item(
+                ui,
+                Some(pdf_mode_icon(variant)),
+                t!(label_key),
+                None,
+                mode == variant,
+                Some(Message::SetPdfViewMode(variant)),
+            )
+        })
+        .collect();
+    items.push(divider(ui));
+    items.push(pop_item(
+        ui,
+        Some(IconName::PdfSpread),
+        t!("pdf.cover_separate"),
+        None,
+        app.config.viewer.pdf_cover_separate,
+        Some(Message::TogglePdfCoverSeparate),
+    ));
+
+    let is_capsule =
+        app.config.ui_layout.bottom_bar_style == BottomBarStyle::Capsule && !app.edit_ui_mode;
+    let bar_h = ui.tokens.scaled(46.0);
+    let layout = if is_capsule {
+        HoverPopoverLayout {
+            align_x: Horizontal::Center,
+            align_y: Vertical::Bottom,
+            panel_width: 248.0,
+            outer_pad: Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 14.0 + bar_h,
+                left: 0.0,
+            },
+            inner_pad: Padding {
+                top: 0.0,
+                right: ui.tokens.scaled(120.0),
+                bottom: 0.0,
+                left: 0.0,
+            },
+        }
+    } else {
+        HoverPopoverLayout {
+            align_x: Horizontal::Left,
+            align_y: Vertical::Bottom,
+            panel_width: 248.0,
+            outer_pad: Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: bar_h,
+                left: 0.0,
+            },
+            inner_pad: Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: ui.tokens.scaled(86.0),
+            },
+        }
+    };
+    hover_popover_shell(
+        ui,
+        app.config.ui_layout.panel_shadows,
+        items,
+        layout,
+        Message::PdfPopoverHover,
+    )
+}
+
 fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let mut items: Vec<Element<'a, Message>> =
         actions_in_placement(&app.config.ui_layout, ActionPlacement::More)
@@ -377,7 +515,8 @@ fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
 
 fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let has_file = app.active_path.is_some();
-    popover_shell(
+    let top_h = ui.tokens.scaled(36.0);
+    hover_popover_shell(
         ui,
         app.config.ui_layout.panel_shadows,
         vec![
@@ -467,9 +606,24 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
                 Some(Message::WindowClose),
             ),
         ],
-        Horizontal::Left,
-        Vertical::Top,
-        Padding::from([40.0, 10.0]),
+        HoverPopoverLayout {
+            align_x: Horizontal::Left,
+            align_y: Vertical::Top,
+            panel_width: 268.0,
+            outer_pad: Padding {
+                top: top_h,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            },
+            inner_pad: Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: ui.tokens.scaled(34.0),
+            },
+        },
+        Message::TopPopoverHover,
     )
 }
 
@@ -546,7 +700,8 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
 }
 
 fn view_help_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    popover_shell(
+    let top_h = ui.tokens.scaled(36.0);
+    hover_popover_shell(
         ui,
         app.config.ui_layout.panel_shadows,
         vec![
@@ -601,9 +756,24 @@ fn view_help_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
                 Some(Message::OpenSettingsTab(SettingsTab::About)),
             ),
         ],
-        Horizontal::Left,
-        Vertical::Top,
-        Padding::from([40.0, 220.0]),
+        HoverPopoverLayout {
+            align_x: Horizontal::Left,
+            align_y: Vertical::Top,
+            panel_width: 268.0,
+            outer_pad: Padding {
+                top: top_h,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            },
+            inner_pad: Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: ui.tokens.scaled(220.0),
+            },
+        },
+        Message::TopPopoverHover,
     )
 }
 
@@ -639,6 +809,7 @@ pub fn view_active_popover<'a>(
             )
         }
         PopoverKind::Zoom => view_zoom_popover(app, ui),
+        PopoverKind::PdfModes => view_pdf_modes_popover(app, ui),
         PopoverKind::More => view_more_popover(app, ui),
         PopoverKind::Context => view_context_popover(app, ui),
         PopoverKind::Help => view_help_popover(app, ui),
@@ -747,12 +918,30 @@ fn float_sep<'a>(ui: &UiTheme, vertical: bool) -> Element<'a, Message> {
         .into()
 }
 
-fn floating_toolbar_size_for(ui: &UiTheme, tool_count: usize, vertical: bool) -> (f32, f32) {
+const fn floating_extra_btn_count(layout: &UiLayoutConfig) -> usize {
+    (if layout.floating_toolbar_show_orient {
+        1
+    } else {
+        0
+    }) + (if layout.floating_toolbar_show_settings {
+        1
+    } else {
+        0
+    })
+}
+
+fn floating_toolbar_size_for(
+    ui: &UiTheme,
+    tool_count: usize,
+    extra_count: usize,
+    vertical: bool,
+) -> (f32, f32) {
     let grip_len = ui.tokens.scaled(22.0);
     let btn_len = ui.tokens.scaled(26.0);
-    let button_count = tool_count + 2;
-    let sep_total = 10.0;
-    let item_count = button_count + 3;
+    let button_count = tool_count + extra_count;
+    let sep_count = if extra_count > 0 { 2 } else { 1 };
+    let sep_total = (sep_count as f32) * 5.0;
+    let item_count = button_count + 1 + sep_count;
     let spacing_total = (item_count.saturating_sub(1) as f32) * 2.0;
     let main_axis = grip_len + sep_total + (button_count as f32) * btn_len + spacing_total + 14.0;
     let cross_axis = btn_len + 10.0;
@@ -768,7 +957,8 @@ pub(crate) fn floating_toolbar_bounds_size(app: &KadrjApp, ui: &UiTheme) -> (f32
     let tools = actions_in_placement(&app.config.ui_layout, ActionPlacement::Floating);
     let vertical =
         app.config.ui_layout.floating_toolbar_orientation == FloatingBarOrientation::Vertical;
-    floating_toolbar_size_for(ui, tools.len(), vertical)
+    let extra = floating_extra_btn_count(&app.config.ui_layout);
+    floating_toolbar_size_for(ui, tools.len(), extra, vertical)
 }
 
 fn default_floating_rel(vertical: bool) -> (f32, f32) {
@@ -857,6 +1047,7 @@ fn place_floating_toolbar<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
     bar: Element<'a, Message>,
+    wrap_opaque: bool,
 ) -> Element<'a, Message> {
     let (rx, ry) = active_floating_rel(app);
     let vp = (
@@ -891,7 +1082,8 @@ fn place_floating_toolbar<'a>(
         (Vertical::Top, FLOATING_EDGE_MARGIN + ry * movable_h, 0.0)
     };
 
-    container(opaque(bar))
+    let child = if wrap_opaque { opaque(bar) } else { bar };
+    container(child)
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(Padding {
@@ -905,24 +1097,40 @@ fn place_floating_toolbar<'a>(
         .into()
 }
 
-pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Element<'a, Message>> {
-    if !app.config.ui_layout.floating_toolbar_enabled || app.fullscreen {
-        return None;
+fn floating_tooltip_position(app: &KadrjApp, vertical: bool) -> TooltipPosition {
+    let (rx, ry) = active_floating_rel(app);
+    if vertical {
+        if rx > 0.5 {
+            TooltipPosition::Left
+        } else {
+            TooltipPosition::Right
+        }
+    } else if ry > 0.5 {
+        TooltipPosition::Top
+    } else {
+        TooltipPosition::Bottom
     }
-    let tools = actions_in_placement(&app.config.ui_layout, ActionPlacement::Floating);
-    if tools.is_empty() {
-        return None;
-    }
+}
 
-    let vertical =
-        app.config.ui_layout.floating_toolbar_orientation == FloatingBarOrientation::Vertical;
-    let bg = ui.palette.overlay_surface.to_iced();
-    let border_col = ui.palette.overlay_border.to_iced();
-    let bar_shadow = ui_panel_shadow(
-        ui,
-        app.config.ui_layout.panel_shadows,
-        PanelShadowKind::Capsule,
-    );
+fn maybe_float_tip<'a>(
+    ui: &UiTheme,
+    el: Element<'a, Message>,
+    label: impl Into<String>,
+    pos: TooltipPosition,
+    dragging: bool,
+) -> Element<'a, Message> {
+    if dragging {
+        el
+    } else {
+        ui_tooltip(ui, el, label, pos)
+    }
+}
+
+fn build_floating_grip<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    tip_pos: TooltipPosition,
+) -> Element<'a, Message> {
     let dragging = app.floating_drag.is_some();
     let grip_col = if dragging {
         ui.palette.accent_fg.to_iced()
@@ -949,30 +1157,80 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
     .on_press(Message::FloatingBarDragStart)
     .on_double_click(Message::ResetFloatingToolbarPosition)
     .interaction(grip_cursor);
+    maybe_float_tip(ui, grip.into(), t!("tip.floating_drag"), tip_pos, dragging)
+}
 
-    let mut items: Vec<Element<'a, Message>> = vec![grip.into(), float_sep(ui, vertical)];
-    for tool in tools {
+fn build_floating_toolbar_box<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    tools: &[ToolActionId],
+    vertical: bool,
+) -> Element<'a, Message> {
+    let bg = ui.palette.overlay_surface.to_iced();
+    let border_col = ui.palette.overlay_border.to_iced();
+    let bar_shadow = ui_panel_shadow(
+        ui,
+        app.config.ui_layout.panel_shadows,
+        PanelShadowKind::Capsule,
+    );
+    let dragging = app.floating_drag.is_some();
+    let tip_pos = floating_tooltip_position(app, vertical);
+
+    let mut items: Vec<Element<'a, Message>> = vec![
+        build_floating_grip(app, ui, tip_pos),
+        float_sep(ui, vertical),
+    ];
+    for &tool in tools {
         let enabled = app.active_path.is_some() || tool == ToolActionId::Properties;
-        items.push(float_icon_btn(
+        let btn = float_icon_btn(
             ui,
             tool_icon(tool),
             tool == ToolActionId::DeleteToTrash,
             enabled.then_some(Message::RunToolAction(tool)),
+        );
+        items.push(maybe_float_tip(
+            ui,
+            btn,
+            tool_label(tool),
+            tip_pos,
+            dragging,
         ));
     }
-    items.push(float_sep(ui, vertical));
-    items.push(float_icon_btn(
-        ui,
-        IconName::LayoutOrientation,
-        false,
-        Some(Message::ToggleFloatingOrientation),
-    ));
-    items.push(float_icon_btn(
-        ui,
-        IconName::Settings,
-        false,
-        Some(Message::OpenSettingsTab(SettingsTab::Actions)),
-    ));
+    let show_orient = app.config.ui_layout.floating_toolbar_show_orient;
+    let show_settings = app.config.ui_layout.floating_toolbar_show_settings;
+    if show_orient || show_settings {
+        items.push(float_sep(ui, vertical));
+        if show_orient {
+            let btn = float_icon_btn(
+                ui,
+                IconName::LayoutOrientation,
+                false,
+                Some(Message::ToggleFloatingOrientation),
+            );
+            items.push(maybe_float_tip(
+                ui,
+                btn,
+                t!("tip.floating_orient"),
+                tip_pos,
+                dragging,
+            ));
+        }
+        if show_settings {
+            let btn = float_icon_btn(
+                ui,
+                IconName::Settings,
+                false,
+                Some(Message::OpenSettingsTab(SettingsTab::Actions)),
+            );
+            items.push(maybe_float_tip(
+                ui,
+                btn,
+                t!("tip.floating_settings"),
+                tip_pos,
+                dragging,
+            ));
+        }
+    }
 
     let bar_content: Element<'a, Message> = if vertical {
         Column::with_children(items)
@@ -991,7 +1249,7 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
     } else {
         Padding::from([4.0, 6.0])
     };
-    let bar = container(bar_content)
+    container(bar_content)
         .padding(pad)
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
@@ -1002,9 +1260,47 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
             },
             shadow: bar_shadow,
             ..container::Style::default()
-        });
+        })
+        .into()
+}
 
-    Some(place_floating_toolbar(app, ui, bar.into()))
+pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Element<'a, Message>> {
+    if !app.config.ui_layout.floating_toolbar_enabled || app.fullscreen {
+        return None;
+    }
+    let tools = actions_in_placement(&app.config.ui_layout, ActionPlacement::Floating);
+    if tools.is_empty() {
+        return None;
+    }
+    let autohide_enabled = app.config.ui_layout.floating_toolbar_autohide_secs > 0;
+    let hidden_now = autohide_enabled
+        && !app.floating_bar_visible
+        && !app.floating_bar_hovered
+        && app.floating_drag.is_none();
+    if hidden_now {
+        let (hit_w, hit_h) = floating_toolbar_bounds_size(app, ui);
+        let hit_zone = mouse_area(
+            Space::new()
+                .width(Length::Fixed(hit_w))
+                .height(Length::Fixed(hit_h)),
+        )
+        .on_enter(Message::FloatingBarHover(true));
+        return Some(place_floating_toolbar(app, ui, hit_zone.into(), false));
+    }
+
+    let vertical =
+        app.config.ui_layout.floating_toolbar_orientation == FloatingBarOrientation::Vertical;
+    let bar = build_floating_toolbar_box(app, ui, &tools, vertical);
+    let content: Element<'a, Message> = if autohide_enabled {
+        mouse_area(bar)
+            .on_enter(Message::FloatingBarHover(true))
+            .on_exit(Message::FloatingBarHover(false))
+            .into()
+    } else {
+        bar
+    };
+
+    Some(place_floating_toolbar(app, ui, content, true))
 }
 
 const fn edge_nav_icons(style: EdgeNavIconStyle) -> (IconName, IconName) {
@@ -1152,7 +1448,10 @@ fn build_edge_nav_button<'a>(
 
 #[must_use]
 pub fn view_edge_nav_buttons<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Message>> {
-    if app.active_handle.is_none() && app.pdf_layout.is_none() {
+    if app.active_handle.is_none()
+        && app.pdf_layout.is_none()
+        && app.frame_state.stale_visual.is_none()
+    {
         return Vec::new();
     }
     let can_prev = app.can_step_item(-1);

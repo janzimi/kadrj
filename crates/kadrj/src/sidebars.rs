@@ -7,7 +7,7 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
 use kadrj_platform::{FilmstripThumbSize, UiLayoutConfig};
-use kadrj_ui::{IconName, UiTheme, hairline_h, hairline_v, icon};
+use kadrj_ui::{IconName, TooltipPosition, UiTheme, hairline_h, hairline_v, icon, ui_tooltip};
 use kadrj_viewer::{format_aspect_ratio, format_file_size};
 use rust_i18n::t;
 
@@ -375,7 +375,7 @@ fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> El
 }
 
 fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let multipage_pages = app.is_multipage_active() && app.filmstrip_tab == FilmstripTab::Pages;
+    let multipage_pages = app.sidebar_has_doc_tabs() && app.filmstrip_tab == FilmstripTab::Pages;
     let (current_idx, total, prev_msg, next_msg) = if multipage_pages {
         let total_pages = app.total_pages();
         (
@@ -447,13 +447,29 @@ fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
     .spacing(4)
     .align_y(Vertical::Center);
 
+    let (prev_tip, next_tip) = if multipage_pages {
+        (t!("keyact.prev_item"), t!("keyact.next_item"))
+    } else {
+        (t!("keyact.prev_file"), t!("keyact.next_file"))
+    };
+
     container(
         row![
-            compact_icon_btn(ui, IconName::ChevronLeft, 13.0, prev_msg),
+            ui_tooltip(
+                ui,
+                compact_icon_btn(ui, IconName::ChevronLeft, 13.0, prev_msg),
+                prev_tip,
+                TooltipPosition::Top,
+            ),
             Space::new().width(Length::Fill),
             center_counter,
             Space::new().width(Length::Fill),
-            compact_icon_btn(ui, IconName::ChevronRight, 13.0, next_msg),
+            ui_tooltip(
+                ui,
+                compact_icon_btn(ui, IconName::ChevronRight, 13.0, next_msg),
+                next_tip,
+                TooltipPosition::Top,
+            ),
         ]
         .align_y(Vertical::Center),
     )
@@ -467,10 +483,10 @@ fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
 pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let sidebar_bg = ui.palette.surface.to_iced();
     let tabs_bg = ui.palette.surface_sunken.to_iced();
-    let multipage = app.is_multipage_active();
+    let has_doc_tabs = app.sidebar_has_doc_tabs();
     let total_pages = app.total_pages();
 
-    let header_left: Element<'a, Message> = if multipage {
+    let header_left: Element<'a, Message> = if has_doc_tabs {
         container(
             row![
                 tab_chip(
@@ -510,7 +526,12 @@ pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         row![
             header_left,
             Space::new().width(Length::Fill),
-            compact_icon_btn(ui, IconName::Close, 12.0, Some(Message::ToggleFilmstrip)),
+            ui_tooltip(
+                ui,
+                compact_icon_btn(ui, IconName::Close, 12.0, Some(Message::ToggleFilmstrip)),
+                t!("tip.hide_sidebar"),
+                TooltipPosition::Bottom,
+            ),
         ]
         .align_y(Vertical::Center),
     )
@@ -530,7 +551,7 @@ pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         bottom: 8.0,
         left: 8.0,
     });
-    if multipage && app.filmstrip_tab == FilmstripTab::Pages {
+    if has_doc_tabs && app.filmstrip_tab == FilmstripTab::Pages {
         for page_idx in 0..total_pages {
             list = list.push(page_list_item(app, ui, page_idx));
         }
@@ -653,7 +674,12 @@ pub fn view_properties_panel<'a>(
                 .font(ui.tokens.fonts.semibold)
                 .color(ui.palette.text_primary.to_iced()),
             Space::new().width(Length::Fill),
-            compact_icon_btn(ui, IconName::Close, 13.0, Some(Message::ToggleProperties)),
+            ui_tooltip(
+                ui,
+                compact_icon_btn(ui, IconName::Close, 13.0, Some(Message::ToggleProperties)),
+                t!("tip.hide_props"),
+                TooltipPosition::Bottom,
+            ),
         ]
         .align_y(Vertical::Center),
     )

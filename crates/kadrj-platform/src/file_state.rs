@@ -6,6 +6,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use directories::ProjectDirs;
@@ -67,6 +69,7 @@ pub struct FileStateStore {
     path: PathBuf,
     entries: BTreeMap<String, FileViewState>,
     dirty: bool,
+    pending_save: Option<thread::JoinHandle<()>>,
 }
 
 fn current_unix_secs() -> u64 {
@@ -102,6 +105,41 @@ fn evict_lru(entries: &mut BTreeMap<String, FileViewState>, limit: usize) {
     }
 }
 
+fn write_file_states_atomic(
+    path: &Path,
+    entries: BTreeMap<String, FileViewState>,
+) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let payload = FileStateFile { entries };
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file_states.json");
+    let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = match path.parent() {
+        Some(parent) => parent.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    if let Err(err) = fs::write(&tmp_path, json) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 impl FileStateStore {
     #[must_use]
     pub fn default_path() -> PathBuf {
@@ -110,6 +148,28 @@ impl FileStateStore {
         } else {
             PathBuf::from("file_states.json")
         }
+    }
+
+    #[must_use]
+    pub fn empty_default() -> Self {
+        Self {
+            path: Self::default_path(),
+            entries: BTreeMap::new(),
+            dirty: false,
+            pending_save: None,
+        }
+    }
+
+    #[must_use]
+    pub fn spawn_load_default() -> mpsc::Receiver<Self> {
+        let (tx, rx) = mpsc::channel();
+        let path = Self::default_path();
+        let _ = thread::Builder::new()
+            .name("kadrj-file-states-load".to_string())
+            .spawn(move || {
+                let _ = tx.send(Self::load_from(path));
+            });
+        rx
     }
 
     #[must_use]
@@ -131,7 +191,15 @@ impl FileStateStore {
             path,
             entries,
             dirty: false,
+            pending_save: None,
         }
+    }
+
+    pub fn merge_loaded(&mut self, loaded: Self) {
+        for (key, val) in loaded.entries {
+            self.entries.entry(key).or_insert(val);
+        }
+        evict_lru(&mut self.entries, MAX_FILE_STATES);
     }
 
     #[must_use]
@@ -177,6 +245,40 @@ impl FileStateStore {
         self.save()
     }
 
+    fn wait_pending_save(&mut self) {
+        if let Some(handle) = self.pending_save.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn save_if_dirty_async(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let path = self.path.clone();
+        let entries = self.entries.clone();
+        let prev = self.pending_save.take();
+        self.dirty = false;
+        let spawned = thread::Builder::new()
+            .name("kadrj-file-states-save".to_string())
+            .spawn(move || {
+                if let Some(handle) = prev {
+                    let _ = handle.join();
+                }
+                let _ = write_file_states_atomic(&path, entries);
+            });
+        if let Ok(handle) = spawned {
+            self.pending_save = Some(handle);
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    pub fn flush_and_save(&mut self) -> io::Result<()> {
+        self.wait_pending_save();
+        self.save_if_dirty()
+    }
+
     pub fn save_if_dirty(&mut self) -> io::Result<()> {
         if !self.dirty {
             return Ok(());
@@ -185,37 +287,8 @@ impl FileStateStore {
     }
 
     pub fn save(&mut self) -> io::Result<()> {
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let payload = FileStateFile {
-            entries: self.entries.clone(),
-        };
-        let json = serde_json::to_string_pretty(&payload)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-        let file_name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("file_states.json");
-        let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-        let tmp_path = match self.path.parent() {
-            Some(parent) => parent.join(tmp_name),
-            None => PathBuf::from(tmp_name),
-        };
-
-        if let Err(err) = fs::write(&tmp_path, json) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+        self.wait_pending_save();
+        write_file_states_atomic(&self.path, self.entries.clone())?;
         self.dirty = false;
         Ok(())
     }
@@ -303,5 +376,45 @@ mod tests {
                 )))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn async_save_and_merge_preserve_newer_in_memory_entries() {
+        let path = temp_state_path("async_merge");
+        let mut disk_store = FileStateStore::load_from(path.clone());
+        let older_file = PathBuf::from("a.jpg");
+        let shared_file = PathBuf::from("b.jpg");
+        disk_store.upsert(
+            &older_file,
+            FileViewState {
+                page_index: 2,
+                ..FileViewState::default()
+            },
+        );
+        disk_store.upsert(
+            &shared_file,
+            FileViewState {
+                page_index: 1,
+                ..FileViewState::default()
+            },
+        );
+        disk_store.save_if_dirty_async();
+        disk_store.flush_and_save().unwrap();
+
+        let mut mem_store = FileStateStore::load_from(temp_state_path("mem_only"));
+        mem_store.upsert(
+            &shared_file,
+            FileViewState {
+                page_index: 7,
+                ..FileViewState::default()
+            },
+        );
+        mem_store.merge_loaded(FileStateStore::load_from(path.clone()));
+        assert_eq!(mem_store.get(&older_file).unwrap().page_index, 2);
+        assert_eq!(mem_store.get(&shared_file).unwrap().page_index, 7);
+
+        if let Some(dir) = path.parent() {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }

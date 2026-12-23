@@ -24,6 +24,7 @@ pub const DEFAULT_FIXED_WINDOW_WIDTH: u32 = 1024;
 pub const MIN_FIXED_WINDOW_HEIGHT: u32 = 240;
 pub const MAX_FIXED_WINDOW_HEIGHT: u32 = 4320;
 pub const DEFAULT_FIXED_WINDOW_HEIGHT: u32 = 680;
+pub const MAX_FLOATING_AUTOHIDE_SECS: u16 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -72,6 +73,15 @@ pub enum PdfViewMode {
     Continuous,
     Spread,
     ContinuousSpread,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfModeSwitcherStyle {
+    #[default]
+    DropdownHover,
+    DropdownClick,
+    Expanded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -140,6 +150,15 @@ pub enum SidebarDefaultTab {
     #[default]
     Pages,
     Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarDocAutoOpen {
+    Off,
+    #[default]
+    MultipageOnly,
+    AllDocuments,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -340,6 +359,8 @@ pub struct ViewerConfig {
     pub title_template: String,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub pdf_view_mode: PdfViewMode,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub pdf_mode_switcher_style: PdfModeSwitcherStyle,
     pub pdf_cover_separate: bool,
     pub slideshow_interval_secs: u16,
     pub slideshow_loop: bool,
@@ -389,6 +410,7 @@ impl Default for ViewerConfig {
             single_instance: false,
             title_template: DEFAULT_TITLE_TEMPLATE.to_string(),
             pdf_view_mode: PdfViewMode::Single,
+            pdf_mode_switcher_style: PdfModeSwitcherStyle::DropdownHover,
             pdf_cover_separate: true,
             slideshow_interval_secs: DEFAULT_SLIDESHOW_INTERVAL_SECS,
             slideshow_loop: true,
@@ -433,6 +455,8 @@ impl ViewerConfig {
 pub struct UiLayoutConfig {
     pub show_left_filmstrip: bool,
     pub auto_open_multipage_sidebar: bool,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub sidebar_doc_auto_open: SidebarDocAutoOpen,
     pub sidebar_width_px: u16,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub sidebar_thumb_size: FilmstripThumbSize,
@@ -457,6 +481,9 @@ pub struct UiLayoutConfig {
     pub floating_toolbar_orientation: FloatingBarOrientation,
     pub floating_toolbar_position: Option<(i32, i32)>,
     pub floating_toolbar_rel: Option<(u16, u16)>,
+    pub floating_toolbar_show_orient: bool,
+    pub floating_toolbar_show_settings: bool,
+    pub floating_toolbar_autohide_secs: u16,
     #[serde(deserialize_with = "deserialize_lenient_enum_map")]
     pub action_placements: BTreeMap<String, ActionPlacement>,
     pub action_order: Vec<String>,
@@ -469,6 +496,7 @@ impl Default for UiLayoutConfig {
         Self {
             show_left_filmstrip: false,
             auto_open_multipage_sidebar: true,
+            sidebar_doc_auto_open: SidebarDocAutoOpen::MultipageOnly,
             sidebar_width_px: DEFAULT_SIDEBAR_WIDTH_PX,
             sidebar_thumb_size: FilmstripThumbSize::Standard,
             sidebar_show_labels: true,
@@ -487,6 +515,9 @@ impl Default for UiLayoutConfig {
             floating_toolbar_orientation: FloatingBarOrientation::Horizontal,
             floating_toolbar_position: None,
             floating_toolbar_rel: None,
+            floating_toolbar_show_orient: true,
+            floating_toolbar_show_settings: false,
+            floating_toolbar_autohide_secs: 0,
             action_placements: BTreeMap::new(),
             action_order: Vec::new(),
             other: BTreeMap::new(),
@@ -497,6 +528,15 @@ impl Default for UiLayoutConfig {
 impl UiLayoutConfig {
     #[must_use]
     pub fn normalized(mut self) -> Self {
+        if !self.auto_open_multipage_sidebar
+            && self.sidebar_doc_auto_open == SidebarDocAutoOpen::MultipageOnly
+        {
+            self.sidebar_doc_auto_open = SidebarDocAutoOpen::Off;
+        }
+        self.auto_open_multipage_sidebar = self.sidebar_doc_auto_open != SidebarDocAutoOpen::Off;
+        self.floating_toolbar_autohide_secs = self
+            .floating_toolbar_autohide_secs
+            .min(MAX_FLOATING_AUTOHIDE_SECS);
         self.sidebar_width_px = self
             .sidebar_width_px
             .clamp(MIN_SIDEBAR_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX);
@@ -572,9 +612,10 @@ mod tests {
         ActionPlacement, BackdropMode, BottomBarBlockId, EdgeNavIconStyle, EdgeNavMode,
         FileNavBoundaryMode, FilmstripThumbSize, FullscreenClickNav, ImageDefaultZoom,
         KeymapConfig, KeymapPreset, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT,
-        MAX_FIXED_WINDOW_WIDTH, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
-        MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom,
-        PdfViewMode, SidebarDefaultTab, UiLayoutConfig, UiShadowLevel, ViewerConfig, WheelAction,
+        MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX,
+        MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH,
+        MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, SidebarDefaultTab,
+        SidebarDocAutoOpen, UiLayoutConfig, UiShadowLevel, ViewerConfig, WheelAction,
         WindowBehaviorMode,
     };
 
@@ -604,6 +645,10 @@ mod tests {
         assert_eq!(def.ctrl_wheel_pdf, WheelAction::Zoom);
         assert_eq!(def.backdrop, BackdropMode::Auto);
         assert_eq!(def.pdf_view_mode, PdfViewMode::Single);
+        assert_eq!(
+            def.pdf_mode_switcher_style,
+            PdfModeSwitcherStyle::DropdownHover
+        );
         assert!(def.pdf_cover_separate);
         assert!(def.taskbar_progress);
 
@@ -722,10 +767,23 @@ mod tests {
 
         let clamped_rel = UiLayoutConfig {
             floating_toolbar_rel: Some((1500, 500)),
+            floating_toolbar_autohide_secs: 999,
             ..UiLayoutConfig::default()
         }
         .normalized();
         assert_eq!(clamped_rel.floating_toolbar_rel, Some((1000, 500)));
+        assert_eq!(
+            clamped_rel.floating_toolbar_autohide_secs,
+            MAX_FLOATING_AUTOHIDE_SECS
+        );
+        assert!(clamped_rel.floating_toolbar_show_orient);
+        assert!(!clamped_rel.floating_toolbar_show_settings);
+
+        let legacy_off: UiLayoutConfig =
+            serde_json::from_str(r#"{"auto_open_multipage_sidebar": false}"#).unwrap();
+        let legacy_norm = legacy_off.normalized();
+        assert_eq!(legacy_norm.sidebar_doc_auto_open, SidebarDocAutoOpen::Off);
+        assert!(!legacy_norm.auto_open_multipage_sidebar);
     }
 
     #[test]

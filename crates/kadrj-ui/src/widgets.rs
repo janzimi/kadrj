@@ -19,7 +19,7 @@ use crate::tokens::UiTokens;
 pub use button::{ButtonTone, action_button, icon_button};
 pub use dropdown::{DropdownOption, dropdown};
 pub use hue_strip::{custom_accent_swatch, hue_strip};
-pub use overlays::{ToastTone, modal_dialog, toast_card};
+pub use overlays::{ToastTone, TooltipPosition, modal_dialog, toast_card, ui_tooltip};
 pub use segmented::{SegmentedOption, segmented_control};
 pub use slider::ui_slider;
 pub use split_button::split_button;

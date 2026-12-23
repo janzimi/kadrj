@@ -8,11 +8,14 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Row, Space, button, column, container, mouse_area, row, stack, text};
 use iced::{Background, Border, Color, Element, Length, Padding};
 use kadrj_platform::{Win32ChromeMetrics, always_on_top_supported};
-use kadrj_ui::{IconName, UiTheme, hairline_h, icon, toolbar_separator};
+use kadrj_ui::{
+    IconName, TooltipPosition, UiTheme, hairline_h, icon, toolbar_separator, ui_tooltip,
+};
 use kadrj_viewer::{ActionId, QatActionId, active_qat_actions};
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PopoverKind};
+use crate::overlays::qat_label;
 
 const TOP_BAR_HEIGHT: f32 = 36.0;
 const HAMBURGER_BTN_SIZE: f32 = 30.0;
@@ -20,6 +23,7 @@ const QAT_BTN_SIZE: f32 = 24.0;
 const QAT_DROP_WIDTH: f32 = 18.0;
 const PIN_BTN_WIDTH: f32 = 30.0;
 const WIN_CTRL_WIDTH: f32 = 46.0;
+const WIDE_CENTER_TITLE_MIN_W: f32 = 980.0;
 
 fn show_custom_window_controls(app: &KadrjApp) -> bool {
     #[cfg(windows)]
@@ -31,6 +35,10 @@ fn show_custom_window_controls(app: &KadrjApp) -> bool {
     {
         !app.config.viewer.linux_system_decorations
     }
+}
+
+fn keep_center_title_visible(app: &KadrjApp, ui: &UiTheme) -> bool {
+    !app.inline_menu_open || app.window_size.width >= ui.tokens.scaled(WIDE_CENTER_TITLE_MIN_W)
 }
 
 #[must_use]
@@ -287,10 +295,70 @@ fn accent_cycle_button<'a>(ui: &UiTheme) -> Element<'a, Message> {
     .into()
 }
 
+fn build_inline_menu_zone<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    hamburger_btn: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let file_btn = mouse_area(inline_menu_button(
+        ui,
+        t!("menu.file"),
+        app.active_popover == Some(PopoverKind::File),
+        Message::OpenTopSubmenu(PopoverKind::File),
+    ))
+    .on_enter(Message::TopMenuSubHover(Some(PopoverKind::File)));
+    let batch_btn = mouse_area(inline_menu_button(
+        ui,
+        t!("menu.batch"),
+        false,
+        Message::RunToolAction(kadrj_viewer::ToolActionId::BatchMode),
+    ))
+    .on_enter(Message::TopMenuSubHover(None));
+    let settings_btn = mouse_area(inline_menu_button(
+        ui,
+        t!("menu.settings"),
+        false,
+        Message::OpenSettings,
+    ))
+    .on_enter(Message::TopMenuSubHover(None));
+    let help_btn = mouse_area(inline_menu_button(
+        ui,
+        t!("menu.help"),
+        app.active_popover == Some(PopoverKind::Help),
+        Message::OpenTopSubmenu(PopoverKind::Help),
+    ))
+    .on_enter(Message::TopMenuSubHover(Some(PopoverKind::Help)));
+
+    let menu_box = container(
+        row![hamburger_btn, file_btn, batch_btn, settings_btn, help_btn]
+            .spacing(2)
+            .align_y(Vertical::Center),
+    )
+    .height(Length::Fill)
+    .align_y(Vertical::Center)
+    .padding(Padding {
+        top: 0.0,
+        right: 6.0,
+        bottom: 0.0,
+        left: 4.0,
+    });
+    let menu_hover = mouse_area(menu_box)
+        .on_enter(Message::TopMenuAreaHover(true))
+        .on_exit(Message::TopMenuAreaHover(false));
+    if keep_center_title_visible(app, ui) {
+        return container(menu_hover)
+            .width(Length::FillPortion(1))
+            .height(Length::Fill)
+            .align_x(Horizontal::Left)
+            .align_y(Vertical::Center)
+            .into();
+    }
+    menu_hover.into()
+}
+
 fn build_left_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let mut left = Row::new().spacing(2).align_y(Vertical::Center);
     let hamburger_sz = ui.tokens.scaled(HAMBURGER_BTN_SIZE);
-    left = left.push(bar_icon_button(
+    let hamburger_btn = bar_icon_button(
         ui,
         IconName::Menu,
         hamburger_sz,
@@ -298,52 +366,23 @@ fn build_left_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> 
         ui.tokens.scaled(18.0),
         app.inline_menu_open,
         Message::ToggleInlineMenu,
-    ));
+    );
 
     if app.inline_menu_open {
-        left = left
-            .push(inline_menu_button(
-                ui,
-                t!("menu.file"),
-                app.active_popover == Some(PopoverKind::File),
-                Message::OpenPopover(PopoverKind::File),
-            ))
-            .push(inline_menu_button(
-                ui,
-                t!("menu.batch"),
-                false,
-                Message::RunToolAction(kadrj_viewer::ToolActionId::BatchMode),
-            ))
-            .push(inline_menu_button(
-                ui,
-                t!("menu.settings"),
-                false,
-                Message::OpenSettings,
-            ))
-            .push(inline_menu_button(
-                ui,
-                t!("menu.help"),
-                app.active_popover == Some(PopoverKind::Help),
-                Message::OpenPopover(PopoverKind::Help),
-            ));
-
-        return container(left)
-            .height(Length::Fill)
-            .align_y(Vertical::Center)
-            .padding(Padding {
-                top: 0.0,
-                right: 6.0,
-                bottom: 0.0,
-                left: 4.0,
-            })
-            .into();
+        return build_inline_menu_zone(app, ui, hamburger_btn);
     }
 
+    let hamburger_tip = ui_tooltip(ui, hamburger_btn, t!("tip.menu"), TooltipPosition::Bottom);
+    let mut left = Row::new().spacing(2).align_y(Vertical::Center).push(
+        mouse_area(hamburger_tip)
+            .on_enter(Message::TopMenuTriggerHover(true))
+            .on_exit(Message::TopMenuTriggerHover(false)),
+    );
     let qat_sz = ui.tokens.scaled(QAT_BTN_SIZE);
     for qat in active_qat_actions(&app.config.ui_layout) {
         let active = (qat == QatActionId::Filmstrip && app.filmstrip_visible)
             || (qat == QatActionId::Properties && app.config.ui_layout.show_properties_panel);
-        left = left.push(bar_icon_button(
+        let btn = bar_icon_button(
             ui,
             qat_icon(qat),
             qat_sz,
@@ -351,18 +390,31 @@ fn build_left_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> 
             ui.tokens.scaled(14.0),
             active,
             qat_message(qat),
-        ));
+        );
+        left = left.push(ui_tooltip(ui, btn, qat_label(qat), TooltipPosition::Bottom));
     }
 
-    left = left.push(bar_icon_button(
+    let qat_drop_open = app.active_popover == Some(PopoverKind::Qat);
+    let qat_drop_btn = bar_icon_button(
         ui,
         IconName::ChevronDown,
         ui.tokens.scaled(QAT_DROP_WIDTH),
         ui.tokens.scaled(26.0),
         ui.tokens.scaled(10.0),
-        app.active_popover == Some(PopoverKind::Qat),
+        qat_drop_open,
         Message::OpenPopover(PopoverKind::Qat),
-    ));
+    );
+    let qat_drop = if qat_drop_open {
+        qat_drop_btn
+    } else {
+        ui_tooltip(
+            ui,
+            qat_drop_btn,
+            t!("tip.qat_configure"),
+            TooltipPosition::Bottom,
+        )
+    };
+    left = left.push(qat_drop);
 
     let tech = app.header_tech_info();
     if !tech.is_empty() && app.window_size.width >= 860.0 {
@@ -400,7 +452,12 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
     let mut has_quick = false;
 
     if layout.show_top_accent_cycle {
-        quick_row = quick_row.push(accent_cycle_button(ui));
+        quick_row = quick_row.push(ui_tooltip(
+            ui,
+            accent_cycle_button(ui),
+            t!("tip.cycle_accent"),
+            TooltipPosition::Bottom,
+        ));
         has_quick = true;
     }
     if layout.show_top_theme_toggle {
@@ -409,7 +466,7 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
         } else {
             IconName::Moon
         };
-        quick_row = quick_row.push(bar_icon_button(
+        let theme_btn = bar_icon_button(
             ui,
             theme_icon,
             ui.tokens.scaled(PIN_BTN_WIDTH),
@@ -417,11 +474,17 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
             ui.tokens.scaled(14.0),
             false,
             Message::CycleTheme,
+        );
+        quick_row = quick_row.push(ui_tooltip(
+            ui,
+            theme_btn,
+            t!("tip.cycle_theme"),
+            TooltipPosition::Bottom,
         ));
         has_quick = true;
     }
     if show_pin {
-        quick_row = quick_row.push(bar_icon_button(
+        let pin_btn = bar_icon_button(
             ui,
             IconName::Pin,
             ui.tokens.scaled(PIN_BTN_WIDTH),
@@ -429,6 +492,12 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
             ui.tokens.scaled(14.0),
             app.config.viewer.always_on_top,
             Message::ToggleAlwaysOnTop,
+        );
+        quick_row = quick_row.push(ui_tooltip(
+            ui,
+            pin_btn,
+            t!("tip.pin"),
+            TooltipPosition::Bottom,
         ));
         has_quick = true;
     }
@@ -446,13 +515,20 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
     }
 
     if show_custom_window_controls(app) {
+        let min_btn = win_control_button(
+            ui,
+            IconName::Minimize,
+            false,
+            false,
+            Message::WindowMinimize,
+        );
+        let close_btn = win_control_button(ui, IconName::Close, true, false, Message::WindowClose);
         right = right
-            .push(win_control_button(
+            .push(ui_tooltip(
                 ui,
-                IconName::Minimize,
-                false,
-                false,
-                Message::WindowMinimize,
+                min_btn,
+                t!("tip.win_minimize"),
+                TooltipPosition::Bottom,
             ))
             .push(win_control_button(
                 ui,
@@ -461,12 +537,11 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
                 app.win_max_hovered,
                 Message::WindowToggleMaximize,
             ))
-            .push(win_control_button(
+            .push(ui_tooltip(
                 ui,
-                IconName::Close,
-                true,
-                false,
-                Message::WindowClose,
+                close_btn,
+                t!("tip.win_close"),
+                TooltipPosition::Bottom,
             ));
     }
 
@@ -474,7 +549,7 @@ fn build_right_zone<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
         .height(Length::Fill)
         .align_x(Horizontal::Right)
         .align_y(Vertical::Center);
-    if !app.inline_menu_open {
+    if keep_center_title_visible(app, ui) {
         zone = zone.width(Length::FillPortion(1));
     }
     zone.into()
@@ -484,16 +559,7 @@ pub fn view_top_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
     let surface_bg = ui.palette.surface.to_iced();
     let bar_height = ui.tokens.scaled(TOP_BAR_HEIGHT);
 
-    let bar_row = if app.inline_menu_open {
-        row![
-            build_left_zone(app, ui),
-            Space::new().width(Length::Fill),
-            build_right_zone(app, ui),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fixed(bar_height))
-        .align_y(Vertical::Center)
-    } else {
+    let bar_row = if keep_center_title_visible(app, ui) {
         let filename = app
             .active_path
             .as_deref()
@@ -516,6 +582,15 @@ pub fn view_top_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
         row![
             build_left_zone(app, ui),
             center_title,
+            build_right_zone(app, ui),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(bar_height))
+        .align_y(Vertical::Center)
+    } else {
+        row![
+            build_left_zone(app, ui),
+            Space::new().width(Length::Fill),
             build_right_zone(app, ui),
         ]
         .width(Length::Fill)

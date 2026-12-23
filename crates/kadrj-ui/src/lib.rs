@@ -18,11 +18,11 @@ pub use tokens::{
     clamp_scale_percent,
 };
 pub use widgets::{
-    ButtonTone, DropdownOption, SegmentedOption, ThemePreviewMode, ToastTone, UiTheme,
-    action_button, card, custom_accent_swatch, divider, dropdown, hairline_h, hairline_v,
+    ButtonTone, DropdownOption, SegmentedOption, ThemePreviewMode, ToastTone, TooltipPosition,
+    UiTheme, action_button, card, custom_accent_swatch, divider, dropdown, hairline_h, hairline_v,
     hue_strip, icon_button, modal_dialog, nav_item, numeric_stepper, section_card,
     segmented_control, setting_row, setting_row_item, settings_group, split_button, text_field,
-    theme_preview_card, toast_card, toggle_switch, toolbar_separator, ui_slider,
+    theme_preview_card, toast_card, toggle_switch, toolbar_separator, ui_slider, ui_tooltip,
 };
 
 pub const CRATE_NAME: &str = "kadrj-ui";

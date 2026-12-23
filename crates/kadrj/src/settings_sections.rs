@@ -9,8 +9,9 @@ use kadrj_platform::{
     EdgeNavIconStyle, EdgeNavMode, FallbackSortField, FileNavBoundaryMode, FilmstripThumbSize,
     FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KadrjConfig, KeymapPreset,
     LanguageMode, MAX_EDGE_NAV_SIZE_PX, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
-    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfViewMode, SidebarDefaultTab, ThemePreference,
-    UiShadowLevel, WheelAction, WindowBehaviorMode, always_on_top_supported,
+    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, SidebarDefaultTab,
+    SidebarDocAutoOpen, ThemePreference, UiShadowLevel, WheelAction, WindowBehaviorMode,
+    always_on_top_supported,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, DropdownOption, IconName, SegmentedOption, Srgb,
@@ -1349,6 +1350,20 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         DropdownOption::new(PdfViewMode::Spread, t!("pdf.spread")),
         DropdownOption::new(PdfViewMode::ContinuousSpread, t!("pdf.continuous_spread")),
     ];
+    let switcher_opts = vec![
+        DropdownOption::new(
+            PdfModeSwitcherStyle::DropdownHover,
+            t!("settings.pdf_switcher_hover"),
+        ),
+        DropdownOption::new(
+            PdfModeSwitcherStyle::DropdownClick,
+            t!("settings.pdf_switcher_click"),
+        ),
+        DropdownOption::new(
+            PdfModeSwitcherStyle::Expanded,
+            t!("settings.pdf_switcher_expanded"),
+        ),
+    ];
 
     let header_group = settings_group(
         ui,
@@ -1375,6 +1390,20 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
                     Some(&app.config.viewer.pdf_view_mode),
                     Length::Fixed(ui.tokens.scaled(220.0)),
                     Message::SetPdfViewMode,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::LayoutOrientation),
+                t!("settings.pdf_mode_switcher"),
+                Some(t!("settings.pdf_mode_switcher_desc").into_owned()),
+                app.config.viewer.pdf_mode_switcher_style != def.viewer.pdf_mode_switcher_style,
+                dropdown(
+                    ui,
+                    switcher_opts,
+                    Some(&app.config.viewer.pdf_mode_switcher_style),
+                    Length::Fixed(ui.tokens.scaled(220.0)),
+                    Message::SetPdfModeSwitcherStyle,
                 ),
             ),
             setting_row_item(
@@ -1415,6 +1444,17 @@ fn view_sidebar_behavior_group<'a>(
         SegmentedOption::new(SidebarDefaultTab::Pages, t!("settings.sidebar_tab_pages")),
         SegmentedOption::new(SidebarDefaultTab::Files, t!("settings.sidebar_tab_files")),
     ];
+    let doc_auto_opts = vec![
+        DropdownOption::new(SidebarDocAutoOpen::Off, t!("settings.sidebar_doc_off")),
+        DropdownOption::new(
+            SidebarDocAutoOpen::MultipageOnly,
+            t!("settings.sidebar_doc_multipage"),
+        ),
+        DropdownOption::new(
+            SidebarDocAutoOpen::AllDocuments,
+            t!("settings.sidebar_doc_all"),
+        ),
+    ];
 
     settings_group(
         ui,
@@ -1435,13 +1475,15 @@ fn view_sidebar_behavior_group<'a>(
             setting_row_item(
                 ui,
                 Some(IconName::FilePdf),
-                t!("settings.sidebar_multipage_auto"),
-                Some(t!("settings.sidebar_multipage_auto_desc").into_owned()),
-                layout.auto_open_multipage_sidebar != def.ui_layout.auto_open_multipage_sidebar,
-                toggle_switch(
+                t!("settings.sidebar_doc_auto"),
+                Some(t!("settings.sidebar_doc_auto_desc").into_owned()),
+                layout.sidebar_doc_auto_open != def.ui_layout.sidebar_doc_auto_open,
+                dropdown(
                     ui,
-                    layout.auto_open_multipage_sidebar,
-                    Some(Message::ToggleAutoOpenMultipageSidebar),
+                    doc_auto_opts,
+                    Some(&layout.sidebar_doc_auto_open),
+                    Length::Fixed(ui.tokens.scaled(260.0)),
+                    Message::SetSidebarDocAutoOpen,
                 ),
             ),
             setting_row_item(
@@ -1655,9 +1697,11 @@ fn view_action_matrix_row<'a>(
         .into()
 }
 
-#[must_use]
-pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let def = KadrjConfig::default();
+fn view_floating_toolbar_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
     let layout = &app.config.ui_layout;
     let orient_opts = [
         SegmentedOption::new(
@@ -1668,6 +1712,14 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
             FloatingBarOrientation::Vertical,
             t!("settings.orient_vertical"),
         ),
+    ];
+    let autohide_opts = vec![
+        DropdownOption::new(0u16, t!("settings.autohide_off")),
+        DropdownOption::new(2u16, t!("settings.autohide_2s")),
+        DropdownOption::new(3u16, t!("settings.autohide_3s")),
+        DropdownOption::new(5u16, t!("settings.autohide_5s")),
+        DropdownOption::new(10u16, t!("settings.autohide_10s")),
+        DropdownOption::new(15u16, t!("settings.autohide_15s")),
     ];
 
     let pos_desc = match layout.floating_toolbar_rel {
@@ -1681,7 +1733,7 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
         }
         None => t!("settings.floating_pos_default").into_owned(),
     };
-    let floating_group = settings_group(
+    settings_group(
         ui,
         Some(t!("settings.group_floating").into_owned()),
         vec![
@@ -1712,6 +1764,46 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
             ),
             setting_row_item(
                 ui,
+                None,
+                t!("settings.floating_show_orient"),
+                Some(t!("settings.floating_show_orient_desc").into_owned()),
+                layout.floating_toolbar_show_orient != def.ui_layout.floating_toolbar_show_orient,
+                toggle_switch(
+                    ui,
+                    layout.floating_toolbar_show_orient,
+                    Some(Message::ToggleFloatingShowOrient),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Settings),
+                t!("settings.floating_show_settings"),
+                Some(t!("settings.floating_show_settings_desc").into_owned()),
+                layout.floating_toolbar_show_settings
+                    != def.ui_layout.floating_toolbar_show_settings,
+                toggle_switch(
+                    ui,
+                    layout.floating_toolbar_show_settings,
+                    Some(Message::ToggleFloatingShowSettings),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Moon),
+                t!("settings.floating_autohide"),
+                Some(t!("settings.floating_autohide_desc").into_owned()),
+                layout.floating_toolbar_autohide_secs
+                    != def.ui_layout.floating_toolbar_autohide_secs,
+                dropdown(
+                    ui,
+                    autohide_opts,
+                    Some(&layout.floating_toolbar_autohide_secs),
+                    Length::Fixed(ui.tokens.scaled(190.0)),
+                    Message::SetFloatingAutohideSecs,
+                ),
+            ),
+            setting_row_item(
+                ui,
                 Some(IconName::Refresh),
                 t!("settings.floating_pos"),
                 Some(pos_desc),
@@ -1727,7 +1819,13 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
                 ),
             ),
         ],
-    );
+    )
+}
+
+#[must_use]
+pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let def = KadrjConfig::default();
+    let layout = &app.config.ui_layout;
 
     let rows: Vec<Element<'a, Message>> = ordered_tool_actions(layout)
         .into_iter()
@@ -1742,7 +1840,7 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
 
     column![
         view_page_header(app, ui),
-        floating_group,
+        view_floating_toolbar_group(app, &def, ui),
         text(t!("matrix.drag_hint").into_owned())
             .size(ui.tokens.text.caption)
             .color(ui.palette.text_muted.to_iced()),

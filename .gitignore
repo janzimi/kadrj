@@ -28,3 +28,4 @@ Desktop.ini
 *.orig
 _context_bundle*.txt
 repomix-output.*
+_local/

@@ -59,10 +59,11 @@ pub use viewer_config::{
     DEFAULT_SLIDESHOW_INTERVAL_SECS, DEFAULT_TITLE_TEMPLATE, EdgeNavIconStyle, EdgeNavMode,
     FallbackSortField, FileNavBoundaryMode, FilmstripThumbSize, FloatingBarOrientation,
     FullscreenClickNav, ImageDefaultZoom, KeymapConfig, KeymapPreset, MAX_BINDINGS_PER_ACTION,
-    MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH, MAX_SIDEBAR_WIDTH_PX,
-    MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX,
-    PdfDefaultZoom, PdfViewMode, SidebarDefaultTab, UiLayoutConfig, UiShadowLevel, ViewerConfig,
-    WheelAction, WindowBehaviorMode,
+    MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH,
+    MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
+    MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom,
+    PdfModeSwitcherStyle, PdfViewMode, SidebarDefaultTab, SidebarDocAutoOpen, UiLayoutConfig,
+    UiShadowLevel, ViewerConfig, WheelAction, WindowBehaviorMode,
 };
 pub use win_chrome::{ChromeHitZone, Win32Chrome, Win32ChromeMetrics};
 pub use window_place::{

@@ -2,20 +2,34 @@
 //! and fullscreen floating slideshow capsule with auto-hide and progress bar.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Row, Space, button, column, container, row, stack, text, tooltip};
+use iced::widget::{Row, Space, button, column, container, mouse_area, row, stack, text};
 use iced::{Background, Border, Color, Element, Length, Padding};
 use kadrj_platform::{
-    ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle, PdfViewMode,
+    ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle, PdfModeSwitcherStyle,
+    PdfViewMode,
 };
-use kadrj_ui::{ButtonTone, IconName, UiTheme, action_button, hairline_h, icon, toolbar_separator};
+use kadrj_ui::{
+    ButtonTone, IconName, TooltipPosition, UiTheme, action_button, hairline_h, icon,
+    toolbar_separator, ui_tooltip,
+};
 use kadrj_viewer::{
     ActionId, SEPARATOR_ITEM, ToolActionId, actions_in_placement, resolved_block_items,
 };
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PopoverKind};
-use crate::overlays::{PanelShadowKind, ui_panel_shadow};
+use crate::overlays::{PanelShadowKind, tool_label, ui_panel_shadow};
 use crate::viewer_canvas::backdrop_colors;
+
+#[must_use]
+pub const fn pdf_mode_icon(mode: PdfViewMode) -> IconName {
+    match mode {
+        PdfViewMode::Single => IconName::PdfSingle,
+        PdfViewMode::Continuous => IconName::PdfContinuous,
+        PdfViewMode::Spread => IconName::PdfSpread,
+        PdfViewMode::ContinuousSpread => IconName::PdfSpreadContinuous,
+    }
+}
 
 #[must_use]
 pub const fn tool_icon(tool: ToolActionId) -> IconName {
@@ -234,37 +248,21 @@ fn backdrop_swatch<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> 
         }
     });
 
-    let tip_bg = ui.palette.overlay_surface.to_iced();
-    let tip_border = ui.palette.overlay_border.to_iced();
-    let tip_text = ui.palette.overlay_text.to_iced();
-    tooltip(
+    ui_tooltip(
+        ui,
         btn,
-        container(
-            text(backdrop_label(app.config.viewer.backdrop))
-                .size(ui.tokens.text.micro)
-                .color(tip_text),
-        )
-        .padding(Padding::from([4.0, 8.0]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(tip_bg)),
-            border: Border {
-                color: tip_border,
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..container::Style::default()
-        }),
-        tooltip::Position::Top,
+        backdrop_label(app.config.viewer.backdrop),
+        TooltipPosition::Top,
     )
-    .gap(6.0)
-    .into()
 }
 
 fn build_zoom_controls<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let pct = app
         .fitter
         .zoom_percent(app.viewport_size, app.active_reserved_space());
-    let has_content = app.active_handle.is_some() || app.pdf_info.is_some();
+    let has_content = app.active_handle.is_some()
+        || app.pdf_info.is_some()
+        || app.frame_state.stale_visual.is_some();
 
     let zoom_label = row![
         icon(
@@ -311,68 +309,156 @@ fn build_zoom_controls<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
             ..button::Style::default()
         }
     });
+    if app.active_popover == Some(PopoverKind::Zoom) {
+        zoom_pill.into()
+    } else {
+        ui_tooltip(ui, zoom_pill, t!("tip.zoom_menu"), TooltipPosition::Top)
+    }
+}
 
-    row![
-        bar_btn(
-            ui,
-            IconName::Minus,
-            false,
-            false,
-            false,
-            has_content.then_some(Message::TriggerAction(ActionId::ZoomOut)),
+fn build_pdf_mode_dropdown_button<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let open = app.active_popover == Some(PopoverKind::PdfModes);
+    let accent_fg = ui.palette.accent_fg.to_iced();
+    let accent_border = ui.palette.accent_border.to_iced();
+    let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
+    let pill_bg = ui.palette.surface_sunken.to_iced();
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let border_col = ui.palette.border.to_iced();
+    let border_hover = ui.palette.border_strong.to_iced();
+    let fg = if open {
+        accent_fg
+    } else {
+        ui.palette.text_secondary.to_iced()
+    };
+    let radius = ui.tokens.radius.sm;
+
+    let label = row![
+        icon(
+            pdf_mode_icon(app.config.viewer.pdf_view_mode),
+            ui.tokens.scaled(15.0),
+            fg,
         ),
-        zoom_pill,
-        bar_btn(
-            ui,
-            IconName::Plus,
-            false,
-            false,
-            false,
-            has_content.then_some(Message::TriggerAction(ActionId::ZoomIn)),
+        icon(
+            IconName::ChevronDown,
+            ui.tokens.scaled(10.0),
+            if open {
+                accent_fg
+            } else {
+                ui.palette.text_muted.to_iced()
+            },
         ),
     ]
-    .spacing(2)
-    .align_y(Vertical::Center)
-    .into()
+    .spacing(4)
+    .align_y(Vertical::Center);
+
+    let btn = button(
+        container(label)
+            .height(Length::Fixed(ui.tokens.scaled(28.0)))
+            .padding(Padding::from([0.0, 7.0]))
+            .align_y(Vertical::Center),
+    )
+    .padding(0)
+    .on_press(Message::TogglePdfModesPopover)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if open {
+                accent_soft
+            } else if hovered {
+                hover_bg
+            } else {
+                pill_bg
+            })),
+            border: Border {
+                color: if open {
+                    accent_border
+                } else if hovered {
+                    border_hover
+                } else {
+                    border_col
+                },
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    });
+
+    let content: Element<'a, Message> = if open {
+        btn.into()
+    } else {
+        ui_tooltip(ui, btn, t!("tip.pdf_layout"), TooltipPosition::Top)
+    };
+    mouse_area(content)
+        .on_enter(Message::PdfSwitcherHover(true))
+        .on_exit(Message::PdfSwitcherHover(false))
+        .into()
 }
 
 fn build_backdrop_or_pdf_modes<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     if app.is_pdf_active() {
+        let use_expanded = app.config.viewer.pdf_mode_switcher_style
+            == PdfModeSwitcherStyle::Expanded
+            && (app.config.ui_layout.bottom_bar_style == BottomBarStyle::Docked
+                || app.edit_ui_mode);
+        if !use_expanded {
+            return build_pdf_mode_dropdown_button(app, ui);
+        }
         let mode = app.config.viewer.pdf_view_mode;
         let grp_bg = ui.palette.surface_sunken.to_iced();
         let grp_border = ui.palette.border.to_iced();
         let grp = row![
-            bar_btn(
+            ui_tooltip(
                 ui,
-                IconName::PdfSingle,
-                mode == PdfViewMode::Single,
-                false,
-                true,
-                Some(Message::SetPdfViewMode(PdfViewMode::Single)),
+                bar_btn(
+                    ui,
+                    IconName::PdfSingle,
+                    mode == PdfViewMode::Single,
+                    false,
+                    true,
+                    Some(Message::SetPdfViewMode(PdfViewMode::Single)),
+                ),
+                t!("pdf.single"),
+                TooltipPosition::Top,
             ),
-            bar_btn(
+            ui_tooltip(
                 ui,
-                IconName::PdfContinuous,
-                mode == PdfViewMode::Continuous,
-                false,
-                true,
-                Some(Message::SetPdfViewMode(PdfViewMode::Continuous)),
+                bar_btn(
+                    ui,
+                    IconName::PdfContinuous,
+                    mode == PdfViewMode::Continuous,
+                    false,
+                    true,
+                    Some(Message::SetPdfViewMode(PdfViewMode::Continuous)),
+                ),
+                t!("pdf.continuous"),
+                TooltipPosition::Top,
             ),
-            bar_btn(
+            ui_tooltip(
                 ui,
-                IconName::PdfSpread,
-                mode == PdfViewMode::Spread,
-                false,
-                true,
-                Some(Message::SetPdfViewMode(PdfViewMode::Spread)),
+                bar_btn(
+                    ui,
+                    IconName::PdfSpread,
+                    mode == PdfViewMode::Spread,
+                    false,
+                    true,
+                    Some(Message::SetPdfViewMode(PdfViewMode::Spread)),
+                ),
+                t!("pdf.spread"),
+                TooltipPosition::Top,
             ),
-            bar_btn(
+            ui_tooltip(
                 ui,
-                IconName::PdfSpreadContinuous,
-                mode == PdfViewMode::ContinuousSpread,
-                false,
-                true,
-                Some(Message::SetPdfViewMode(PdfViewMode::ContinuousSpread)),
+                bar_btn(
+                    ui,
+                    IconName::PdfSpreadContinuous,
+                    mode == PdfViewMode::ContinuousSpread,
+                    false,
+                    true,
+                    Some(Message::SetPdfViewMode(PdfViewMode::ContinuousSpread)),
+                ),
+                t!("pdf.continuous_spread"),
+                TooltipPosition::Top,
             ),
         ]
         .spacing(2)
@@ -484,29 +570,44 @@ fn build_nav_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     );
 
     let inner = row![
-        nav_pill_segment(
+        ui_tooltip(
             ui,
-            IconName::ChevronLeft,
-            46.0,
-            false,
-            can_prev.then_some(Message::TriggerAction(ActionId::PrevItem)),
+            nav_pill_segment(
+                ui,
+                IconName::ChevronLeft,
+                46.0,
+                false,
+                can_prev.then_some(Message::TriggerAction(ActionId::PrevItem)),
+            ),
+            t!("keyact.prev_item"),
+            TooltipPosition::Top,
         ),
         v_sep(),
-        container(nav_pill_segment(
+        container(ui_tooltip(
             ui,
-            IconName::Fullscreen,
-            50.0,
-            true,
-            Some(Message::ToggleFullscreen),
+            nav_pill_segment(
+                ui,
+                IconName::Fullscreen,
+                50.0,
+                true,
+                Some(Message::ToggleFullscreen),
+            ),
+            t!("file.fullscreen"),
+            TooltipPosition::Top,
         ))
         .padding(Padding::from([0.0, 2.0])),
         v_sep(),
-        nav_pill_segment(
+        ui_tooltip(
             ui,
-            IconName::ChevronRight,
-            46.0,
-            false,
-            can_next.then_some(Message::TriggerAction(ActionId::NextItem)),
+            nav_pill_segment(
+                ui,
+                IconName::ChevronRight,
+                46.0,
+                false,
+                can_next.then_some(Message::TriggerAction(ActionId::NextItem)),
+            ),
+            t!("keyact.next_item"),
+            TooltipPosition::Top,
         ),
     ]
     .align_y(Vertical::Center);
@@ -535,14 +636,15 @@ fn build_right_actions<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
         let active = tool == ToolActionId::Properties && app.config.ui_layout.show_properties_panel;
         let danger = tool == ToolActionId::DeleteToTrash;
         let enabled = app.active_path.is_some() || tool == ToolActionId::Properties;
-        row_el = row_el.push(bar_btn(
+        let btn = bar_btn(
             ui,
             tool_icon(tool),
             active,
             danger,
             false,
             enabled.then_some(Message::RunToolAction(tool)),
-        ));
+        );
+        row_el = row_el.push(ui_tooltip(ui, btn, tool_label(tool), TooltipPosition::Top));
     }
     row_el.into()
 }
@@ -552,14 +654,22 @@ fn render_block_item<'a>(app: &'a KadrjApp, ui: &UiTheme, item: &str) -> Element
         "zoom_controls" => build_zoom_controls(app, ui),
         "backdrop_or_pdf_modes" => build_backdrop_or_pdf_modes(app, ui),
         "right_actions" => build_right_actions(app, ui),
-        "more_menu" => bar_btn(
-            ui,
-            IconName::MoreHorizontal,
-            app.active_popover == Some(PopoverKind::More),
-            false,
-            false,
-            Some(Message::OpenPopover(PopoverKind::More)),
-        ),
+        "more_menu" => {
+            let more_open = app.active_popover == Some(PopoverKind::More);
+            let btn = bar_btn(
+                ui,
+                IconName::MoreHorizontal,
+                more_open,
+                false,
+                false,
+                Some(Message::OpenPopover(PopoverKind::More)),
+            );
+            if more_open {
+                btn
+            } else {
+                ui_tooltip(ui, btn, t!("tip.more_actions"), TooltipPosition::Top)
+            }
+        }
         _ => toolbar_separator(ui, ui.tokens.scaled(18.0)),
     }
 }
@@ -811,12 +921,23 @@ pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
     let can_next = app.can_step_item(1);
     let interval_secs = app.config.viewer.slideshow_interval_secs;
 
-    let interval_btn = mini_chip_button(
+    let interval_open = app.active_popover == Some(PopoverKind::SlideshowInterval);
+    let raw_interval_btn = mini_chip_button(
         ui,
         format!("{interval_secs}s ▾"),
-        app.active_popover == Some(PopoverKind::SlideshowInterval),
+        interval_open,
         Message::OpenPopover(PopoverKind::SlideshowInterval),
     );
+    let interval_btn = if interval_open {
+        raw_interval_btn
+    } else {
+        ui_tooltip(
+            ui,
+            raw_interval_btn,
+            t!("fs.interval"),
+            TooltipPosition::Top,
+        )
+    };
     let counter_text = if app.is_multipage_active() {
         format!(
             "{} {} / {}",
@@ -831,22 +952,32 @@ pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
 
     let controls = container(
         row![
-            bar_btn(
+            ui_tooltip(
                 ui,
-                IconName::ChevronLeft,
-                false,
-                false,
-                false,
-                can_prev.then_some(Message::TriggerAction(ActionId::PrevItem)),
+                bar_btn(
+                    ui,
+                    IconName::ChevronLeft,
+                    false,
+                    false,
+                    false,
+                    can_prev.then_some(Message::TriggerAction(ActionId::PrevItem)),
+                ),
+                t!("keyact.prev_item"),
+                TooltipPosition::Top,
             ),
             view_fs_play_button(ui, app.slideshow_playing),
-            bar_btn(
+            ui_tooltip(
                 ui,
-                IconName::ChevronRight,
-                false,
-                false,
-                false,
-                can_next.then_some(Message::TriggerAction(ActionId::NextItem)),
+                bar_btn(
+                    ui,
+                    IconName::ChevronRight,
+                    false,
+                    false,
+                    false,
+                    can_next.then_some(Message::TriggerAction(ActionId::NextItem)),
+                ),
+                t!("keyact.next_item"),
+                TooltipPosition::Top,
             ),
             toolbar_separator(ui, ui.tokens.scaled(18.0)),
             interval_btn,
@@ -855,13 +986,18 @@ pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
                 .font(ui.tokens.fonts.mono)
                 .color(ui.palette.overlay_text_muted.to_iced()),
             toolbar_separator(ui, ui.tokens.scaled(18.0)),
-            bar_btn(
+            ui_tooltip(
                 ui,
-                IconName::FullscreenExit,
-                false,
-                false,
-                false,
-                Some(Message::ToggleFullscreen),
+                bar_btn(
+                    ui,
+                    IconName::FullscreenExit,
+                    false,
+                    false,
+                    false,
+                    Some(Message::ToggleFullscreen),
+                ),
+                t!("fs.exit"),
+                TooltipPosition::Top,
             ),
         ]
         .spacing(4)

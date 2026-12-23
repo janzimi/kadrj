@@ -18,11 +18,12 @@ use std::sync::Mutex;
 
 use iced::{Point, Size, window};
 use kadrj_platform::{
-    ConfigStore, DisplayBackend, KadrjConfig, MonitorWorkArea, STARTUP_WAIT, StartupConfigLoader,
-    WindowBehaviorMode, detect_display_backend, query_monitors, restore_window_placement,
+    ConfigStore, DisplayBackend, FileStateStore, KadrjConfig, MonitorWorkArea, STARTUP_WAIT,
+    StartupConfigLoader, WindowBehaviorMode, detect_display_backend, query_monitors,
+    restore_window_placement,
 };
 
-use crate::app::KadrjApp;
+use crate::app::{AppBoot, KadrjApp};
 
 rust_i18n::i18n!("locales", fallback = "en");
 
@@ -67,6 +68,7 @@ fn main() -> iced::Result {
     let cli_target = parse_cli_target();
 
     let mut loader = StartupConfigLoader::spawn();
+    let states_rx = FileStateStore::spawn_load_default();
     let (config, store, pending_loader) = if let Some(report) = loader.wait_for(STARTUP_WAIT) {
         let disk_config = report.config.clone();
         let store = ConfigStore::open(disk_config.clone());
@@ -95,23 +97,24 @@ fn main() -> iced::Result {
         ..window::Settings::default()
     };
 
-    let boot_bundle = Mutex::new(Some((
+    let boot_bundle = Mutex::new(Some(AppBoot {
         config,
         store,
         pending_loader,
+        states_rx,
         initial_size,
         initial_maximized,
         cli_target,
-    )));
+    }));
 
     iced::application(
         move || {
-            let (cfg, st, pending, sz, max, cli) = boot_bundle
+            let boot = boot_bundle
                 .lock()
                 .expect("boot mutex poisoned")
                 .take()
                 .expect("application boot closure runs once");
-            KadrjApp::boot(cfg, st, pending, sz, max, cli)
+            KadrjApp::boot(boot)
         },
         KadrjApp::update,
         KadrjApp::view,
