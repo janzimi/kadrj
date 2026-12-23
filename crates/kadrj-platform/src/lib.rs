@@ -50,10 +50,12 @@ pub use taskbar::{
 };
 pub use trash_ops::{TrashError, move_to_trash};
 pub use viewer_config::{
-    ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle,
-    DEFAULT_SLIDESHOW_INTERVAL_SECS, DEFAULT_TITLE_TEMPLATE, FallbackSortField,
-    FloatingBarOrientation, KeymapConfig, KeymapPreset, MAX_BINDINGS_PER_ACTION, PdfViewMode,
-    UiLayoutConfig, ViewerConfig, WheelAction,
+    ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle, DEFAULT_EDGE_NAV_SIZE_PX,
+    DEFAULT_SIDEBAR_WIDTH_PX, DEFAULT_SLIDESHOW_INTERVAL_SECS, DEFAULT_TITLE_TEMPLATE,
+    EdgeNavIconStyle, EdgeNavMode, FallbackSortField, FilmstripThumbSize, FloatingBarOrientation,
+    FullscreenClickNav, KeymapConfig, KeymapPreset, MAX_BINDINGS_PER_ACTION, MAX_EDGE_NAV_SIZE_PX,
+    MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_SIDEBAR_WIDTH_PX, PdfViewMode,
+    SidebarDefaultTab, UiLayoutConfig, ViewerConfig, WheelAction,
 };
 pub use win_chrome::{ChromeHitZone, Win32Chrome, Win32ChromeMetrics};
 pub use window_place::{

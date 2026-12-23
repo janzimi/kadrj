@@ -23,9 +23,11 @@ use kadrj_pdf::{
 };
 use kadrj_platform::{
     ActionPlacement, BackdropMode, BottomBarStyle, ClipboardRgba, ConfigStore,
-    DEFAULT_TITLE_TEMPLATE, DarkVariant, DisplayBackend, FallbackSortField, FileManagerSort,
-    FloatingBarOrientation, KadrjConfig, KeymapConfig, KeymapPreset, LanguageMode, PdfViewMode,
-    PhysicalRect, StartupConfigLoader, SystemPrefs, SystemTheme, TaskbarProgress, TaskbarState,
+    DEFAULT_TITLE_TEMPLATE, DarkVariant, DisplayBackend, EdgeNavIconStyle, EdgeNavMode,
+    FallbackSortField, FileManagerSort, FilmstripThumbSize, FloatingBarOrientation,
+    FullscreenClickNav, KadrjConfig, KeymapConfig, KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX,
+    MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_SIDEBAR_WIDTH_PX, PdfViewMode, PhysicalRect,
+    SidebarDefaultTab, StartupConfigLoader, SystemPrefs, SystemTheme, TaskbarProgress, TaskbarState,
     ThemePreference, WheelAction, Win32Chrome, always_on_top_supported, capture_window_placement,
     copy_rgba_image, copy_text, detect_display_backend, detect_preloader_budget_bytes,
     detect_system_prefs, folder_position_state, move_to_trash, open_allowed_url, open_local_path,
@@ -39,17 +41,17 @@ use kadrj_ui::{
 use kadrj_viewer::{
     ActionId, Binding, CatalogSort, DEFAULT_SVG_MAX_RENDER_SIDE, DEFAULT_ZOOM_STEP, DecodedMedia,
     FolderCatalog, FolderWatcher, ImageFitter, InputMode, Keymap, MediaKind, MediaProperties,
-    MouseInput, PhysicalKey, PreloadOutcome, Preloader, QatActionId, ReservedSpace, RgbaFrame,
-    SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId, ViewportSize, WatchEvent,
-    classify_path, decode_image_path, format_label_from_path, format_title, read_properties,
-    reorder_tool_action, reset_bottom_bar_layout, set_action_placement, toggle_qat_action,
-    toggle_token,
+    MouseButton, MouseInput, PhysicalKey, PreloadOutcome, Preloader, QatActionId, ReservedSpace,
+    RgbaFrame, SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId, ViewportSize,
+    WatchEvent, classify_path, decode_image_path, format_label_from_path, format_title,
+    read_properties, reorder_tool_action, reset_bottom_bar_layout, set_action_placement,
+    toggle_qat_action, toggle_token,
 };
 use rust_i18n::t;
 
 use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_capsule};
 use crate::input::{map_modifiers, map_physical_key};
-use crate::overlays::{view_active_popover, view_floating_toolbar};
+use crate::overlays::{view_active_popover, view_edge_nav_buttons, view_floating_toolbar};
 use crate::settings_sections::parse_hex_accent;
 use crate::settings_view::{
     SettingsTab, reset_tab_defaults, view_reset_all_confirm_dialog, view_settings_overlay,
@@ -60,8 +62,8 @@ use crate::sidebars::{
 use crate::thumb_worker::{FileThumbWorker, MAX_FILE_THUMB_SIDE, downscale_rgba};
 use crate::top_bar::{top_bar_chrome_metrics, view_top_bar};
 use crate::viewer_canvas::{
-    CanvasContent, CanvasEvent, PDF_VIEWPORT_PADDING, PdfDrawData, ViewTransform, ViewerCanvas,
-    pdf_layout_origin, transform_rgba_frame,
+    CanvasContent, CanvasEvent, EdgeHoverZone, PDF_VIEWPORT_PADDING, PdfDrawData, ViewTransform,
+    ViewerCanvas, pdf_layout_origin, transform_rgba_frame,
 };
 
 const POLL_TICK_MS: u64 = 16;
@@ -180,10 +182,23 @@ pub enum Message {
     ToggleTitleToken(TitleToken),
     SetTitleTemplate(String),
     ResetTitleTemplate,
+    ToggleShowLeftFilmstrip,
+    ToggleAutoOpenMultipageSidebar,
+    SetSidebarWidth(u16),
+    SetSidebarThumbSize(FilmstripThumbSize),
+    ToggleSidebarShowLabels,
+    ToggleSidebarAutoScroll,
+    SetSidebarMultipageTab(SidebarDefaultTab),
+    SetEdgeNavMode(EdgeNavMode),
+    ToggleEdgeNavBackdrop,
+    ToggleEdgeNavShadow,
+    SetEdgeNavIconStyle(EdgeNavIconStyle),
+    SetEdgeNavSize(u16),
     SetWheelImage(WheelAction),
     SetCtrlWheelImage(WheelAction),
     SetWheelPdf(WheelAction),
     SetCtrlWheelPdf(WheelAction),
+    SetFullscreenClickNav(FullscreenClickNav),
     SetKeymapPreset(KeymapPreset),
     ResetKeymapDefaults,
     OpenExternalUrl(&'static str),
@@ -340,6 +355,7 @@ pub struct KadrjApp {
     pub(crate) page_input_value: String,
     pub(crate) last_canvas_window_cursor: Option<Point>,
     pub(crate) context_menu_pos: Option<Point>,
+    pub(crate) edge_nav_hover: EdgeHoverZone,
 
     pub(crate) held_modifiers: kadrj_viewer::Modifiers,
     pub(crate) space_held: bool,
@@ -467,6 +483,7 @@ impl KadrjApp {
             page_input_value: "1".to_string(),
             last_canvas_window_cursor: None,
             context_menu_pos: None,
+            edge_nav_hover: EdgeHoverZone::None,
             held_modifiers: kadrj_viewer::Modifiers::NONE,
             space_held: false,
             osd_message: None,
@@ -791,8 +808,12 @@ impl KadrjApp {
 
     fn apply_filmstrip_auto_visibility(&mut self, is_multipage: bool) {
         if is_multipage {
-            self.filmstrip_tab = FilmstripTab::Pages;
-            self.filmstrip_visible = true;
+            self.filmstrip_tab = match self.config.ui_layout.sidebar_multipage_tab {
+                SidebarDefaultTab::Pages => FilmstripTab::Pages,
+                SidebarDefaultTab::Files => FilmstripTab::Files,
+            };
+            self.filmstrip_visible = self.config.ui_layout.auto_open_multipage_sidebar
+                || self.config.ui_layout.show_left_filmstrip;
         } else {
             self.filmstrip_tab = FilmstripTab::Files;
             self.filmstrip_visible = self.config.ui_layout.show_left_filmstrip;
@@ -801,7 +822,7 @@ impl KadrjApp {
     }
 
     fn ensure_filmstrip_item_visible(&mut self, force: bool) -> Task<Message> {
-        if !self.filmstrip_visible {
+        if !self.filmstrip_visible || !self.config.ui_layout.sidebar_auto_scroll {
             return Task::none();
         }
         let is_pages = self.is_multipage_active() && self.filmstrip_tab == FilmstripTab::Pages;
@@ -818,7 +839,8 @@ impl KadrjApp {
         self.filmstrip_last_revealed = Some((is_pages, index));
 
         let ui = self.ui_theme();
-        let (item_top, item_bottom) = filmstrip_item_span(&ui, is_pages, index);
+        let (item_top, item_bottom) =
+            filmstrip_item_span(&ui, &self.config.ui_layout, is_pages, index);
         let target_y = if let Some((cur_y, vp_h)) = self.filmstrip_scroll_state
             && vp_h > 1.0
         {
@@ -871,8 +893,8 @@ impl KadrjApp {
             && vp_h > 1.0
         {
             let ui = self.ui_theme();
-            let (first_top, _) = filmstrip_item_span(&ui, true, 0);
-            let (second_top, _) = filmstrip_item_span(&ui, true, 1);
+            let (first_top, _) = filmstrip_item_span(&ui, &self.config.ui_layout, true, 0);
+            let (second_top, _) = filmstrip_item_span(&ui, &self.config.ui_layout, true, 1);
             let stride = (second_top - first_top).max(1.0);
             let first_vis = ((scroll_y - first_top).max(0.0) / stride).floor() as usize;
             let last_vis = (((scroll_y + vp_h - first_top).max(0.0) / stride).ceil() as usize)
@@ -2074,6 +2096,7 @@ impl KadrjApp {
         self.active_popover = None;
         self.inline_menu_open = false;
         self.matrix_drag_action = None;
+        self.edge_nav_hover = EdgeHoverZone::None;
         self.settings_open = true;
         if let Some(target) = tab {
             self.settings_tab = target;
@@ -2379,6 +2402,7 @@ impl KadrjApp {
             Event::Mouse(iced::mouse::Event::CursorLeft) => {
                 self.win_chrome.clear_max_hover();
                 self.win_max_hovered = false;
+                self.edge_nav_hover = EdgeHoverZone::None;
                 Task::none()
             }
             Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
@@ -2477,6 +2501,44 @@ impl KadrjApp {
         }
     }
 
+    fn fullscreen_click_delta(&self, input: MouseInput, cursor: Point) -> Option<isize> {
+        let mode = self.config.viewer.fullscreen_click_nav;
+        if mode == FullscreenClickNav::Off {
+            return None;
+        }
+        let is_left_click = match input {
+            MouseInput::Click(MouseButton::Left) => true,
+            MouseInput::DoubleClick(MouseButton::Left) => self
+                .keymap
+                .resolve(
+                    InputMode::Fullscreen,
+                    Binding::mouse(MouseInput::DoubleClick(MouseButton::Left)),
+                )
+                .is_none(),
+            _ => false,
+        };
+        match mode {
+            FullscreenClickNav::Off => None,
+            FullscreenClickNav::ScreenHalves => {
+                if !is_left_click {
+                    return None;
+                }
+                let mid_x = (self.viewport_size.width as f32) * 0.5;
+                Some(if cursor.x < mid_x { -1 } else { 1 })
+            }
+            FullscreenClickNav::LeftNextRightPrev => {
+                if is_left_click {
+                    Some(1)
+                } else if input == MouseInput::Click(MouseButton::Right) {
+                    Some(-1)
+                } else {
+                    None
+                }
+            }
+            FullscreenClickNav::LeftNextOnly => is_left_click.then_some(1),
+        }
+    }
+
     fn handle_canvas_event(&mut self, event: CanvasEvent) -> Task<Message> {
         match event {
             CanvasEvent::ViewportResized(size) => {
@@ -2497,6 +2559,10 @@ impl KadrjApp {
                 if self.fullscreen {
                     self.fullscreen_bar_visible = true;
                 }
+                Task::none()
+            }
+            CanvasEvent::EdgeHover(zone) => {
+                self.edge_nav_hover = zone;
                 Task::none()
             }
             CanvasEvent::PanDelta { dx, dy, .. } => {
@@ -2521,6 +2587,12 @@ impl KadrjApp {
             } => self.handle_canvas_wheel(delta_y, is_pixel, cursor, chord_button),
             CanvasEvent::MouseAction { input, cursor } => {
                 self.last_canvas_window_cursor = Some(cursor);
+                if self.fullscreen
+                    && self.held_modifiers == kadrj_viewer::Modifiers::NONE
+                    && let Some(delta) = self.fullscreen_click_delta(input, cursor)
+                {
+                    return self.step_navigation(delta, false);
+                }
                 let binding = Binding::mouse_with(self.held_modifiers, input);
                 if let Some(action) = self.keymap.resolve(self.active_input_mode(), binding) {
                     return self.handle_action(action);
@@ -2788,6 +2860,86 @@ impl KadrjApp {
                 self.config.viewer.title_template = DEFAULT_TITLE_TEMPLATE.to_string();
                 self.persist();
             }
+            Message::SetEdgeNavMode(mode) => {
+                self.config.viewer.edge_nav_mode = *mode;
+                if *mode != EdgeNavMode::Hover {
+                    self.edge_nav_hover = EdgeHoverZone::None;
+                }
+                self.persist();
+            }
+            Message::ToggleEdgeNavBackdrop => {
+                self.config.viewer.edge_nav_backdrop = !self.config.viewer.edge_nav_backdrop;
+                self.persist();
+            }
+            Message::ToggleEdgeNavShadow => {
+                self.config.viewer.edge_nav_shadow = !self.config.viewer.edge_nav_shadow;
+                self.persist();
+            }
+            Message::SetEdgeNavIconStyle(style) => {
+                self.config.viewer.edge_nav_icon_style = *style;
+                self.persist();
+            }
+            Message::SetEdgeNavSize(size) => {
+                self.config.viewer.edge_nav_size_px =
+                    (*size).clamp(MIN_EDGE_NAV_SIZE_PX, MAX_EDGE_NAV_SIZE_PX);
+                self.persist();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn update_settings_sidebar(&mut self, message: &Message) -> bool {
+        match message {
+            Message::ToggleShowLeftFilmstrip => {
+                let next = !self.config.ui_layout.show_left_filmstrip;
+                self.config.ui_layout.show_left_filmstrip = next;
+                if !self.is_multipage_active() {
+                    self.filmstrip_visible = next;
+                }
+                self.persist();
+            }
+            Message::ToggleAutoOpenMultipageSidebar => {
+                let next = !self.config.ui_layout.auto_open_multipage_sidebar;
+                self.config.ui_layout.auto_open_multipage_sidebar = next;
+                if self.is_multipage_active() {
+                    self.filmstrip_visible = next || self.config.ui_layout.show_left_filmstrip;
+                }
+                self.persist();
+            }
+            Message::SetSidebarWidth(width_px) => {
+                self.config.ui_layout.sidebar_width_px =
+                    (*width_px).clamp(MIN_SIDEBAR_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX);
+                self.persist();
+            }
+            Message::SetSidebarThumbSize(size) => {
+                self.config.ui_layout.sidebar_thumb_size = *size;
+                self.filmstrip_last_revealed = None;
+                self.persist();
+            }
+            Message::ToggleSidebarShowLabels => {
+                self.config.ui_layout.sidebar_show_labels =
+                    !self.config.ui_layout.sidebar_show_labels;
+                self.filmstrip_last_revealed = None;
+                self.persist();
+            }
+            Message::ToggleSidebarAutoScroll => {
+                self.config.ui_layout.sidebar_auto_scroll =
+                    !self.config.ui_layout.sidebar_auto_scroll;
+                self.persist();
+            }
+            Message::SetSidebarMultipageTab(tab) => {
+                self.config.ui_layout.sidebar_multipage_tab = *tab;
+                if self.is_multipage_active() {
+                    self.filmstrip_tab = match *tab {
+                        SidebarDefaultTab::Pages => FilmstripTab::Pages,
+                        SidebarDefaultTab::Files => FilmstripTab::Files,
+                    };
+                    self.sync_page_input();
+                    self.sync_tiff_page_thumbs();
+                }
+                self.persist();
+            }
             _ => return false,
         }
         true
@@ -2853,6 +3005,10 @@ impl KadrjApp {
                 self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
                 self.persist();
             }
+            Message::SetFullscreenClickNav(mode) => {
+                self.config.viewer.fullscreen_click_nav = *mode;
+                self.persist();
+            }
             Message::SetKeymapPreset(preset) => {
                 self.config.keymap.preset = *preset;
                 self.keymap = Keymap::from_config(&self.config.keymap, &self.config.viewer);
@@ -2894,6 +3050,7 @@ impl KadrjApp {
     fn update_settings_message(&mut self, message: &Message) -> bool {
         if self.update_settings_general(message)
             || self.update_settings_appearance_and_viewer(message)
+            || self.update_settings_sidebar(message)
             || self.update_settings_input_and_about(message)
         {
             return true;
@@ -2925,6 +3082,10 @@ impl KadrjApp {
                     .accent_color
                     .clone()
                     .unwrap_or_else(|| DEFAULT_ACCENT.to_hex());
+                if *tab == SettingsTab::Sidebar {
+                    self.filmstrip_last_revealed = None;
+                    self.apply_filmstrip_auto_visibility(self.is_multipage_active());
+                }
                 self.persist();
                 self.sync_win32_chrome();
                 self.show_toast(ToastTone::Info, t!("settings.page_reset_done"), None);
@@ -2944,6 +3105,8 @@ impl KadrjApp {
                 self.settings_accent_hex = DEFAULT_ACCENT.to_hex();
                 self.settings_accent_picker_open = false;
                 self.settings_reset_confirm = false;
+                self.filmstrip_last_revealed = None;
+                self.apply_filmstrip_auto_visibility(self.is_multipage_active());
                 self.persist();
                 self.sync_win32_chrome();
                 self.show_toast(ToastTone::Info, t!("settings.reset_all_done"), None);
@@ -3212,6 +3375,33 @@ impl KadrjApp {
         }
     }
 
+    fn view_osd_pill<'a>(ui: &UiTheme, osd_text: &str) -> Element<'a, Message> {
+        let osd_surface = ui.palette.overlay_surface.to_iced();
+        let osd_label = ui.palette.overlay_text.to_iced();
+        let osd_border = ui.palette.overlay_border.to_iced();
+        let pill = container(
+            text(osd_text.to_string())
+                .size(ui.tokens.text.caption)
+                .font(ui.tokens.fonts.tabular)
+                .color(osd_label),
+        )
+        .padding(Padding::from([4.0, 12.0]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(osd_surface)),
+            border: Border {
+                color: osd_border,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..container::Style::default()
+        });
+        container(pill)
+            .width(Length::Fill)
+            .padding(Padding::from([12.0, 0.0]))
+            .align_x(Horizontal::Center)
+            .into()
+    }
+
     pub(crate) fn view_viewport(&self, ui: &UiTheme) -> Element<'_, Message> {
         let fit = self
             .fitter
@@ -3260,6 +3450,7 @@ impl KadrjApp {
                 can_pan,
                 space_held: self.space_held,
                 track_pointer_activity: self.fullscreen,
+                track_edge_hover: self.config.viewer.edge_nav_mode == EdgeNavMode::Hover,
                 on_event: Message::Canvas,
             })
             .width(Length::Fill)
@@ -3276,36 +3467,16 @@ impl KadrjApp {
             layers = layers.push(self.view_empty_state(ui));
         }
 
+        for edge_btn in view_edge_nav_buttons(self, ui) {
+            layers = layers.push(edge_btn);
+        }
+
         if let Some(floating) = view_floating_toolbar(self, ui) {
             layers = layers.push(floating);
         }
 
         if let Some((osd_text, _)) = &self.osd_message {
-            let osd_surface = ui.palette.overlay_surface.to_iced();
-            let osd_label = ui.palette.overlay_text.to_iced();
-            let osd_border = ui.palette.overlay_border.to_iced();
-            let pill = container(
-                text(osd_text.clone())
-                    .size(ui.tokens.text.caption)
-                    .font(ui.tokens.fonts.tabular)
-                    .color(osd_label),
-            )
-            .padding(Padding::from([4.0, 12.0]))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(osd_surface)),
-                border: Border {
-                    color: osd_border,
-                    width: 1.0,
-                    radius: 999.0.into(),
-                },
-                ..container::Style::default()
-            });
-            layers = layers.push(
-                container(pill)
-                    .width(Length::Fill)
-                    .padding(Padding::from([12.0, 0.0]))
-                    .align_x(Horizontal::Center),
-            );
+            layers = layers.push(Self::view_osd_pill(ui, osd_text));
         }
 
         if self.drop_hovered {

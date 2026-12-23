@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
-use exif::{Exif, In, Reader, Tag};
+use exif::{Exif, In, Reader, Tag, Value};
 use image::DynamicImage;
 use image::metadata::Orientation;
 use kadrj_resizer::fs_ops::to_fs_path;
@@ -43,8 +43,54 @@ fn clean_text(raw: &str) -> Option<String> {
     }
 }
 
+fn clean_ascii_values(slices: &[Vec<u8>]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for raw in slices {
+        for segment in raw.split(|&byte| byte == 0) {
+            let text = String::from_utf8_lossy(segment);
+            if let Some(cleaned) = clean_text(&text)
+                && !parts.iter().any(|existing| existing == &cleaned)
+            {
+                parts.push(cleaned);
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
+}
+
+fn format_exposure_time(num: u32, denom: u32) -> String {
+    if num == 0 || denom == 0 {
+        return String::new();
+    }
+    let secs = f64::from(num) / f64::from(denom);
+    if secs < 0.67 {
+        let inv = (f64::from(denom) / f64::from(num)).round().max(1.0) as u64;
+        return format!("1/{inv} s");
+    }
+    if (secs - secs.round()).abs() < 0.05 {
+        format!("{} s", secs.round().max(1.0) as u64)
+    } else {
+        format!("{secs:.1} s")
+    }
+}
+
 fn field_display(exif: &Exif, tag: Tag) -> Option<String> {
     let field = exif.get_field(tag, In::PRIMARY)?;
+    if let Value::Ascii(slices) = &field.value {
+        return clean_ascii_values(slices);
+    }
+    if tag == Tag::ExposureTime
+        && let Value::Rational(values) = &field.value
+        && let Some(rat) = values.first()
+        && rat.num > 0
+        && rat.denom > 0
+    {
+        return Some(format_exposure_time(rat.num, rat.denom));
+    }
     let rendered = field.display_value().with_unit(exif).to_string();
     clean_text(&rendered)
 }
@@ -171,7 +217,10 @@ pub fn apply_exif_orientation(mut img: DynamicImage, code: u16) -> DynamicImage 
 mod tests {
     use image::{DynamicImage, Rgb, RgbImage};
 
-    use super::{apply_exif_orientation, orientation_swaps_axes, read_exif_from_bytes};
+    use super::{
+        apply_exif_orientation, clean_ascii_values, format_exposure_time, orientation_swaps_axes,
+        read_exif_from_bytes,
+    };
 
     #[test]
     fn reads_exif_orientation_and_applies_axis_swap() {
@@ -195,5 +244,27 @@ mod tests {
 
         let rotated = apply_exif_orientation(DynamicImage::ImageRgb8(img), summary.orientation);
         assert_eq!((rotated.width(), rotated.height()), (12, 24));
+    }
+
+    #[test]
+    fn clean_ascii_values_strips_nul_padding_and_empty_slices() {
+        let padded = vec![
+            b"samsung\0\0".to_vec(),
+            Vec::new(),
+            b"\0\0\0".to_vec(),
+            b"   ".to_vec(),
+        ];
+        assert_eq!(clean_ascii_values(&padded), Some("samsung".to_string()));
+
+        let empty = vec![Vec::new(), b"\0\0".to_vec()];
+        assert_eq!(clean_ascii_values(&empty), None);
+    }
+
+    #[test]
+    fn format_exposure_time_rounds_fractional_shutter_speeds() {
+        assert_eq!(format_exposure_time(20_007, 1_000_000), "1/50 s");
+        assert_eq!(format_exposure_time(1, 250), "1/250 s");
+        assert_eq!(format_exposure_time(1, 1), "1 s");
+        assert_eq!(format_exposure_time(5, 2), "2.5 s");
     }
 }

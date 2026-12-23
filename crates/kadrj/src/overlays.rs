@@ -3,10 +3,12 @@
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    Column, Row, Space, button, container, mouse_area, opaque, row, slider, text,
+    Column, Row, Space, button, container, mouse_area, opaque, row, slider, stack, text,
 };
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
-use kadrj_platform::{ActionPlacement, BottomBarStyle, FloatingBarOrientation};
+use kadrj_platform::{
+    ActionPlacement, BottomBarStyle, EdgeNavIconStyle, EdgeNavMode, FloatingBarOrientation,
+};
 use kadrj_ui::{IconName, UiTheme, divider, icon};
 use kadrj_viewer::{
     ActionId, QatActionId, ReservedSpace, ToolActionId, ZoomMode, actions_in_placement,
@@ -18,6 +20,7 @@ use crate::app::{KadrjApp, Message, PopoverKind};
 use crate::bottom_bar::tool_icon;
 use crate::settings_view::SettingsTab;
 use crate::top_bar::qat_icon;
+use crate::viewer_canvas::EdgeHoverZone;
 
 const SLIDESHOW_INTERVALS: &[u16] = &[2, 3, 5, 10, 15, 30];
 const URL_RELEASES: &str = "https://github.com/janzimi/kadrj/releases";
@@ -801,4 +804,163 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
             .align_y(align_y)
             .into(),
     )
+}
+
+const fn edge_nav_icons(style: EdgeNavIconStyle) -> (IconName, IconName) {
+    match style {
+        EdgeNavIconStyle::Chevron => (IconName::ChevronLeft, IconName::ChevronRight),
+        EdgeNavIconStyle::Arrow => (IconName::ArrowLeft, IconName::ArrowRight),
+        EdgeNavIconStyle::Triangle => (IconName::TriangleLeft, IconName::TriangleRight),
+        EdgeNavIconStyle::DoubleChevron => (IconName::ChevronsLeft, IconName::ChevronsRight),
+    }
+}
+
+fn build_edge_nav_button<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    icon_name: IconName,
+    action: ActionId,
+    align_x: Horizontal,
+) -> Element<'a, Message> {
+    let viewer = &app.config.viewer;
+    let icon_px = ui.tokens.scaled(f32::from(viewer.edge_nav_size_px));
+    let with_backdrop = viewer.edge_nav_backdrop;
+    let with_shadow = !with_backdrop && viewer.edge_nav_shadow;
+
+    let fg_color = if with_backdrop {
+        ui.palette.overlay_text.to_iced()
+    } else if with_shadow {
+        Color::from_rgba(0.98, 0.98, 0.99, 0.96)
+    } else {
+        ui.palette.text_primary.to_iced()
+    };
+
+    let glyph: Element<'a, Message> = if with_shadow {
+        let deep_shadow = container(icon(icon_name, icon_px, Color::from_rgba(0.0, 0.0, 0.0, 0.72)))
+            .padding(Padding {
+                top: 2.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 1.5,
+            });
+        let soft_halo = container(icon(icon_name, icon_px, Color::from_rgba(0.0, 0.0, 0.0, 0.38)))
+            .padding(Padding {
+                top: 0.0,
+                right: 1.0,
+                bottom: 1.0,
+                left: 0.0,
+            });
+        stack![deep_shadow, soft_halo, icon(icon_name, icon_px, fg_color)].into()
+    } else {
+        icon(icon_name, icon_px, fg_color).into()
+    };
+
+    let side = if with_backdrop {
+        (icon_px + ui.tokens.scaled(20.0)).max(ui.tokens.scaled(40.0))
+    } else {
+        (icon_px + ui.tokens.scaled(12.0)).max(ui.tokens.scaled(32.0))
+    };
+    let radius = side * 0.5;
+    let bg_idle = if with_backdrop {
+        ui.palette.overlay_surface.to_iced_alpha(0.80)
+    } else {
+        Color::TRANSPARENT
+    };
+    let bg_hover = if with_backdrop {
+        ui.palette.overlay_surface.to_iced_alpha(0.96)
+    } else {
+        Color::from_rgba(0.5, 0.5, 0.5, 0.14)
+    };
+    let border_col = if with_backdrop {
+        ui.palette.overlay_border.to_iced()
+    } else {
+        Color::TRANSPARENT
+    };
+    let border_hover = if with_backdrop {
+        ui.palette.accent.to_iced()
+    } else {
+        Color::TRANSPARENT
+    };
+    let shadow_col = ui.palette.shadow_color.to_iced_alpha(0.36);
+
+    let btn = button(
+        container(glyph)
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .padding(0)
+    .on_press(Message::TriggerAction(action))
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered { bg_hover } else { bg_idle })),
+            text_color: fg_color,
+            border: Border {
+                color: if hovered { border_hover } else { border_col },
+                width: if with_backdrop { 1.0 } else { 0.0 },
+                radius: radius.into(),
+            },
+            shadow: if with_backdrop {
+                Shadow {
+                    color: shadow_col,
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 14.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            ..button::Style::default()
+        }
+    });
+
+    container(opaque(btn))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding::from([0.0, ui.tokens.scaled(14.0)]))
+        .align_x(align_x)
+        .align_y(Vertical::Center)
+        .into()
+}
+
+#[must_use]
+pub fn view_edge_nav_buttons<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Message>> {
+    if app.active_handle.is_none() && app.pdf_layout.is_none() {
+        return Vec::new();
+    }
+    let can_nav = app.catalog.len() > 1 || app.total_pages() > 1;
+    if !can_nav {
+        return Vec::new();
+    }
+    let (show_left, show_right) = match app.config.viewer.edge_nav_mode {
+        EdgeNavMode::Off => (false, false),
+        EdgeNavMode::Always => (true, true),
+        EdgeNavMode::FullscreenOnly => (app.fullscreen, app.fullscreen),
+        EdgeNavMode::Hover => (
+            app.edge_nav_hover == EdgeHoverZone::Left,
+            app.edge_nav_hover == EdgeHoverZone::Right,
+        ),
+    };
+    let (left_icon, right_icon) = edge_nav_icons(app.config.viewer.edge_nav_icon_style);
+    let mut out = Vec::with_capacity(2);
+    if show_left {
+        out.push(build_edge_nav_button(
+            app,
+            ui,
+            left_icon,
+            ActionId::PrevItem,
+            Horizontal::Left,
+        ));
+    }
+    if show_right {
+        out.push(build_edge_nav_button(
+            app,
+            ui,
+            right_icon,
+            ActionId::NextItem,
+            Horizontal::Right,
+        ));
+    }
+    out
 }

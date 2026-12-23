@@ -19,6 +19,8 @@ use crate::input::map_mouse_button;
 const DOUBLE_CLICK_MS: u64 = 360;
 const CHECKER_TILE_PX: f32 = 16.0;
 const POINTER_ACTIVITY_THROTTLE_MS: u64 = 150;
+const DRAG_THRESHOLD_PX: f32 = 4.0;
+const EDGE_HOVER_ZONE_PX: f32 = 96.0;
 pub const PDF_VIEWPORT_PADDING: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +107,14 @@ pub fn transform_rgba_frame(src: &RgbaFrame, transform: ViewTransform) -> RgbaFr
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EdgeHoverZone {
+    #[default]
+    None,
+    Left,
+    Right,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum CanvasEvent {
     Wheel {
@@ -123,17 +133,21 @@ pub enum CanvasEvent {
     },
     ViewportResized(Size),
     PointerActivity,
+    EdgeHover(EdgeHoverZone),
 }
 
 #[derive(Debug, Default)]
 pub struct CanvasInteraction {
     dragging_button: Option<MouseButton>,
     last_cursor: Option<Point>,
+    left_press_origin: Option<Point>,
+    left_dragged: bool,
     right_pressed: bool,
     right_used_as_chord: bool,
     last_click: Option<(MouseButton, Instant, Point)>,
     last_bounds: Option<Size>,
     last_pointer_activity: Option<Instant>,
+    last_edge_hover: EdgeHoverZone,
 }
 
 pub struct PdfDrawData<'a> {
@@ -163,6 +177,7 @@ pub struct ViewerCanvas<'a, Message> {
     pub can_pan: bool,
     pub space_held: bool,
     pub track_pointer_activity: bool,
+    pub track_edge_hover: bool,
     pub on_event: fn(CanvasEvent) -> Message,
 }
 
@@ -378,6 +393,8 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             state.last_click = Some((MouseButton::Left, now, local));
             if is_double {
                 state.dragging_button = None;
+                state.left_press_origin = None;
+                state.left_dragged = false;
                 return Action::publish((self.on_event)(CanvasEvent::MouseAction {
                     input: MouseInput::DoubleClick(MouseButton::Left),
                     cursor: window_cursor,
@@ -386,6 +403,8 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             }
             if self.can_pan || self.space_held {
                 state.dragging_button = Some(MouseButton::Left);
+                state.left_press_origin = Some(local);
+                state.left_dragged = false;
                 return Action::capture();
             }
         }
@@ -394,6 +413,119 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             cursor: window_cursor,
         }))
         .and_capture()
+    }
+
+    fn handle_cursor_moved(
+        &self,
+        state: &mut CanvasInteraction,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        let Some(local) = cursor.position_in(bounds) else {
+            if self.track_edge_hover && state.last_edge_hover != EdgeHoverZone::None {
+                state.last_edge_hover = EdgeHoverZone::None;
+                return Some(Action::publish((self.on_event)(CanvasEvent::EdgeHover(
+                    EdgeHoverZone::None,
+                ))));
+            }
+            return None;
+        };
+        if state.dragging_button.is_some() {
+            if let Some(orig) = state.left_press_origin
+                && ((local.x - orig.x).abs() > DRAG_THRESHOLD_PX
+                    || (local.y - orig.y).abs() > DRAG_THRESHOLD_PX)
+            {
+                state.left_dragged = true;
+            }
+            let prev = state.last_cursor.replace(local);
+            if state.left_dragged
+                && let Some(prev_pt) = prev
+            {
+                let dx = local.x - prev_pt.x;
+                let dy = local.y - prev_pt.y;
+                if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                    return Some(
+                        Action::publish((self.on_event)(CanvasEvent::PanDelta { dx, dy }))
+                            .and_capture(),
+                    );
+                }
+            }
+            return Some(Action::capture());
+        }
+        state.last_cursor = Some(local);
+        if self.track_edge_hover {
+            let zone_w = EDGE_HOVER_ZONE_PX.min(bounds.width * 0.25);
+            let next_zone = if local.x <= zone_w {
+                EdgeHoverZone::Left
+            } else if local.x >= bounds.width - zone_w {
+                EdgeHoverZone::Right
+            } else {
+                EdgeHoverZone::None
+            };
+            if next_zone != state.last_edge_hover {
+                state.last_edge_hover = next_zone;
+                return Some(Action::publish((self.on_event)(CanvasEvent::EdgeHover(
+                    next_zone,
+                ))));
+            }
+        }
+        if self.track_pointer_activity {
+            let now = Instant::now();
+            let should_emit = state.last_pointer_activity.is_none_or(|prev| {
+                now.duration_since(prev) >= Duration::from_millis(POINTER_ACTIVITY_THROTTLE_MS)
+            });
+            if should_emit {
+                state.last_pointer_activity = Some(now);
+                return Some(Action::publish((self.on_event)(
+                    CanvasEvent::PointerActivity,
+                )));
+            }
+        }
+        None
+    }
+
+    fn handle_button_released(
+        &self,
+        state: &mut CanvasInteraction,
+        button: MouseButton,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        if state.dragging_button == Some(button) {
+            state.dragging_button = None;
+            let was_dragged = state.left_dragged;
+            state.left_press_origin = None;
+            state.left_dragged = false;
+            if button == MouseButton::Left
+                && !was_dragged
+                && let Some(local) = cursor.position_in(bounds)
+            {
+                let win_pos = Point::new(bounds.x + local.x, bounds.y + local.y);
+                return Some(
+                    Action::publish((self.on_event)(CanvasEvent::MouseAction {
+                        input: MouseInput::Click(MouseButton::Left),
+                        cursor: win_pos,
+                    }))
+                    .and_capture(),
+                );
+            }
+        }
+        if button == MouseButton::Right && state.right_pressed {
+            state.right_pressed = false;
+            if let Some(local) = cursor.position_in(bounds)
+                && !state.right_used_as_chord
+            {
+                let win_pos = Point::new(bounds.x + local.x, bounds.y + local.y);
+                return Some(
+                    Action::publish((self.on_event)(CanvasEvent::MouseAction {
+                        input: MouseInput::Click(MouseButton::Right),
+                        cursor: win_pos,
+                    }))
+                    .and_capture(),
+                );
+            }
+        }
+        None
     }
 }
 
@@ -422,38 +554,7 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
         };
 
         match mouse_event {
-            mouse::Event::CursorMoved { .. } => {
-                let local = cursor.position_in(bounds)?;
-                if let Some(_drag_btn) = state.dragging_button {
-                    let prev = state.last_cursor.replace(local);
-                    if let Some(prev_pt) = prev {
-                        let dx = local.x - prev_pt.x;
-                        let dy = local.y - prev_pt.y;
-                        if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                            return Some(
-                                Action::publish((self.on_event)(CanvasEvent::PanDelta { dx, dy }))
-                                    .and_capture(),
-                            );
-                        }
-                    }
-                    return Some(Action::capture());
-                }
-                state.last_cursor = Some(local);
-                if self.track_pointer_activity {
-                    let now = Instant::now();
-                    let should_emit = state.last_pointer_activity.is_none_or(|prev| {
-                        now.duration_since(prev)
-                            >= Duration::from_millis(POINTER_ACTIVITY_THROTTLE_MS)
-                    });
-                    if should_emit {
-                        state.last_pointer_activity = Some(now);
-                        return Some(Action::publish((self.on_event)(
-                            CanvasEvent::PointerActivity,
-                        )));
-                    }
-                }
-                None
-            }
+            mouse::Event::CursorMoved { .. } => self.handle_cursor_moved(state, bounds, cursor),
             mouse::Event::ButtonPressed(raw_btn) => {
                 let local = cursor.position_in(bounds)?;
                 let button = map_mouse_button(*raw_btn)?;
@@ -462,25 +563,7 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             }
             mouse::Event::ButtonReleased(raw_btn) => {
                 let button = map_mouse_button(*raw_btn)?;
-                if state.dragging_button == Some(button) {
-                    state.dragging_button = None;
-                }
-                if button == MouseButton::Right && state.right_pressed {
-                    state.right_pressed = false;
-                    if let Some(local) = cursor.position_in(bounds)
-                        && !state.right_used_as_chord
-                    {
-                        let win_pos = Point::new(bounds.x + local.x, bounds.y + local.y);
-                        return Some(
-                            Action::publish((self.on_event)(CanvasEvent::MouseAction {
-                                input: MouseInput::Click(MouseButton::Right),
-                                cursor: win_pos,
-                            }))
-                            .and_capture(),
-                        );
-                    }
-                }
-                None
+                self.handle_button_released(state, button, bounds, cursor)
             }
             mouse::Event::WheelScrolled { delta } => {
                 let local = cursor.position_in(bounds)?;

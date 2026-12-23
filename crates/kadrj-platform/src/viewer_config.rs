@@ -12,6 +12,12 @@ pub const DEFAULT_SLIDESHOW_INTERVAL_SECS: u16 = 5;
 pub const MIN_SLIDESHOW_INTERVAL_SECS: u16 = 1;
 pub const MAX_SLIDESHOW_INTERVAL_SECS: u16 = 300;
 pub const MAX_BINDINGS_PER_ACTION: usize = 2;
+pub const MIN_SIDEBAR_WIDTH_PX: u16 = 120;
+pub const MAX_SIDEBAR_WIDTH_PX: u16 = 240;
+pub const DEFAULT_SIDEBAR_WIDTH_PX: u16 = 144;
+pub const MIN_EDGE_NAV_SIZE_PX: u16 = 24;
+pub const MAX_EDGE_NAV_SIZE_PX: u16 = 64;
+pub const DEFAULT_EDGE_NAV_SIZE_PX: u16 = 36;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +117,53 @@ pub enum KeymapPreset {
     #[default]
     Kadrj,
     PicView,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilmstripThumbSize {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarDefaultTab {
+    #[default]
+    Pages,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FullscreenClickNav {
+    Off,
+    #[default]
+    ScreenHalves,
+    LeftNextRightPrev,
+    LeftNextOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeNavMode {
+    Off,
+    #[default]
+    Hover,
+    Always,
+    FullscreenOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeNavIconStyle {
+    #[default]
+    Chevron,
+    Arrow,
+    Triangle,
+    DoubleChevron,
 }
 
 fn deserialize_lenient_block_list<'de, D>(
@@ -227,6 +280,15 @@ pub struct ViewerConfig {
     pub wheel_pdf: WheelAction,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub ctrl_wheel_pdf: WheelAction,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub fullscreen_click_nav: FullscreenClickNav,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub edge_nav_mode: EdgeNavMode,
+    pub edge_nav_backdrop: bool,
+    pub edge_nav_shadow: bool,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub edge_nav_icon_style: EdgeNavIconStyle,
+    pub edge_nav_size_px: u16,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -253,6 +315,12 @@ impl Default for ViewerConfig {
             ctrl_wheel_image: WheelAction::Zoom,
             wheel_pdf: WheelAction::Navigate,
             ctrl_wheel_pdf: WheelAction::Zoom,
+            fullscreen_click_nav: FullscreenClickNav::ScreenHalves,
+            edge_nav_mode: EdgeNavMode::Hover,
+            edge_nav_backdrop: true,
+            edge_nav_shadow: true,
+            edge_nav_icon_style: EdgeNavIconStyle::Chevron,
+            edge_nav_size_px: DEFAULT_EDGE_NAV_SIZE_PX,
             other: BTreeMap::new(),
         }
     }
@@ -265,6 +333,9 @@ impl ViewerConfig {
         self.slideshow_interval_secs = self
             .slideshow_interval_secs
             .clamp(MIN_SLIDESHOW_INTERVAL_SECS, MAX_SLIDESHOW_INTERVAL_SECS);
+        self.edge_nav_size_px = self
+            .edge_nav_size_px
+            .clamp(MIN_EDGE_NAV_SIZE_PX, MAX_EDGE_NAV_SIZE_PX);
         self
     }
 }
@@ -273,6 +344,14 @@ impl ViewerConfig {
 #[serde(default)]
 pub struct UiLayoutConfig {
     pub show_left_filmstrip: bool,
+    pub auto_open_multipage_sidebar: bool,
+    pub sidebar_width_px: u16,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub sidebar_thumb_size: FilmstripThumbSize,
+    pub sidebar_show_labels: bool,
+    pub sidebar_auto_scroll: bool,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub sidebar_multipage_tab: SidebarDefaultTab,
     pub show_properties_panel: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub bottom_bar_style: BottomBarStyle,
@@ -298,6 +377,12 @@ impl Default for UiLayoutConfig {
     fn default() -> Self {
         Self {
             show_left_filmstrip: false,
+            auto_open_multipage_sidebar: true,
+            sidebar_width_px: DEFAULT_SIDEBAR_WIDTH_PX,
+            sidebar_thumb_size: FilmstripThumbSize::Standard,
+            sidebar_show_labels: true,
+            sidebar_auto_scroll: true,
+            sidebar_multipage_tab: SidebarDefaultTab::Pages,
             show_properties_panel: false,
             bottom_bar_style: BottomBarStyle::Docked,
             bottom_bar_blocks: default_bottom_bar_blocks(),
@@ -319,6 +404,9 @@ impl Default for UiLayoutConfig {
 impl UiLayoutConfig {
     #[must_use]
     pub fn normalized(mut self) -> Self {
+        self.sidebar_width_px = self
+            .sidebar_width_px
+            .clamp(MIN_SIDEBAR_WIDTH_PX, MAX_SIDEBAR_WIDTH_PX);
         self.bottom_bar_blocks = normalize_bottom_bar_blocks(self.bottom_bar_blocks);
         self.qat_actions = normalize_unique_ids(self.qat_actions);
         self.action_order = normalize_unique_ids(self.action_order);
@@ -385,8 +473,10 @@ impl KeymapConfig {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionPlacement, BackdropMode, BottomBarBlockId, KeymapConfig, KeymapPreset, PdfViewMode,
-        UiLayoutConfig, ViewerConfig, WheelAction,
+        ActionPlacement, BackdropMode, BottomBarBlockId, EdgeNavIconStyle, EdgeNavMode,
+        FilmstripThumbSize, FullscreenClickNav, KeymapConfig, KeymapPreset, MAX_EDGE_NAV_SIZE_PX,
+        MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_SIDEBAR_WIDTH_PX, PdfViewMode,
+        SidebarDefaultTab, UiLayoutConfig, ViewerConfig, WheelAction,
     };
 
     #[test]
@@ -433,6 +523,25 @@ mod tests {
         }
         .normalized();
         assert_eq!(zero_interval.slideshow_interval_secs, 1);
+
+        let small_nav = ViewerConfig {
+            edge_nav_size_px: 8,
+            ..ViewerConfig::default()
+        }
+        .normalized();
+        assert_eq!(small_nav.edge_nav_size_px, MIN_EDGE_NAV_SIZE_PX);
+
+        let big_nav = ViewerConfig {
+            edge_nav_size_px: 120,
+            ..ViewerConfig::default()
+        }
+        .normalized();
+        assert_eq!(big_nav.edge_nav_size_px, MAX_EDGE_NAV_SIZE_PX);
+        assert_eq!(def.fullscreen_click_nav, FullscreenClickNav::ScreenHalves);
+        assert_eq!(def.edge_nav_mode, EdgeNavMode::Hover);
+        assert_eq!(def.edge_nav_icon_style, EdgeNavIconStyle::Chevron);
+        assert!(def.edge_nav_backdrop);
+        assert!(def.edge_nav_shadow);
     }
 
     #[test]
@@ -467,6 +576,28 @@ mod tests {
             Some(&ActionPlacement::More)
         );
         assert!(!norm.action_placements.contains_key("crop"));
+    }
+
+    #[test]
+    fn sidebar_layout_clamps_width_and_applies_lenient_defaults() {
+        let narrow = UiLayoutConfig {
+            sidebar_width_px: 40,
+            ..UiLayoutConfig::default()
+        }
+        .normalized();
+        assert_eq!(narrow.sidebar_width_px, MIN_SIDEBAR_WIDTH_PX);
+
+        let wide = UiLayoutConfig {
+            sidebar_width_px: 500,
+            ..UiLayoutConfig::default()
+        }
+        .normalized();
+        assert_eq!(wide.sidebar_width_px, MAX_SIDEBAR_WIDTH_PX);
+
+        let parsed: UiLayoutConfig =
+            serde_json::from_str(r#"{"sidebar_thumb_size": "huge"}"#).unwrap();
+        assert_eq!(parsed.sidebar_thumb_size, FilmstripThumbSize::Standard);
+        assert_eq!(parsed.sidebar_multipage_tab, SidebarDefaultTab::Pages);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    Column, Space, column, container, opaque, row, scrollable, text, text_input,
+    Column, Space, column, container, mouse_area, opaque, row, scrollable, stack, text, text_input,
 };
 use iced::{Background, Border, Color, Element, Length, Padding};
 use kadrj_platform::KadrjConfig;
@@ -16,7 +16,7 @@ use rust_i18n::t;
 use crate::app::{KadrjApp, Message};
 use crate::settings_sections::{
     view_about_section, view_actions_section, view_appearance_section, view_general_section,
-    view_input_section, view_viewer_section,
+    view_input_section, view_sidebar_section, view_viewer_section,
 };
 
 const SETTINGS_HEADER_HEIGHT: f32 = 44.0;
@@ -27,6 +27,7 @@ pub enum SettingsTab {
     General,
     Appearance,
     Viewer,
+    Sidebar,
     Actions,
     Input,
     About,
@@ -37,6 +38,7 @@ impl SettingsTab {
         Self::General,
         Self::Appearance,
         Self::Viewer,
+        Self::Sidebar,
         Self::Actions,
         Self::Input,
         Self::About,
@@ -48,6 +50,7 @@ impl SettingsTab {
             Self::General => "nav.general",
             Self::Appearance => "nav.appearance",
             Self::Viewer => "nav.viewer",
+            Self::Sidebar => "nav.sidebar",
             Self::Actions => "nav.actions",
             Self::Input => "nav.input",
             Self::About => "nav.about",
@@ -60,6 +63,7 @@ impl SettingsTab {
             Self::General => IconName::Sliders,
             Self::Appearance => IconName::Sun,
             Self::Viewer => IconName::Image,
+            Self::Sidebar => IconName::SidebarLeft,
             Self::Actions => IconName::LayoutOrientation,
             Self::Input => IconName::Monitor,
             Self::About => IconName::Info,
@@ -203,6 +207,30 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         keywords: "pdf single continuous spread cover разворот обложка",
     },
     SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "settings.edge_nav_mode",
+        desc_key: Some("settings.edge_nav_mode_desc"),
+        keywords: "arrows edge overlay chevron triangle backdrop shadow стрелки края значки подложка тень",
+    },
+    SearchEntry {
+        tab: SettingsTab::Sidebar,
+        title_key: "settings.sidebar_single_open",
+        desc_key: Some("settings.sidebar_single_open_desc"),
+        keywords: "sidebar filmstrip panel боковая панель лента миниатюры сайдбар",
+    },
+    SearchEntry {
+        tab: SettingsTab::Sidebar,
+        title_key: "settings.sidebar_width",
+        desc_key: Some("settings.sidebar_width_desc"),
+        keywords: "sidebar width thumbnail size labels ширина размер миниатюры подписи",
+    },
+    SearchEntry {
+        tab: SettingsTab::Sidebar,
+        title_key: "settings.sidebar_auto_scroll",
+        desc_key: Some("settings.sidebar_auto_scroll_desc"),
+        keywords: "sidebar scroll multipage properties автопрокрутка свойства",
+    },
+    SearchEntry {
         tab: SettingsTab::Actions,
         title_key: "settings.open_matrix",
         desc_key: Some("settings.open_matrix_desc"),
@@ -219,6 +247,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         title_key: "settings.group_wheel_pdf",
         desc_key: None,
         keywords: "mouse wheel pdf scroll navigate колесо мышь страницы",
+    },
+    SearchEntry {
+        tab: SettingsTab::Input,
+        title_key: "settings.fs_click_nav",
+        desc_key: Some("settings.fs_click_nav_desc"),
+        keywords: "fullscreen click mouse flip pdf полный экран клик щелчок мышь листание",
     },
     SearchEntry {
         tab: SettingsTab::Input,
@@ -266,6 +300,24 @@ fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.viewer.title_template != def.viewer.title_template)
         + usize::from(cfg.viewer.pdf_view_mode != def.viewer.pdf_view_mode)
         + usize::from(cfg.viewer.pdf_cover_separate != def.viewer.pdf_cover_separate)
+        + usize::from(cfg.viewer.edge_nav_mode != def.viewer.edge_nav_mode)
+        + usize::from(cfg.viewer.edge_nav_backdrop != def.viewer.edge_nav_backdrop)
+        + usize::from(cfg.viewer.edge_nav_shadow != def.viewer.edge_nav_shadow)
+        + usize::from(cfg.viewer.edge_nav_icon_style != def.viewer.edge_nav_icon_style)
+        + usize::from(cfg.viewer.edge_nav_size_px != def.viewer.edge_nav_size_px)
+}
+
+fn sidebar_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    usize::from(cfg.ui_layout.show_left_filmstrip != def.ui_layout.show_left_filmstrip)
+        + usize::from(
+            cfg.ui_layout.auto_open_multipage_sidebar != def.ui_layout.auto_open_multipage_sidebar,
+        )
+        + usize::from(cfg.ui_layout.sidebar_width_px != def.ui_layout.sidebar_width_px)
+        + usize::from(cfg.ui_layout.sidebar_thumb_size != def.ui_layout.sidebar_thumb_size)
+        + usize::from(cfg.ui_layout.sidebar_show_labels != def.ui_layout.sidebar_show_labels)
+        + usize::from(cfg.ui_layout.sidebar_auto_scroll != def.ui_layout.sidebar_auto_scroll)
+        + usize::from(cfg.ui_layout.sidebar_multipage_tab != def.ui_layout.sidebar_multipage_tab)
+        + usize::from(cfg.ui_layout.show_properties_panel != def.ui_layout.show_properties_panel)
 }
 
 fn actions_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
@@ -282,6 +334,7 @@ fn input_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.viewer.ctrl_wheel_image != def.viewer.ctrl_wheel_image)
         + usize::from(cfg.viewer.wheel_pdf != def.viewer.wheel_pdf)
         + usize::from(cfg.viewer.ctrl_wheel_pdf != def.viewer.ctrl_wheel_pdf)
+        + usize::from(cfg.viewer.fullscreen_click_nav != def.viewer.fullscreen_click_nav)
         + usize::from(cfg.keymap != def.keymap)
 }
 
@@ -292,6 +345,7 @@ pub fn changed_count_for_tab(cfg: &KadrjConfig, tab: SettingsTab) -> usize {
         SettingsTab::General => general_changed_count(cfg, &def),
         SettingsTab::Appearance => appearance_changed_count(cfg, &def),
         SettingsTab::Viewer => viewer_changed_count(cfg, &def),
+        SettingsTab::Sidebar => sidebar_changed_count(cfg, &def),
         SettingsTab::Actions => actions_changed_count(cfg, &def),
         SettingsTab::Input => input_changed_count(cfg, &def),
         SettingsTab::About => 0,
@@ -303,6 +357,7 @@ pub fn total_changed_count(cfg: &KadrjConfig) -> usize {
     changed_count_for_tab(cfg, SettingsTab::General)
         + changed_count_for_tab(cfg, SettingsTab::Appearance)
         + changed_count_for_tab(cfg, SettingsTab::Viewer)
+        + changed_count_for_tab(cfg, SettingsTab::Sidebar)
         + changed_count_for_tab(cfg, SettingsTab::Actions)
         + changed_count_for_tab(cfg, SettingsTab::Input)
 }
@@ -340,6 +395,21 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.viewer.title_template = def.viewer.title_template;
             cfg.viewer.pdf_view_mode = def.viewer.pdf_view_mode;
             cfg.viewer.pdf_cover_separate = def.viewer.pdf_cover_separate;
+            cfg.viewer.edge_nav_mode = def.viewer.edge_nav_mode;
+            cfg.viewer.edge_nav_backdrop = def.viewer.edge_nav_backdrop;
+            cfg.viewer.edge_nav_shadow = def.viewer.edge_nav_shadow;
+            cfg.viewer.edge_nav_icon_style = def.viewer.edge_nav_icon_style;
+            cfg.viewer.edge_nav_size_px = def.viewer.edge_nav_size_px;
+        }
+        SettingsTab::Sidebar => {
+            cfg.ui_layout.show_left_filmstrip = def.ui_layout.show_left_filmstrip;
+            cfg.ui_layout.auto_open_multipage_sidebar = def.ui_layout.auto_open_multipage_sidebar;
+            cfg.ui_layout.sidebar_width_px = def.ui_layout.sidebar_width_px;
+            cfg.ui_layout.sidebar_thumb_size = def.ui_layout.sidebar_thumb_size;
+            cfg.ui_layout.sidebar_show_labels = def.ui_layout.sidebar_show_labels;
+            cfg.ui_layout.sidebar_auto_scroll = def.ui_layout.sidebar_auto_scroll;
+            cfg.ui_layout.sidebar_multipage_tab = def.ui_layout.sidebar_multipage_tab;
+            cfg.ui_layout.show_properties_panel = def.ui_layout.show_properties_panel;
         }
         SettingsTab::Actions => {
             cfg.ui_layout.floating_toolbar_enabled = def.ui_layout.floating_toolbar_enabled;
@@ -352,6 +422,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.viewer.ctrl_wheel_image = def.viewer.ctrl_wheel_image;
             cfg.viewer.wheel_pdf = def.viewer.wheel_pdf;
             cfg.viewer.ctrl_wheel_pdf = def.viewer.ctrl_wheel_pdf;
+            cfg.viewer.fullscreen_click_nav = def.viewer.fullscreen_click_nav;
             cfg.keymap = def.keymap;
         }
         SettingsTab::About => {}
@@ -451,33 +522,38 @@ fn view_settings_header<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
             ..container::Style::default()
         });
 
-    let bar = container(
-        row![
-            container(left)
-                .width(Length::FillPortion(1))
-                .align_x(Horizontal::Left)
-                .align_y(Vertical::Center),
-            search_box,
-            container(icon_button(
-                ui,
-                IconName::Close,
-                ButtonTone::Ghost,
-                Some(Message::CloseSettings),
-            ))
+    let header_row = row![
+        container(left)
             .width(Length::FillPortion(1))
-            .align_x(Horizontal::Right)
+            .align_x(Horizontal::Left)
             .align_y(Vertical::Center),
-        ]
+        search_box,
+        container(icon_button(
+            ui,
+            IconName::Close,
+            ButtonTone::Ghost,
+            Some(Message::CloseSettings),
+        ))
+        .width(Length::FillPortion(1))
+        .align_x(Horizontal::Right)
+        .align_y(Vertical::Center),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fixed(ui.tokens.scaled(SETTINGS_HEADER_HEIGHT)))
+    .padding(Padding::from([0.0, ui.tokens.spacing.md]))
+    .align_y(Vertical::Center);
+
+    let drag_backdrop = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+        .on_press(Message::WindowDrag)
+        .on_double_click(Message::WindowToggleMaximize);
+
+    let bar = container(stack![drag_backdrop, header_row])
         .width(Length::Fill)
         .height(Length::Fixed(ui.tokens.scaled(SETTINGS_HEADER_HEIGHT)))
-        .padding(Padding::from([0.0, ui.tokens.spacing.md]))
-        .align_y(Vertical::Center),
-    )
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(header_bg)),
-        ..container::Style::default()
-    });
+        .style(move |_| container::Style {
+            background: Some(Background::Color(header_bg)),
+            ..container::Style::default()
+        });
 
     column![bar, hairline_h(ui)].width(Length::Fill).into()
 }
@@ -494,6 +570,7 @@ fn view_settings_sidebar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mes
         SettingsTab::General,
         SettingsTab::Appearance,
         SettingsTab::Viewer,
+        SettingsTab::Sidebar,
         SettingsTab::Actions,
         SettingsTab::Input,
     ] {
@@ -675,6 +752,7 @@ pub fn view_settings_overlay<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a,
             SettingsTab::General => view_general_section(app, ui),
             SettingsTab::Appearance => view_appearance_section(app, ui),
             SettingsTab::Viewer => view_viewer_section(app, ui),
+            SettingsTab::Sidebar => view_sidebar_section(app, ui),
             SettingsTab::Actions => view_actions_section(app, ui),
             SettingsTab::Input => view_input_section(app, ui),
             SettingsTab::About => view_about_section(app, ui),

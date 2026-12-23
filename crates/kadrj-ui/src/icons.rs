@@ -52,6 +52,12 @@ const SVG_FULLSCREEN_EXIT: &[u8] = include_bytes!("../assets/icons/fullscreen-ex
 const SVG_GRIP_VERTICAL: &[u8] = include_bytes!("../assets/icons/grip-vertical.svg");
 const SVG_LAYOUT_ORIENTATION: &[u8] = include_bytes!("../assets/icons/layout-orientation.svg");
 const SVG_SEARCH: &[u8] = include_bytes!("../assets/icons/search.svg");
+const SVG_ARROW_LEFT: &[u8] = include_bytes!("../assets/icons/arrow-left.svg");
+const SVG_ARROW_RIGHT: &[u8] = include_bytes!("../assets/icons/arrow-right.svg");
+const SVG_TRIANGLE_LEFT: &[u8] = include_bytes!("../assets/icons/triangle-left.svg");
+const SVG_TRIANGLE_RIGHT: &[u8] = include_bytes!("../assets/icons/triangle-right.svg");
+const SVG_CHEVRONS_LEFT: &[u8] = include_bytes!("../assets/icons/chevrons-left.svg");
+const SVG_CHEVRONS_RIGHT: &[u8] = include_bytes!("../assets/icons/chevrons-right.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -102,6 +108,12 @@ pub enum IconName {
     GripVertical,
     LayoutOrientation,
     Search,
+    ArrowLeft,
+    ArrowRight,
+    TriangleLeft,
+    TriangleRight,
+    ChevronsLeft,
+    ChevronsRight,
 }
 
 impl IconName {
@@ -152,6 +164,12 @@ impl IconName {
         Self::GripVertical,
         Self::LayoutOrientation,
         Self::Search,
+        Self::ArrowLeft,
+        Self::ArrowRight,
+        Self::TriangleLeft,
+        Self::TriangleRight,
+        Self::ChevronsLeft,
+        Self::ChevronsRight,
     ];
 
     #[must_use]
@@ -203,6 +221,12 @@ impl IconName {
             Self::GripVertical => SVG_GRIP_VERTICAL,
             Self::LayoutOrientation => SVG_LAYOUT_ORIENTATION,
             Self::Search => SVG_SEARCH,
+            Self::ArrowLeft => SVG_ARROW_LEFT,
+            Self::ArrowRight => SVG_ARROW_RIGHT,
+            Self::TriangleLeft => SVG_TRIANGLE_LEFT,
+            Self::TriangleRight => SVG_TRIANGLE_RIGHT,
+            Self::ChevronsLeft => SVG_CHEVRONS_LEFT,
+            Self::ChevronsRight => SVG_CHEVRONS_RIGHT,
         }
     }
 

@@ -6,20 +6,29 @@ use iced::widget::{
     Column, Id, Image, Space, button, column, container, opaque, row, scrollable, text, text_input,
 };
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
+use kadrj_platform::{FilmstripThumbSize, UiLayoutConfig};
 use kadrj_ui::{IconName, UiTheme, hairline_h, hairline_v, icon};
 use kadrj_viewer::{format_aspect_ratio, format_file_size};
 use rust_i18n::t;
 
 use crate::app::{FilmstripTab, KadrjApp, Message};
 
-const LEFT_SIDEBAR_WIDTH: f32 = 144.0;
 const RIGHT_SIDEBAR_WIDTH: f32 = 274.0;
 const FILMSTRIP_PAD_TOP: f32 = 8.0;
 const FILMSTRIP_SPACING: f32 = 6.0;
 const FILMSTRIP_LABEL_HEIGHT: f32 = 16.0;
 const FILMSTRIP_ITEM_GAP: f32 = 3.0;
-const PAGE_THUMB_BOX_HEIGHT: f32 = 82.0;
-const FILE_THUMB_BOX_HEIGHT: f32 = 78.0;
+
+const fn thumb_box_height(size: FilmstripThumbSize, is_pages: bool) -> f32 {
+    match (size, is_pages) {
+        (FilmstripThumbSize::Compact, true) => 62.0,
+        (FilmstripThumbSize::Compact, false) => 58.0,
+        (FilmstripThumbSize::Standard, true) => 82.0,
+        (FilmstripThumbSize::Standard, false) => 78.0,
+        (FilmstripThumbSize::Large, true) => 112.0,
+        (FilmstripThumbSize::Large, false) => 106.0,
+    }
+}
 
 #[must_use]
 pub fn filmstrip_scroll_id() -> Id {
@@ -27,13 +36,21 @@ pub fn filmstrip_scroll_id() -> Id {
 }
 
 #[must_use]
-pub fn filmstrip_item_span(ui: &UiTheme, is_pages: bool, index: usize) -> (f32, f32) {
-    let box_h = ui.tokens.scaled(if is_pages {
-        PAGE_THUMB_BOX_HEIGHT
+pub fn filmstrip_item_span(
+    ui: &UiTheme,
+    layout: &UiLayoutConfig,
+    is_pages: bool,
+    index: usize,
+) -> (f32, f32) {
+    let box_h = ui
+        .tokens
+        .scaled(thumb_box_height(layout.sidebar_thumb_size, is_pages));
+    let label_extra = if layout.sidebar_show_labels {
+        FILMSTRIP_ITEM_GAP + ui.tokens.scaled(FILMSTRIP_LABEL_HEIGHT)
     } else {
-        FILE_THUMB_BOX_HEIGHT
-    });
-    let item_h = box_h + FILMSTRIP_ITEM_GAP + ui.tokens.scaled(FILMSTRIP_LABEL_HEIGHT);
+        0.0
+    };
+    let item_h = box_h + label_extra;
     let top = FILMSTRIP_PAD_TOP + (index as f32) * (item_h + FILMSTRIP_SPACING);
     (top, top + item_h)
 }
@@ -126,7 +143,10 @@ fn page_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, page_index: usize) -> Ele
     let accent = ui.palette.accent.to_iced();
     let hover_border = ui.palette.border_strong.to_iced();
     let box_bg = ui.palette.surface_sunken.to_iced();
-    let box_h = ui.tokens.scaled(PAGE_THUMB_BOX_HEIGHT);
+    let box_h = ui.tokens.scaled(thumb_box_height(
+        app.config.ui_layout.sidebar_thumb_size,
+        true,
+    ));
     let label_h = ui.tokens.scaled(FILMSTRIP_LABEL_HEIGHT);
 
     let thumb_handle = app
@@ -179,51 +199,56 @@ fn page_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, page_index: usize) -> Ele
             ..container::Style::default()
         });
 
-    let label = container(
-        text(format!("{} {}", t!("sidebar.page_n"), page_index + 1))
-            .size(ui.tokens.text.micro)
-            .font(if active {
-                ui.tokens.fonts.semibold
-            } else {
-                ui.tokens.fonts.tabular
-            })
-            .color(if active {
-                accent
-            } else {
-                ui.palette.text_muted.to_iced()
-            }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(label_h))
-    .align_x(Horizontal::Center)
-    .align_y(Vertical::Center);
+    let item_content: Element<'a, Message> = if app.config.ui_layout.sidebar_show_labels {
+        let label = container(
+            text(format!("{} {}", t!("sidebar.page_n"), page_index + 1))
+                .size(ui.tokens.text.micro)
+                .font(if active {
+                    ui.tokens.fonts.semibold
+                } else {
+                    ui.tokens.fonts.tabular
+                })
+                .color(if active {
+                    accent
+                } else {
+                    ui.palette.text_muted.to_iced()
+                }),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(label_h))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center);
 
-    button(
         column![thumb_box, label]
             .spacing(3)
             .align_x(Horizontal::Center)
-            .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .padding(0)
-    .on_press(Message::SelectPage(page_index))
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(Color::TRANSPARENT)),
-            border: Border {
-                color: if !active && hovered {
-                    hover_border
-                } else {
-                    Color::TRANSPARENT
+            .width(Length::Fill)
+            .into()
+    } else {
+        thumb_box.into()
+    };
+
+    button(item_content)
+        .width(Length::Fill)
+        .padding(0)
+        .on_press(Message::SelectPage(page_index))
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(Color::TRANSPARENT)),
+                border: Border {
+                    color: if !active && hovered {
+                        hover_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: 1.0,
+                    radius: 6.0.into(),
                 },
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..button::Style::default()
-        }
-    })
-    .into()
+                ..button::Style::default()
+            }
+        })
+        .into()
 }
 
 fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> Element<'a, Message> {
@@ -232,7 +257,10 @@ fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> El
     let accent = ui.palette.accent.to_iced();
     let hover_border = ui.palette.border_strong.to_iced();
     let box_bg = ui.palette.surface_sunken.to_iced();
-    let box_h = ui.tokens.scaled(FILE_THUMB_BOX_HEIGHT);
+    let box_h = ui.tokens.scaled(thumb_box_height(
+        app.config.ui_layout.sidebar_thumb_size,
+        false,
+    ));
     let label_h = ui.tokens.scaled(FILMSTRIP_LABEL_HEIGHT);
 
     let preview: Element<'a, Message> = if let Some(handle) = app.file_thumbs.get(&entry.path) {
@@ -282,52 +310,57 @@ fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> El
             ..container::Style::default()
         });
 
-    let label = container(
-        text(entry.file_name.clone())
-            .size(ui.tokens.text.micro)
-            .wrapping(text::Wrapping::None)
-            .font(if active {
-                ui.tokens.fonts.semibold
-            } else {
-                ui.tokens.fonts.regular
-            })
-            .color(if active {
-                accent
-            } else {
-                ui.palette.text_muted.to_iced()
-            }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fixed(label_h))
-    .align_x(Horizontal::Center)
-    .align_y(Vertical::Center);
+    let item_content: Element<'a, Message> = if app.config.ui_layout.sidebar_show_labels {
+        let label = container(
+            text(entry.file_name.clone())
+                .size(ui.tokens.text.micro)
+                .wrapping(text::Wrapping::None)
+                .font(if active {
+                    ui.tokens.fonts.semibold
+                } else {
+                    ui.tokens.fonts.regular
+                })
+                .color(if active {
+                    accent
+                } else {
+                    ui.palette.text_muted.to_iced()
+                }),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(label_h))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center);
 
-    button(
         column![thumb_box, label]
             .spacing(3)
             .align_x(Horizontal::Center)
-            .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .padding(0)
-    .on_press(Message::SelectCatalogIndex(entry_index))
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(Color::TRANSPARENT)),
-            border: Border {
-                color: if !active && hovered {
-                    hover_border
-                } else {
-                    Color::TRANSPARENT
+            .width(Length::Fill)
+            .into()
+    } else {
+        thumb_box.into()
+    };
+
+    button(item_content)
+        .width(Length::Fill)
+        .padding(0)
+        .on_press(Message::SelectCatalogIndex(entry_index))
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(Color::TRANSPARENT)),
+                border: Border {
+                    color: if !active && hovered {
+                        hover_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: 1.0,
+                    radius: 6.0.into(),
                 },
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..button::Style::default()
-        }
-    })
-    .into()
+                ..button::Style::default()
+            }
+        })
+        .into()
 }
 
 fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
@@ -492,6 +525,7 @@ pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         }
     }
 
+    let width_px = ui.tokens.scaled(f32::from(app.config.ui_layout.sidebar_width_px));
     let panel_body = container(
         column![
             header,
@@ -506,7 +540,7 @@ pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         .width(Length::Fill)
         .height(Length::Fill),
     )
-    .width(Length::Fixed(ui.tokens.scaled(LEFT_SIDEBAR_WIDTH)))
+    .width(Length::Fixed(width_px))
     .height(Length::Fill)
     .style(move |_| container::Style {
         background: Some(Background::Color(sidebar_bg)),

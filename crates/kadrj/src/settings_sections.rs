@@ -1,4 +1,4 @@
-//! Settings page sections (`General`, `Appearance`, `Viewer`, `Actions`, `Input`, `About`)
+//! Settings page sections (`General`, `Appearance`, `Viewer`, `Sidebar`, `Actions`, `Input`, `About`)
 //! styled with `kadrj-ui` widgets.
 
 use iced::alignment::{Horizontal, Vertical};
@@ -6,8 +6,10 @@ use iced::widget::{Column, Row, Space, button, column, container, mouse_area, ro
 use iced::{Background, Border, Color, Element, Length, Padding, mouse};
 use kadrj_platform::{
     ActionPlacement, BackdropMode, BottomBarStyle, DEFAULT_TITLE_TEMPLATE, DarkVariant,
-    FallbackSortField, FloatingBarOrientation, KadrjConfig, KeymapPreset, LanguageMode,
-    PdfViewMode, ThemePreference, WheelAction,
+    EdgeNavIconStyle, EdgeNavMode, FallbackSortField, FilmstripThumbSize, FloatingBarOrientation,
+    FullscreenClickNav, KadrjConfig, KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX,
+    MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_SIDEBAR_WIDTH_PX, PdfViewMode,
+    SidebarDefaultTab, ThemePreference, WheelAction,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, DropdownOption, IconName, SegmentedOption, Srgb,
@@ -904,6 +906,118 @@ fn view_top_right_buttons_group<'a>(
     )
 }
 
+fn view_edge_nav_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let viewer = &app.config.viewer;
+    let mode_opts = vec![
+        DropdownOption::new(EdgeNavMode::Off, t!("settings.edge_nav_off")),
+        DropdownOption::new(EdgeNavMode::Hover, t!("settings.edge_nav_hover")),
+        DropdownOption::new(EdgeNavMode::Always, t!("settings.edge_nav_always")),
+        DropdownOption::new(EdgeNavMode::FullscreenOnly, t!("settings.edge_nav_fullscreen")),
+    ];
+    let style_opts = [
+        SegmentedOption::new(EdgeNavIconStyle::Chevron, t!("settings.edge_style_chevron"))
+            .with_icon(IconName::ChevronRight),
+        SegmentedOption::new(EdgeNavIconStyle::Arrow, t!("settings.edge_style_arrow"))
+            .with_icon(IconName::ArrowRight),
+        SegmentedOption::new(EdgeNavIconStyle::Triangle, t!("settings.edge_style_triangle"))
+            .with_icon(IconName::TriangleRight),
+        SegmentedOption::new(
+            EdgeNavIconStyle::DoubleChevron,
+            t!("settings.edge_style_double"),
+        )
+        .with_icon(IconName::ChevronsRight),
+    ];
+    let size_px = viewer.edge_nav_size_px;
+    let size_control = row![
+        container(ui_slider(
+            ui,
+            MIN_EDGE_NAV_SIZE_PX..=MAX_EDGE_NAV_SIZE_PX,
+            size_px,
+            4u16,
+            Message::SetEdgeNavSize,
+        ))
+        .width(Length::Fixed(ui.tokens.scaled(160.0))),
+        text(format!("{size_px} px"))
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.tabular)
+            .color(ui.palette.text_secondary.to_iced())
+            .width(Length::Fixed(ui.tokens.scaled(48.0)))
+            .align_x(Horizontal::Right),
+    ]
+    .spacing(ui.tokens.spacing.sm)
+    .align_y(Vertical::Center);
+
+    settings_group(
+        ui,
+        Some(t!("settings.group_edge_nav").into_owned()),
+        vec![
+            setting_row_item(
+                ui,
+                Some(IconName::ChevronRight),
+                t!("settings.edge_nav_mode"),
+                Some(t!("settings.edge_nav_mode_desc").into_owned()),
+                viewer.edge_nav_mode != def.viewer.edge_nav_mode,
+                dropdown(
+                    ui,
+                    mode_opts,
+                    Some(&viewer.edge_nav_mode),
+                    Length::Fixed(ui.tokens.scaled(220.0)),
+                    Message::SetEdgeNavMode,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                None,
+                t!("settings.edge_nav_backdrop"),
+                Some(t!("settings.edge_nav_backdrop_desc").into_owned()),
+                viewer.edge_nav_backdrop != def.viewer.edge_nav_backdrop,
+                toggle_switch(
+                    ui,
+                    viewer.edge_nav_backdrop,
+                    Some(Message::ToggleEdgeNavBackdrop),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                None,
+                t!("settings.edge_nav_shadow"),
+                Some(t!("settings.edge_nav_shadow_desc").into_owned()),
+                viewer.edge_nav_shadow != def.viewer.edge_nav_shadow,
+                toggle_switch(
+                    ui,
+                    viewer.edge_nav_shadow,
+                    (!viewer.edge_nav_backdrop).then_some(Message::ToggleEdgeNavShadow),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                None,
+                t!("settings.edge_nav_style"),
+                Some(t!("settings.edge_nav_style_desc").into_owned()),
+                viewer.edge_nav_icon_style != def.viewer.edge_nav_icon_style,
+                segmented_control(
+                    ui,
+                    &style_opts,
+                    &viewer.edge_nav_icon_style,
+                    Message::SetEdgeNavIconStyle,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::ZoomIn),
+                t!("settings.edge_nav_size"),
+                Some(t!("settings.edge_nav_size_desc").into_owned()),
+                size_px != def.viewer.edge_nav_size_px,
+                size_control,
+            ),
+        ],
+    )
+}
+
 #[must_use]
 pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let def = KadrjConfig::default();
@@ -960,7 +1074,174 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         view_page_header(app, ui),
         header_group,
         view_top_right_buttons_group(app, &def, ui),
+        view_edge_nav_group(app, &def, ui),
         pdf_group,
+    ]
+    .spacing(ui.tokens.spacing.lg)
+    .width(Length::Fill)
+    .into()
+}
+
+fn view_sidebar_behavior_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let layout = &app.config.ui_layout;
+    let tab_opts = [
+        SegmentedOption::new(SidebarDefaultTab::Pages, t!("settings.sidebar_tab_pages")),
+        SegmentedOption::new(SidebarDefaultTab::Files, t!("settings.sidebar_tab_files")),
+    ];
+
+    settings_group(
+        ui,
+        Some(t!("settings.group_sidebar_behavior").into_owned()),
+        vec![
+            setting_row_item(
+                ui,
+                Some(IconName::SidebarLeft),
+                t!("settings.sidebar_single_open"),
+                Some(t!("settings.sidebar_single_open_desc").into_owned()),
+                layout.show_left_filmstrip != def.ui_layout.show_left_filmstrip,
+                toggle_switch(
+                    ui,
+                    layout.show_left_filmstrip,
+                    Some(Message::ToggleShowLeftFilmstrip),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::FilePdf),
+                t!("settings.sidebar_multipage_auto"),
+                Some(t!("settings.sidebar_multipage_auto_desc").into_owned()),
+                layout.auto_open_multipage_sidebar != def.ui_layout.auto_open_multipage_sidebar,
+                toggle_switch(
+                    ui,
+                    layout.auto_open_multipage_sidebar,
+                    Some(Message::ToggleAutoOpenMultipageSidebar),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                None,
+                t!("settings.sidebar_multipage_tab"),
+                Some(t!("settings.sidebar_multipage_tab_desc").into_owned()),
+                layout.sidebar_multipage_tab != def.ui_layout.sidebar_multipage_tab,
+                segmented_control(
+                    ui,
+                    &tab_opts,
+                    &layout.sidebar_multipage_tab,
+                    Message::SetSidebarMultipageTab,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Refresh),
+                t!("settings.sidebar_auto_scroll"),
+                Some(t!("settings.sidebar_auto_scroll_desc").into_owned()),
+                layout.sidebar_auto_scroll != def.ui_layout.sidebar_auto_scroll,
+                toggle_switch(
+                    ui,
+                    layout.sidebar_auto_scroll,
+                    Some(Message::ToggleSidebarAutoScroll),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Info),
+                t!("settings.sidebar_props_open"),
+                Some(t!("settings.sidebar_props_open_desc").into_owned()),
+                layout.show_properties_panel != def.ui_layout.show_properties_panel,
+                toggle_switch(
+                    ui,
+                    layout.show_properties_panel,
+                    Some(Message::ToggleProperties),
+                ),
+            ),
+        ],
+    )
+}
+
+fn view_sidebar_appearance_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let layout = &app.config.ui_layout;
+    let width_px = layout.sidebar_width_px;
+    let width_control = row![
+        container(ui_slider(
+            ui,
+            MIN_SIDEBAR_WIDTH_PX..=MAX_SIDEBAR_WIDTH_PX,
+            width_px,
+            4u16,
+            Message::SetSidebarWidth,
+        ))
+        .width(Length::Fixed(ui.tokens.scaled(160.0))),
+        text(format!("{width_px} px"))
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.tabular)
+            .color(ui.palette.text_secondary.to_iced())
+            .width(Length::Fixed(ui.tokens.scaled(48.0)))
+            .align_x(Horizontal::Right),
+    ]
+    .spacing(ui.tokens.spacing.sm)
+    .align_y(Vertical::Center);
+
+    let size_opts = [
+        SegmentedOption::new(FilmstripThumbSize::Compact, t!("settings.thumb_compact")),
+        SegmentedOption::new(FilmstripThumbSize::Standard, t!("settings.thumb_standard")),
+        SegmentedOption::new(FilmstripThumbSize::Large, t!("settings.thumb_large")),
+    ];
+
+    settings_group(
+        ui,
+        Some(t!("settings.group_sidebar_appearance").into_owned()),
+        vec![
+            setting_row_item(
+                ui,
+                Some(IconName::Sliders),
+                t!("settings.sidebar_width"),
+                Some(t!("settings.sidebar_width_desc").into_owned()),
+                width_px != def.ui_layout.sidebar_width_px,
+                width_control,
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Image),
+                t!("settings.sidebar_thumb_size"),
+                Some(t!("settings.sidebar_thumb_size_desc").into_owned()),
+                layout.sidebar_thumb_size != def.ui_layout.sidebar_thumb_size,
+                segmented_control(
+                    ui,
+                    &size_opts,
+                    &layout.sidebar_thumb_size,
+                    Message::SetSidebarThumbSize,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                None,
+                t!("settings.sidebar_show_labels"),
+                Some(t!("settings.sidebar_show_labels_desc").into_owned()),
+                layout.sidebar_show_labels != def.ui_layout.sidebar_show_labels,
+                toggle_switch(
+                    ui,
+                    layout.sidebar_show_labels,
+                    Some(Message::ToggleSidebarShowLabels),
+                ),
+            ),
+        ],
+    )
+}
+
+#[must_use]
+pub fn view_sidebar_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let def = KadrjConfig::default();
+    column![
+        view_page_header(app, ui),
+        view_sidebar_behavior_group(app, &def, ui),
+        view_sidebar_appearance_group(app, &def, ui),
     ]
     .spacing(ui.tokens.spacing.lg)
     .width(Length::Fill)
@@ -1212,6 +1493,44 @@ fn view_wheel_pdf_group<'a>(
     )
 }
 
+fn view_fullscreen_mouse_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let viewer = &app.config.viewer;
+    let opts = vec![
+        DropdownOption::new(FullscreenClickNav::Off, t!("settings.fs_click_off")),
+        DropdownOption::new(FullscreenClickNav::ScreenHalves, t!("settings.fs_click_halves")),
+        DropdownOption::new(
+            FullscreenClickNav::LeftNextRightPrev,
+            t!("settings.fs_click_lr"),
+        ),
+        DropdownOption::new(
+            FullscreenClickNav::LeftNextOnly,
+            t!("settings.fs_click_left_next"),
+        ),
+    ];
+    settings_group(
+        ui,
+        Some(t!("settings.group_fs_mouse").into_owned()),
+        vec![setting_row_item(
+            ui,
+            Some(IconName::Fullscreen),
+            t!("settings.fs_click_nav"),
+            Some(t!("settings.fs_click_nav_desc").into_owned()),
+            viewer.fullscreen_click_nav != def.viewer.fullscreen_click_nav,
+            dropdown(
+                ui,
+                opts,
+                Some(&viewer.fullscreen_click_nav),
+                Length::Fixed(ui.tokens.scaled(260.0)),
+                Message::SetFullscreenClickNav,
+            ),
+        )],
+    )
+}
+
 const fn action_label_key(action: ActionId) -> &'static str {
     match action {
         ActionId::NextItem => "keyact.next_item",
@@ -1442,6 +1761,7 @@ pub fn view_input_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Me
         view_page_header(app, ui),
         view_wheel_image_group(app, &def, ui),
         view_wheel_pdf_group(app, &def, ui),
+        view_fullscreen_mouse_group(app, &def, ui),
         settings_group(
             ui,
             Some(t!("settings.group_keymap").into_owned()),
