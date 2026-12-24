@@ -23,8 +23,8 @@ pub use decode::{
 pub use edit::{
     CropHandle, CropPreset, CropSession, CropUnits, DEFAULT_EDIT_JPEG_QUALITY, DEFAULT_PRINT_DPI,
     EditHistory, EditOp, HistoryEntry, HorizonSession, MAX_RESIZE_DIM, MM_PER_INCH, OrientedRect,
-    ResizePreset, ResizeSession, ResizeUnits, SaveAsReason, SaveError, SaveFormat,
-    SaveImageOptions, SaveOutcome, SavePolicy, angle_from_horizon_line, apply_edit_ops,
+    ResizePreset, ResizePresetAxis, ResizeSession, ResizeUnits, SaveAsReason, SaveError,
+    SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, angle_from_horizon_line, apply_edit_ops,
     apply_edit_ops_rgba, compose_transform_op, overwrite_policy, rgba_frame_to_dynamic,
     save_edited_image, save_rgba_frame, suggest_save_as_filename, transformed_dimensions,
     with_file_save_lock,

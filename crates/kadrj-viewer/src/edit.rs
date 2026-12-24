@@ -17,7 +17,9 @@ pub use history::{
     rgba_frame_to_dynamic,
 };
 pub use horizon_session::{HorizonSession, angle_from_horizon_line};
-pub use resize_session::{MAX_RESIZE_DIM, ResizePreset, ResizeSession, ResizeUnits};
+pub use resize_session::{
+    MAX_RESIZE_DIM, ResizePreset, ResizePresetAxis, ResizeSession, ResizeUnits,
+};
 pub use save::{
     DEFAULT_EDIT_JPEG_QUALITY, SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome,
     SavePolicy, overwrite_policy, save_edited_image, save_rgba_frame, suggest_save_as_filename,

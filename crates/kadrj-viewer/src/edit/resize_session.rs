@@ -12,50 +12,95 @@ pub enum ResizeUnits {
     Percent,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResizePresetAxis {
+    #[default]
+    Width,
+    Height,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizePreset {
-    Width800,
-    Width1024,
-    Width1280,
-    Width1600,
-    Width1920,
-    Width2560,
+    Px800,
+    Px1024,
+    Px1280,
+    Px1600,
+    Px1920,
+    Px2560,
+    Mm100,
+    Mm130,
+    Mm150,
+    Mm180,
+    Mm210,
+    Mm297,
     Percent75,
     Percent50,
     Percent25,
 }
 
 impl ResizePreset {
-    pub const ALL: &'static [Self] = &[
-        Self::Width800,
-        Self::Width1024,
-        Self::Width1280,
-        Self::Width1600,
-        Self::Width1920,
-        Self::Width2560,
-        Self::Percent75,
-        Self::Percent50,
-        Self::Percent25,
+    pub const PX_PRESETS: &'static [Self] = &[
+        Self::Px800,
+        Self::Px1024,
+        Self::Px1280,
+        Self::Px1600,
+        Self::Px1920,
+        Self::Px2560,
     ];
 
-    pub const WIDTH_PRESETS: &'static [Self] = &[
-        Self::Width800,
-        Self::Width1024,
-        Self::Width1280,
-        Self::Width1600,
-        Self::Width1920,
-        Self::Width2560,
+    pub const MM_PRESETS: &'static [Self] = &[
+        Self::Mm100,
+        Self::Mm130,
+        Self::Mm150,
+        Self::Mm180,
+        Self::Mm210,
+        Self::Mm297,
     ];
 
     pub const PERCENT_PRESETS: &'static [Self] =
         &[Self::Percent75, Self::Percent50, Self::Percent25];
 
-    pub const BAR_QUICK: &'static [Self] = &[
-        Self::Width1024,
-        Self::Width1600,
-        Self::Width1920,
-        Self::Percent50,
-    ];
+    pub const BAR_QUICK_PX: &'static [Self] =
+        &[Self::Px1024, Self::Px1600, Self::Px1920, Self::Percent50];
+
+    pub const BAR_QUICK_MM: &'static [Self] =
+        &[Self::Mm100, Self::Mm150, Self::Mm210, Self::Percent50];
+
+    #[must_use]
+    pub const fn px_value(self) -> Option<u32> {
+        match self {
+            Self::Px800 => Some(800),
+            Self::Px1024 => Some(1024),
+            Self::Px1280 => Some(1280),
+            Self::Px1600 => Some(1600),
+            Self::Px1920 => Some(1920),
+            Self::Px2560 => Some(2560),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn mm_value(self) -> Option<f64> {
+        match self {
+            Self::Mm100 => Some(100.0),
+            Self::Mm130 => Some(130.0),
+            Self::Mm150 => Some(150.0),
+            Self::Mm180 => Some(180.0),
+            Self::Mm210 => Some(210.0),
+            Self::Mm297 => Some(297.0),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn percent_value(self) -> Option<f64> {
+        match self {
+            Self::Percent75 => Some(75.0),
+            Self::Percent50 => Some(50.0),
+            Self::Percent25 => Some(25.0),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,6 +108,7 @@ pub struct ResizeSession {
     source_size: (u32, u32),
     target_px: (u32, u32),
     units: ResizeUnits,
+    preset_axis: ResizePresetAxis,
     lock_aspect: bool,
     no_upscale: bool,
     dpi: f64,
@@ -84,6 +130,7 @@ impl ResizeSession {
             source_size: safe,
             target_px: safe,
             units: ResizeUnits::Pixels,
+            preset_axis: ResizePresetAxis::Width,
             lock_aspect: true,
             no_upscale: true,
             dpi: DEFAULT_PRINT_DPI,
@@ -98,6 +145,15 @@ impl ResizeSession {
     #[must_use]
     pub const fn units(&self) -> ResizeUnits {
         self.units
+    }
+
+    #[must_use]
+    pub const fn preset_axis(&self) -> ResizePresetAxis {
+        self.preset_axis
+    }
+
+    pub const fn set_preset_axis(&mut self, axis: ResizePresetAxis) {
+        self.preset_axis = axis;
     }
 
     #[must_use]
@@ -176,18 +232,39 @@ impl ResizeSession {
         }
     }
 
+    #[must_use]
+    pub fn is_preset_available(&self, preset: ResizePreset) -> bool {
+        if !self.no_upscale {
+            return true;
+        }
+        let source_side = match self.preset_axis {
+            ResizePresetAxis::Width => self.source_size.0,
+            ResizePresetAxis::Height => self.source_size.1,
+        };
+        if let Some(px) = preset.px_value() {
+            return px <= source_side;
+        }
+        if let Some(mm) = preset.mm_value() {
+            let target_px = (mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
+            return target_px <= source_side;
+        }
+        true
+    }
+
     pub fn apply_preset(&mut self, preset: ResizePreset) {
         self.lock_aspect = true;
-        match preset {
-            ResizePreset::Width800 => self.set_width_px(800),
-            ResizePreset::Width1024 => self.set_width_px(1024),
-            ResizePreset::Width1280 => self.set_width_px(1280),
-            ResizePreset::Width1600 => self.set_width_px(1600),
-            ResizePreset::Width1920 => self.set_width_px(1920),
-            ResizePreset::Width2560 => self.set_width_px(2560),
-            ResizePreset::Percent75 => self.set_width_percent(75.0),
-            ResizePreset::Percent50 => self.set_width_percent(50.0),
-            ResizePreset::Percent25 => self.set_width_percent(25.0),
+        if let Some(px) = preset.px_value() {
+            match self.preset_axis {
+                ResizePresetAxis::Width => self.set_width_px(px),
+                ResizePresetAxis::Height => self.set_height_px(px),
+            }
+        } else if let Some(mm) = preset.mm_value() {
+            match self.preset_axis {
+                ResizePresetAxis::Width => self.set_width_mm(mm),
+                ResizePresetAxis::Height => self.set_height_mm(mm),
+            }
+        } else if let Some(pct) = preset.percent_value() {
+            self.set_width_percent(pct);
         }
     }
 
@@ -235,24 +312,29 @@ impl ResizeSession {
 
 #[cfg(test)]
 mod tests {
-    use super::{ResizePreset, ResizeSession, ResizeUnits};
+    use super::{ResizePreset, ResizePresetAxis, ResizeSession, ResizeUnits};
 
     #[test]
     fn presets_respect_aspect_lock_and_no_upscale_toggle() {
-        assert_eq!(ResizePreset::ALL.len(), 9);
         let mut small = ResizeSession::new(800, 600);
-        small.apply_preset(ResizePreset::Width1920);
+        assert!(small.is_preset_available(ResizePreset::Px800));
+        assert!(!small.is_preset_available(ResizePreset::Px1920));
+        assert!(!small.is_preset_available(ResizePreset::Mm100));
+        assert!(small.is_preset_available(ResizePreset::Percent50));
+
+        small.apply_preset(ResizePreset::Px1920);
         assert_eq!(small.effective_dimensions(), (800, 600));
         assert!(small.is_unchanged());
 
         small.set_no_upscale(false);
+        assert!(small.is_preset_available(ResizePreset::Px1920));
         assert_eq!(small.effective_dimensions(), (1920, 1440));
         assert!(!small.is_unchanged());
 
-        small.apply_preset(ResizePreset::Width2560);
+        small.apply_preset(ResizePreset::Px2560);
         assert_eq!(small.effective_dimensions(), (2560, 1920));
 
-        small.apply_preset(ResizePreset::Width1280);
+        small.apply_preset(ResizePreset::Px1280);
         assert_eq!(small.effective_dimensions(), (1280, 960));
 
         small.apply_preset(ResizePreset::Percent75);
@@ -261,6 +343,22 @@ mod tests {
         assert_eq!(small.effective_dimensions(), (400, 300));
         small.apply_preset(ResizePreset::Percent25);
         assert_eq!(small.effective_dimensions(), (200, 150));
+    }
+
+    #[test]
+    fn height_axis_and_mm_presets_scale_proportionally_and_gate_availability() {
+        let mut session = ResizeSession::new(3000, 1500);
+        session.set_preset_axis(ResizePresetAxis::Height);
+        assert!(session.is_preset_available(ResizePreset::Px1280));
+        assert!(!session.is_preset_available(ResizePreset::Px1600));
+        assert!(session.is_preset_available(ResizePreset::Mm100));
+        assert!(!session.is_preset_available(ResizePreset::Mm150));
+
+        session.apply_preset(ResizePreset::Px1024);
+        assert_eq!(session.effective_dimensions(), (2048, 1024));
+
+        session.apply_preset(ResizePreset::Mm100);
+        assert_eq!(session.effective_dimensions(), (2362, 1181));
     }
 
     #[test]

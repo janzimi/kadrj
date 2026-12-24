@@ -48,11 +48,11 @@ use kadrj_viewer::{
     ActionId, Binding, CatalogSort, CropPreset, CropUnits, DEFAULT_SVG_MAX_RENDER_SIDE,
     DEFAULT_ZOOM_STEP, DecodedMedia, EditOp, FitResult, FolderCatalog, FolderWatcher, ImageFitter,
     InputMode, Keymap, MediaKind, MediaProperties, MouseButton, MouseInput, PhysicalKey,
-    PreloadOutcome, Preloader, QatActionId, ReservedSpace, ResizePreset, ResizeUnits, RgbaFrame,
-    SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId, ViewportSize, WatchEvent,
-    ZoomMode, classify_path, decode_image_path, format_label_from_path, format_title,
-    read_properties, reorder_tool_action, reset_bottom_bar_layout, set_action_placement,
-    toggle_qat_action, toggle_token,
+    PreloadOutcome, Preloader, QatActionId, ReservedSpace, ResizePreset, ResizePresetAxis,
+    ResizeUnits, RgbaFrame, SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId,
+    ViewportSize, WatchEvent, ZoomMode, classify_path, decode_image_path, format_label_from_path,
+    format_title, read_properties, reorder_tool_action, reset_bottom_bar_layout,
+    set_action_placement, toggle_qat_action, toggle_token,
 };
 use rust_i18n::t;
 
@@ -315,6 +315,7 @@ pub enum Message {
     EditStepHorizon(i32),
     EditToggleHorizonAutoCrop,
     EditApplyResizePreset(ResizePreset),
+    EditSetResizePresetAxis(ResizePresetAxis),
     EditSetResizeUnits(ResizeUnits),
     EditResizeWidthChanged(String),
     EditResizeHeightChanged(String),
@@ -5032,6 +5033,10 @@ impl KadrjApp {
             Message::EditToggleHorizonAutoCrop => self.handle_horizon_auto_crop(),
             Message::EditApplyResizePreset(preset) => {
                 self.handle_resize_preset(preset);
+                Task::none()
+            }
+            Message::EditSetResizePresetAxis(axis) => {
+                self.handle_resize_preset_axis(axis);
                 Task::none()
             }
             Message::EditSetResizeUnits(units) => {

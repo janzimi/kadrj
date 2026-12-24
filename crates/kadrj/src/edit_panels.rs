@@ -10,7 +10,8 @@ use kadrj_ui::{
     toggle_switch, toolbar_separator, ui_slider, ui_tooltip,
 };
 use kadrj_viewer::{
-    CropPreset, CropSession, CropUnits, HorizonSession, ResizePreset, ResizeSession, ResizeUnits,
+    CropPreset, CropSession, CropUnits, HorizonSession, ResizePreset, ResizePresetAxis,
+    ResizeSession, ResizeUnits,
 };
 use rust_i18n::t;
 
@@ -45,18 +46,17 @@ fn crop_preset_label(preset: CropPreset) -> String {
     }
 }
 
-const fn resize_preset_label(preset: ResizePreset) -> &'static str {
-    match preset {
-        ResizePreset::Width800 => "↔ 800 px",
-        ResizePreset::Width1024 => "↔ 1024 px",
-        ResizePreset::Width1280 => "↔ 1280 px",
-        ResizePreset::Width1600 => "↔ 1600 px",
-        ResizePreset::Width1920 => "↔ 1920 px",
-        ResizePreset::Width2560 => "↔ 2560 px",
-        ResizePreset::Percent75 => "75%",
-        ResizePreset::Percent50 => "50%",
-        ResizePreset::Percent25 => "25%",
+fn resize_preset_label(preset: ResizePreset) -> String {
+    if let Some(px) = preset.px_value() {
+        return format!("{px} {}", t!("edit.unit_px"));
     }
+    if let Some(mm) = preset.mm_value() {
+        return format!("{} {}", mm.round() as u32, t!("edit.unit_mm"));
+    }
+    if let Some(pct) = preset.percent_value() {
+        return format!("{}%", pct.round() as u32);
+    }
+    String::new()
 }
 
 fn section_label<'a>(ui: &UiTheme, label: impl Into<String>) -> Element<'a, Message> {
@@ -128,13 +128,21 @@ fn preset_chip<'a>(
     ui: &UiTheme,
     label: impl Into<String>,
     active: bool,
-    on_press: Message,
+    on_press: Option<Message>,
 ) -> Element<'a, Message> {
+    let enabled = on_press.is_some();
     let accent_border = ui.palette.accent_border.to_iced();
     let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
     let hover_bg = ui.palette.surface_hover.to_iced();
-    let border_idle = ui.palette.border.to_iced();
-    let fg = if active {
+    let disabled_bg = ui.palette.surface_sunken.to_iced();
+    let border_idle = if enabled {
+        ui.palette.border.to_iced()
+    } else {
+        ui.palette.border.to_iced_alpha(0.45)
+    };
+    let fg = if !enabled {
+        ui.palette.text_muted.to_iced_alpha(0.55)
+    } else if active {
         ui.palette.accent_fg.to_iced()
     } else {
         ui.palette.text_primary.to_iced()
@@ -158,11 +166,14 @@ fn preset_chip<'a>(
     )
     .width(Length::Fill)
     .padding(Padding::from([5.0, 6.0]))
-    .on_press(on_press)
+    .on_press_maybe(on_press)
     .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let hovered =
+            enabled && matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(if active {
+            background: Some(Background::Color(if !enabled {
+                disabled_bg
+            } else if active {
                 accent_soft
             } else if hovered {
                 hover_bg
@@ -171,7 +182,11 @@ fn preset_chip<'a>(
             })),
             text_color: fg,
             border: Border {
-                color: if active { accent_border } else { border_idle },
+                color: if active && enabled {
+                    accent_border
+                } else {
+                    border_idle
+                },
                 width: 1.0,
                 radius: radius.into(),
             },
@@ -395,7 +410,7 @@ fn view_crop_sidebar<'a>(
                 ui,
                 crop_preset_label(preset),
                 preset == active_preset,
-                Message::EditSetCropPreset(preset),
+                Some(Message::EditSetCropPreset(preset)),
             ));
         }
         presets_grid = presets_grid.push(line);
@@ -723,30 +738,128 @@ fn view_horizon_bar<'a>(
     edit_bar_shell(ui, at_top, content)
 }
 
-fn view_resize_presets_grid<'a>(ui: &UiTheme) -> Element<'a, Message> {
-    let mut grid = Column::new().spacing(6);
-    for pair in ResizePreset::WIDTH_PRESETS.chunks(2) {
-        let mut line = Row::new().spacing(6);
-        for &preset in pair {
-            line = line.push(preset_chip(
-                ui,
-                resize_preset_label(preset),
-                false,
-                Message::EditApplyResizePreset(preset),
-            ));
-        }
-        grid = grid.push(line);
-    }
+fn view_resize_axis_switcher<'a>(
+    ui: &UiTheme,
+    active_axis: ResizePresetAxis,
+) -> Element<'a, Message> {
+    let track_bg = ui.palette.surface_sunken.to_iced();
+    let track_border = ui.palette.border.to_iced();
+    let radius = ui.tokens.radius.md;
+
+    let tab = |axis: ResizePresetAxis, label: String| -> Element<'a, Message> {
+        let selected = axis == active_axis;
+        let active_bg = ui.palette.surface_raised.to_iced();
+        let hover_bg = ui.palette.surface_hover.to_iced();
+        let fg = if selected {
+            ui.palette.text_primary.to_iced()
+        } else {
+            ui.palette.text_secondary.to_iced()
+        };
+        let tab_radius = ui.tokens.radius.sm;
+
+        button(
+            container(
+                text(label)
+                    .size(ui.tokens.text.caption)
+                    .font(if selected {
+                        ui.tokens.fonts.semibold
+                    } else {
+                        ui.tokens.fonts.regular
+                    })
+                    .color(fg),
+            )
+            .width(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+        )
+        .width(Length::FillPortion(1))
+        .padding(Padding::from([4.0, 6.0]))
+        .on_press(Message::EditSetResizePresetAxis(axis))
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if selected {
+                    active_bg
+                } else if hovered {
+                    hover_bg
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: fg,
+                border: Border {
+                    radius: tab_radius.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
+    };
+
+    container(
+        row![
+            tab(
+                ResizePresetAxis::Width,
+                format!("↔ {}", t!("edit.resize_by_width")),
+            ),
+            tab(
+                ResizePresetAxis::Height,
+                format!("↕ {}", t!("edit.resize_by_height")),
+            ),
+        ]
+        .spacing(2)
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding(2.0)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(track_bg)),
+        border: Border {
+            color: track_border,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn view_resize_presets_block<'a>(ui: &UiTheme, session: &ResizeSession) -> Element<'a, Message> {
     let mut pct_row = Row::new().spacing(6);
     for &preset in ResizePreset::PERCENT_PRESETS {
         pct_row = pct_row.push(preset_chip(
             ui,
             resize_preset_label(preset),
             false,
-            Message::EditApplyResizePreset(preset),
+            Some(Message::EditApplyResizePreset(preset)),
         ));
     }
-    grid.push(pct_row).into()
+
+    let side_presets = if session.units() == ResizeUnits::Millimeters {
+        ResizePreset::MM_PRESETS
+    } else {
+        ResizePreset::PX_PRESETS
+    };
+    let mut grid = Column::new().spacing(6);
+    for pair in side_presets.chunks(2) {
+        let mut line = Row::new().spacing(6);
+        for &preset in pair {
+            let msg = session
+                .is_preset_available(preset)
+                .then_some(Message::EditApplyResizePreset(preset));
+            line = line.push(preset_chip(ui, resize_preset_label(preset), false, msg));
+        }
+        grid = grid.push(line);
+    }
+
+    column![
+        pct_row,
+        hairline_h(ui),
+        view_resize_axis_switcher(ui, session.preset_axis()),
+        grid,
+    ]
+    .spacing(8)
+    .into()
 }
 
 fn view_resize_sidebar<'a>(
@@ -807,7 +920,7 @@ fn view_resize_sidebar<'a>(
         .spacing(6)
         .align_y(Vertical::Center),
         section_label(ui, t!("edit.resize_presets")),
-        view_resize_presets_grid(ui),
+        view_resize_presets_block(ui, session),
         hairline_h(ui),
         labeled_toggle_row(
             ui,
@@ -843,6 +956,55 @@ fn view_resize_sidebar<'a>(
     )
 }
 
+fn view_resize_bar_presets<'a>(ui: &UiTheme, session: &ResizeSession) -> Element<'a, Message> {
+    let (axis_glyph, axis_tip, next_axis) = match session.preset_axis() {
+        ResizePresetAxis::Width => (
+            "↔",
+            t!("edit.resize_by_width").into_owned(),
+            ResizePresetAxis::Height,
+        ),
+        ResizePresetAxis::Height => (
+            "↕",
+            t!("edit.resize_by_height").into_owned(),
+            ResizePresetAxis::Width,
+        ),
+    };
+    let axis_btn = ui_tooltip(
+        ui,
+        action_button(
+            ui,
+            axis_glyph,
+            None,
+            ButtonTone::Secondary,
+            Some(Message::EditSetResizePresetAxis(next_axis)),
+        ),
+        axis_tip,
+        TooltipPosition::Top,
+    );
+    let quick = if session.units() == ResizeUnits::Millimeters {
+        ResizePreset::BAR_QUICK_MM
+    } else {
+        ResizePreset::BAR_QUICK_PX
+    };
+    let mut presets_row = Row::new()
+        .spacing(4)
+        .align_y(Vertical::Center)
+        .push(axis_btn);
+    for &preset in quick {
+        let msg = session
+            .is_preset_available(preset)
+            .then_some(Message::EditApplyResizePreset(preset));
+        presets_row = presets_row.push(action_button(
+            ui,
+            resize_preset_label(preset),
+            None,
+            ButtonTone::Ghost,
+            msg,
+        ));
+    }
+    presets_row.into()
+}
+
 fn view_resize_bar<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
@@ -859,16 +1021,7 @@ fn view_resize_bar<'a>(
     let (eff_w, eff_h) = session.effective_dimensions();
     let changed = !session.is_unchanged();
 
-    let mut presets_row = Row::new().spacing(4).align_y(Vertical::Center);
-    for &preset in ResizePreset::BAR_QUICK {
-        presets_row = presets_row.push(action_button(
-            ui,
-            resize_preset_label(preset),
-            None,
-            ButtonTone::Ghost,
-            Some(Message::EditApplyResizePreset(preset)),
-        ));
-    }
+    let presets_row = view_resize_bar_presets(ui, session);
 
     let size_group = row![
         text_field(

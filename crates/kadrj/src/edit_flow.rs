@@ -10,10 +10,10 @@ use kadrj_platform::{EditPanelPosition, normalize_file_state_key};
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CropHandle, CropPreset, CropSession, CropUnits, DecodedMedia, EditHistory, EditOp,
-    FolderWatcher, HorizonSession, ReservedSpace, ResizePreset, ResizeSession, ResizeUnits,
-    RgbaFrame, SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy,
-    TargetPage, apply_edit_ops_rgba, overwrite_policy, read_properties, save_rgba_frame,
-    suggest_save_as_filename,
+    FolderWatcher, HorizonSession, ReservedSpace, ResizePreset, ResizePresetAxis, ResizeSession,
+    ResizeUnits, RgbaFrame, SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome,
+    SavePolicy, TargetPage, apply_edit_ops_rgba, overwrite_policy, read_properties,
+    save_rgba_frame, suggest_save_as_filename,
 };
 use rust_i18n::t;
 
@@ -59,6 +59,7 @@ enum ReopenToolSpec {
     },
     Resize {
         units: ResizeUnits,
+        preset_axis: ResizePresetAxis,
         lock_aspect: bool,
         no_upscale: bool,
     },
@@ -182,6 +183,7 @@ impl KadrjApp {
             }),
             ActiveEditTool::Resize(session) => Some(ReopenToolSpec::Resize {
                 units: session.units(),
+                preset_axis: session.preset_axis(),
                 lock_aspect: session.lock_aspect(),
                 no_upscale: session.no_upscale(),
             }),
@@ -214,11 +216,13 @@ impl KadrjApp {
             }
             ReopenToolSpec::Resize {
                 units,
+                preset_axis,
                 lock_aspect,
                 no_upscale,
             } => {
                 let mut session = ResizeSession::new(frame.width, frame.height);
                 session.set_units(units);
+                session.set_preset_axis(preset_axis);
                 session.set_lock_aspect(lock_aspect);
                 session.set_no_upscale(no_upscale);
                 self.edit.active_tool = Some(ActiveEditTool::Resize(session));
@@ -624,9 +628,17 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_resize_preset(&mut self, preset: ResizePreset) {
-        if let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() {
+        if let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut()
+            && session.is_preset_available(preset)
+        {
             session.apply_preset(preset);
             self.sync_resize_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_resize_preset_axis(&mut self, axis: ResizePresetAxis) {
+        if let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() {
+            session.set_preset_axis(axis);
         }
     }
 
