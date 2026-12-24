@@ -45,22 +45,25 @@ use kadrj_ui::{
     icon, toast_card,
 };
 use kadrj_viewer::{
-    ActionId, Binding, CatalogSort, DEFAULT_SVG_MAX_RENDER_SIDE, DEFAULT_ZOOM_STEP, DecodedMedia,
-    FitResult, FolderCatalog, FolderWatcher, ImageFitter, InputMode, Keymap, MediaKind,
-    MediaProperties, MouseButton, MouseInput, PhysicalKey, PreloadOutcome, Preloader, QatActionId,
-    ReservedSpace, RgbaFrame, SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId,
-    ViewportSize, WatchEvent, ZoomMode, classify_path, decode_image_path, format_label_from_path,
-    format_title, read_properties, reorder_tool_action, reset_bottom_bar_layout,
-    set_action_placement, toggle_qat_action, toggle_token,
+    ActionId, Binding, CatalogSort, CropPreset, CropUnits, DEFAULT_SVG_MAX_RENDER_SIDE,
+    DEFAULT_ZOOM_STEP, DecodedMedia, EditOp, FitResult, FolderCatalog, FolderWatcher, ImageFitter,
+    InputMode, Keymap, MediaKind, MediaProperties, MouseButton, MouseInput, PhysicalKey,
+    PreloadOutcome, Preloader, QatActionId, ReservedSpace, ResizePreset, ResizeUnits, RgbaFrame,
+    SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId, ViewportSize, WatchEvent,
+    ZoomMode, classify_path, decode_image_path, format_label_from_path, format_title,
+    read_properties, reorder_tool_action, reset_bottom_bar_layout, set_action_placement,
+    toggle_qat_action, toggle_token,
 };
 use rust_i18n::t;
 
 use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_capsule};
+use crate::edit_flow::{ActiveEditTool, EditSaveResult, EditState, PendingUnsavedAction};
+use crate::edit_panels::view_active_edit_panel;
 use crate::input::{map_modifiers, map_physical_key};
 use crate::overlays::{
     floating_toolbar_bounds_size, floating_toolbar_origin, px_to_floating_rel,
     rel_permille_from_ratio, view_active_popover, view_boundary_nav_confirm_dialog,
-    view_edge_nav_buttons, view_floating_toolbar,
+    view_edge_nav_buttons, view_floating_toolbar, view_unsaved_edits_dialog,
 };
 use crate::settings_sections::parse_hex_accent;
 use crate::settings_view::{
@@ -72,8 +75,8 @@ use crate::sidebars::{
 use crate::thumb_worker::{FileThumbWorker, MAX_FILE_THUMB_SIDE, downscale_rgba};
 use crate::top_bar::{top_bar_chrome_metrics, view_top_bar};
 use crate::viewer_canvas::{
-    CanvasContent, CanvasEvent, EdgeHoverZone, PDF_VIEWPORT_PADDING, PdfDrawData, ViewTransform,
-    ViewerCanvas, pdf_layout_origin, transform_rgba_frame,
+    CanvasContent, CanvasEvent, EdgeHoverZone, PDF_VIEWPORT_PADDING, PdfDrawData, ViewerCanvas,
+    pdf_layout_origin,
 };
 
 const POLL_TICK_MS: u64 = 16;
@@ -199,6 +202,7 @@ pub enum Message {
     ToggleResetZoomOnWindowShrink,
     ToggleRememberFileState,
     ClearFileStates,
+    ToggleBackupOriginalToTrash,
     SetDefaultImageZoom(ImageDefaultZoom),
     SetDefaultPdfZoom(PdfDefaultZoom),
     SetNavBoundaryImages(FileNavBoundaryMode),
@@ -293,6 +297,29 @@ pub enum Message {
         generation: u64,
         props: Option<MediaProperties>,
     },
+    SaveAsDialogPicked(Option<PathBuf>),
+    EditSaveCompleted(EditSaveResult),
+    UnsavedEditsSave,
+    UnsavedEditsDiscard,
+    UnsavedEditsCancel,
+    EditSetCropPreset(CropPreset),
+    EditSetCropUnits(CropUnits),
+    EditCropWidthChanged(String),
+    EditCropHeightChanged(String),
+    EditSwitchToCrop,
+    EditSwitchToHorizon,
+    EditSetHorizonDegrees(f32),
+    EditStepHorizon(i32),
+    EditToggleHorizonAutoCrop,
+    EditApplyResizePreset(ResizePreset),
+    EditSetResizeUnits(ResizeUnits),
+    EditResizeWidthChanged(String),
+    EditResizeHeightChanged(String),
+    EditToggleResizeLockAspect,
+    EditToggleResizeNoUpscale,
+    EditResetTool,
+    EditApplyTool,
+    EditCancelTool,
 }
 
 struct BgScanResult {
@@ -320,7 +347,7 @@ pub(crate) struct SvgRenderState {
 }
 
 impl SvgRenderState {
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.overlay = None;
         self.last_region = None;
         self.debounce = None;
@@ -350,7 +377,7 @@ impl AnimPlaybackState {
 }
 
 #[derive(Debug, Clone)]
-enum PendingImageZoom {
+pub(crate) enum PendingImageZoom {
     DefaultImage,
     SavedState(FileViewState),
     KeepIfSameDims,
@@ -392,6 +419,16 @@ pub(crate) struct FrameTransitionState {
     pub(crate) active_image_seq: u64,
     pending_image: Option<PendingImageCommit>,
     pub(crate) stale_visual: Option<StaleVisual>,
+}
+
+impl FrameTransitionState {
+    pub(crate) fn pending_source(&self) -> Option<&RgbaFrame> {
+        self.pending_image.as_ref().map(|p| &p.source)
+    }
+
+    pub(crate) fn pending_displayed(&self) -> Option<&RgbaFrame> {
+        self.pending_image.as_ref().map(|p| &p.transformed)
+    }
 }
 
 pub struct AppBoot {
@@ -483,7 +520,7 @@ pub struct KadrjApp {
     pub(crate) source_rgba: Option<RgbaFrame>,
     pub(crate) active_rgba: Option<RgbaFrame>,
     pub(crate) frame_state: FrameTransitionState,
-    pub(crate) view_transform: ViewTransform,
+    pub(crate) edit: EditState,
     pub(crate) active_properties: Option<MediaProperties>,
     pub(crate) media_generation: u64,
     pub(crate) load_error: Option<String>,
@@ -767,7 +804,7 @@ impl KadrjApp {
             source_rgba: None,
             active_rgba: None,
             frame_state: FrameTransitionState::default(),
-            view_transform: ViewTransform::IDENTITY,
+            edit: EditState::default(),
             active_properties: None,
             media_generation: 0,
             load_error: None,
@@ -850,12 +887,13 @@ impl KadrjApp {
     }
 
     pub fn app_title(&self) -> String {
+        let marker = if self.has_unsaved_edits() { "• " } else { "" };
         if let Some(path) = &self.active_path
             && let Some(name) = path.file_name()
         {
-            return format!("{} — KadrJ", name.to_string_lossy());
+            return format!("{marker}{} — KadrJ", name.to_string_lossy());
         }
-        t!("app.name").into_owned()
+        format!("{marker}{}", t!("app.name"))
     }
 
     pub fn resolved_variant(&self) -> ThemeVariant {
@@ -1094,8 +1132,8 @@ impl KadrjApp {
                 let prev = self.file_states.get(&path).cloned().unwrap_or_default();
                 let state = FileViewState {
                     page_index: self.current_page,
-                    quarter_turns_cw: self.view_transform.quarter_turns_cw % 4,
-                    flip_x: self.view_transform.flip_x,
+                    quarter_turns_cw: 0,
+                    flip_x: false,
                     last_opened_secs: 0,
                     ..prev
                 };
@@ -1116,8 +1154,8 @@ impl KadrjApp {
             pdf_scroll_x: pdf_scroll.0,
             pdf_scroll_y: pdf_scroll.1,
             page_index: self.current_page,
-            quarter_turns_cw: self.view_transform.quarter_turns_cw % 4,
-            flip_x: self.view_transform.flip_x,
+            quarter_turns_cw: 0,
+            flip_x: false,
             last_opened_secs: 0,
         };
         self.file_states.upsert(&path, state);
@@ -1296,6 +1334,13 @@ impl KadrjApp {
     }
 
     pub(crate) fn active_input_mode(&self) -> InputMode {
+        if let Some(tool) = &self.edit.active_tool {
+            return match tool {
+                ActiveEditTool::Crop(_) => InputMode::Crop,
+                ActiveEditTool::Horizon { .. } => InputMode::Horizon,
+                ActiveEditTool::Resize(_) => InputMode::Viewer,
+            };
+        }
         if self.fullscreen {
             InputMode::Fullscreen
         } else if self.is_pdf_active() {
@@ -1329,10 +1374,10 @@ impl KadrjApp {
                 (w.round() as u32, h.round() as u32)
             })
         } else {
-            self.active_media
+            self.active_rgba
                 .as_ref()
-                .map(|m| m.dimensions())
-                .or_else(|| self.active_rgba.as_ref().map(|f| (f.width, f.height)))
+                .map(|f| (f.width, f.height))
+                .or_else(|| self.active_media.as_ref().map(|m| m.dimensions()))
         };
         let size_bytes = self
             .active_properties
@@ -1406,7 +1451,14 @@ impl KadrjApp {
         }
     }
 
-    fn open_target_path(&mut self, path: PathBuf, rescan_folder: bool) -> Task<Message> {
+    pub(crate) fn open_target_path(&mut self, path: PathBuf, rescan_folder: bool) -> Task<Message> {
+        if self.has_unsaved_edits() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::OpenTarget {
+                path,
+                rescan_folder,
+            });
+            return Task::none();
+        }
         let (target_file, target_dir) = if path.is_dir() {
             (None, Some(path))
         } else {
@@ -1660,7 +1712,7 @@ impl KadrjApp {
         self.source_rgba = None;
         self.active_rgba = None;
         self.active_properties = None;
-        self.view_transform = ViewTransform::IDENTITY;
+        self.reset_edit_state();
         self.pending_target_page = effective_target;
         self.current_page = 0;
         self.anim.reset();
@@ -1788,20 +1840,17 @@ impl KadrjApp {
         Task::batch(tasks)
     }
 
-    fn schedule_frame_commit(
+    pub(crate) fn schedule_frame_commit(
         &mut self,
-        frame: &RgbaFrame,
+        source: RgbaFrame,
+        displayed: RgbaFrame,
         zoom: PendingImageZoom,
         autofit: bool,
         rerender_svg: bool,
     ) -> Task<Message> {
-        let transformed = transform_rgba_frame(frame, self.view_transform);
-        let needs_gpu_alloc = transformed.pixels.len() > GPU_SYNC_UPLOAD_LIMIT;
-        let handle = ImageHandle::from_rgba(
-            transformed.width,
-            transformed.height,
-            transformed.pixels.clone(),
-        );
+        let needs_gpu_alloc = displayed.pixels.len() > GPU_SYNC_UPLOAD_LIMIT;
+        let handle =
+            ImageHandle::from_rgba(displayed.width, displayed.height, displayed.pixels.clone());
         self.frame_state.active_image_seq = self.frame_state.active_image_seq.saturating_add(1);
         let seq = self.frame_state.active_image_seq;
         let generation = self.media_generation;
@@ -1809,8 +1858,8 @@ impl KadrjApp {
         let commit = PendingImageCommit {
             seq,
             handle,
-            source: frame.clone(),
-            transformed,
+            source,
+            transformed: displayed,
             zoom,
             autofit,
             rerender_svg,
@@ -1826,36 +1875,6 @@ impl KadrjApp {
             self.frame_state.pending_image = None;
             self.apply_committed_frame(commit, None)
         }
-    }
-
-    fn apply_view_transform_change(&mut self, update: fn(&mut ViewTransform)) -> Task<Message> {
-        if self.is_pdf_active() {
-            self.show_toast(
-                ToastTone::Info,
-                t!("msg.future_feature"),
-                Some("v0.3".into()),
-            );
-            return Task::none();
-        }
-        let Some(src) = self
-            .frame_state
-            .pending_image
-            .as_ref()
-            .map(|pending| pending.source.clone())
-            .or_else(|| self.source_rgba.clone())
-        else {
-            return Task::none();
-        };
-        self.svg_state.clear();
-        update(&mut self.view_transform);
-        let deg = self.view_transform.degrees_cw();
-        let osd = if self.view_transform.flip_x {
-            format!("{deg}° ↔")
-        } else {
-            format!("{deg}°")
-        };
-        self.show_osd(osd);
-        self.schedule_frame_commit(&src, PendingImageZoom::KeepIfSameDims, false, false)
     }
 
     fn activate_decoded_media(
@@ -1874,12 +1893,6 @@ impl KadrjApp {
         };
         self.current_page = page_idx;
         self.apply_filmstrip_auto_visibility(pages > 1);
-        if let Some(st) = &saved_state {
-            self.view_transform = ViewTransform {
-                quarter_turns_cw: st.quarter_turns_cw % 4,
-                flip_x: st.flip_x,
-            };
-        }
 
         self.svg_state.clear();
         self.active_media = Some(Arc::clone(media));
@@ -1903,7 +1916,7 @@ impl KadrjApp {
         };
         let is_svg = matches!(media.as_ref(), DecodedMedia::VectorSvg(_));
         let primary = media.primary_frame().clone();
-        tasks.push(self.schedule_frame_commit(&primary, zoom, true, is_svg));
+        tasks.push(self.schedule_frame_commit(primary.clone(), primary, zoom, true, is_svg));
         Task::batch(tasks)
     }
 
@@ -1924,7 +1937,7 @@ impl KadrjApp {
     }
 
     fn schedule_svg_rerender(&mut self) {
-        if self.view_transform.is_identity()
+        if self.is_image_unedited()
             && self
                 .active_media
                 .as_ref()
@@ -1936,7 +1949,7 @@ impl KadrjApp {
     }
 
     fn maybe_rerender_svg(&mut self) -> Task<Message> {
-        if !self.view_transform.is_identity() {
+        if !self.is_image_unedited() {
             return Task::none();
         }
         let Some(media) = self.active_media.as_ref() else {
@@ -2441,7 +2454,18 @@ impl KadrjApp {
         pages_task
     }
 
-    fn open_catalog_entry_at(&mut self, index: usize, target_page: TargetPage) -> Task<Message> {
+    pub(crate) fn open_catalog_entry_at(
+        &mut self,
+        index: usize,
+        target_page: TargetPage,
+    ) -> Task<Message> {
+        if self.has_unsaved_edits() {
+            if index < self.catalog.len() && self.catalog.current_index() != Some(index) {
+                self.edit.pending_unsaved =
+                    Some(PendingUnsavedAction::SelectCatalog { index, target_page });
+            }
+            return Task::none();
+        }
         if let Some(entry) = self.catalog.select_index(index) {
             let path = entry.path.clone();
             return self.begin_load_file(path, target_page);
@@ -2640,6 +2664,9 @@ impl KadrjApp {
                         }
                     }
                     WatchEvent::FileModified(modified_path) => {
+                        if self.is_recent_self_save(&modified_path) {
+                            continue;
+                        }
                         self.preloader.invalidate_path(&modified_path);
                         if self.active_path.as_deref() == Some(modified_path.as_path()) {
                             tasks.push(self.begin_load_file(
@@ -2824,7 +2851,8 @@ impl KadrjApp {
                 self.anim.last_step = now;
                 let frame = anim.frames[self.anim.frame_index].frame.clone();
                 tasks.push(self.schedule_frame_commit(
-                    &frame,
+                    frame.clone(),
+                    frame,
                     PendingImageZoom::Unchanged,
                     false,
                     false,
@@ -3128,13 +3156,21 @@ impl KadrjApp {
                 Task::none()
             }
             ActionId::PasteImage => self.paste_clipboard_image(),
+            ActionId::Undo => self.handle_undo(),
+            ActionId::Redo => self.handle_redo(),
+            ActionId::Save => self.handle_save_overwrite(),
+            ActionId::SaveAs => self.handle_save_as_dialog(),
             ActionId::DeleteToTrash => self.delete_active_to_trash(),
             ActionId::OpenSettings => {
                 self.open_settings(None);
                 Task::none()
             }
             ActionId::EscapeOrExit => {
-                if self.pending_boundary_nav.is_some() {
+                if self.is_editing_tool_active() {
+                    return self.cancel_edit_tool();
+                } else if self.edit.pending_unsaved.is_some() {
+                    self.cancel_unsaved_prompt();
+                } else if self.pending_boundary_nav.is_some() {
                     self.pending_boundary_nav = None;
                 } else if self.settings_reset_confirm {
                     self.settings_reset_confirm = false;
@@ -3339,7 +3375,11 @@ impl KadrjApp {
         }
     }
 
-    fn paste_clipboard_image(&mut self) -> Task<Message> {
+    pub(crate) fn paste_clipboard_image(&mut self) -> Task<Message> {
+        if self.has_unsaved_edits() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::PasteClipboard);
+            return Task::none();
+        }
         let Ok(clip) = paste_rgba_image() else {
             return Task::none();
         };
@@ -3351,11 +3391,17 @@ impl KadrjApp {
         self.clear_pdf_buffers();
         self.active_path = None;
         self.svg_state.clear();
-        self.view_transform = ViewTransform::IDENTITY;
+        self.reset_edit_state();
         self.apply_filmstrip_auto_visibility(false);
         self.active_media = Some(Arc::new(DecodedMedia::Static(frame.clone())));
         self.show_toast(ToastTone::Info, t!("msg.pasted_image"), None);
-        self.schedule_frame_commit(&frame, PendingImageZoom::DefaultImage, false, false)
+        self.schedule_frame_commit(
+            frame.clone(),
+            frame,
+            PendingImageZoom::DefaultImage,
+            false,
+            false,
+        )
     }
 
     fn delete_active_to_trash(&mut self) -> Task<Message> {
@@ -3638,7 +3684,7 @@ impl KadrjApp {
                 self.drop_hovered = false;
                 self.open_target_path(path, true)
             }
-            Event::Window(window::Event::CloseRequested) => self.shutdown_and_exit(),
+            Event::Window(window::Event::CloseRequested) => self.request_close_window(),
             Event::Mouse(iced::mouse::Event::CursorLeft) => {
                 self.handle_cursor_left();
                 Task::none()
@@ -3678,6 +3724,12 @@ impl KadrjApp {
                 ..
             }) => {
                 self.held_modifiers = map_modifiers(modifiers);
+                if self.edit.pending_unsaved.is_some() {
+                    if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
+                        self.cancel_unsaved_prompt();
+                    }
+                    return Task::none();
+                }
                 if self.pending_boundary_nav.is_some() {
                     return self.handle_boundary_dialog_key(physical_key);
                 }
@@ -3690,6 +3742,9 @@ impl KadrjApp {
                             return self.handle_action(ActionId::EscapeOrExit);
                         }
                         return Task::none();
+                    }
+                    if self.is_editing_tool_active() && key == PhysicalKey::Enter {
+                        return self.apply_active_edit_tool();
                     }
                     let binding = Binding::key_with(self.held_modifiers, key);
                     if let Some(action) = self.keymap.resolve(self.active_input_mode(), binding) {
@@ -3881,6 +3936,25 @@ impl KadrjApp {
                 }
                 Task::none()
             }
+            CanvasEvent::CropDragStart(handle) => {
+                self.handle_crop_drag_start(handle);
+                Task::none()
+            }
+            CanvasEvent::CropDragUpdate { dx, dy } => {
+                self.handle_crop_drag_update(dx, dy);
+                Task::none()
+            }
+            CanvasEvent::CropDragEnd => {
+                self.handle_crop_drag_end();
+                Task::none()
+            }
+            CanvasEvent::HorizonLineUpdate { start, end } => {
+                self.handle_horizon_line_update(start, end);
+                Task::none()
+            }
+            CanvasEvent::HorizonLineCommit { start, end } => {
+                self.handle_horizon_line_commit(start, end)
+            }
         }
     }
 
@@ -3929,7 +4003,7 @@ impl KadrjApp {
         }
     }
 
-    fn shutdown_and_exit(&mut self) -> Task<Message> {
+    pub(crate) fn shutdown_and_exit(&mut self) -> Task<Message> {
         self.flush_before_exit();
         iced::exit()
     }
@@ -4361,6 +4435,11 @@ impl KadrjApp {
                 let _ = self.file_states.clear();
                 self.show_toast(ToastTone::Info, t!("settings.file_state_cleared"), None);
             }
+            Message::ToggleBackupOriginalToTrash => {
+                self.config.viewer.backup_original_to_trash =
+                    !self.config.viewer.backup_original_to_trash;
+                self.persist();
+            }
             Message::SetDefaultImageZoom(mode) => {
                 self.config.viewer.default_image_zoom = *mode;
                 if !self.fullscreen && !self.is_pdf_active() && self.active_handle.is_some() {
@@ -4737,7 +4816,7 @@ impl KadrjApp {
                         Some(st) if !self.fullscreen => PendingImageZoom::SavedState(st),
                         _ => PendingImageZoom::KeepIfSameDims,
                     };
-                    return self.schedule_frame_commit(&rgba, zoom, true, false);
+                    return self.schedule_frame_commit(rgba.clone(), rgba, zoom, true, false);
                 }
                 Err(err) => self.show_toast(ToastTone::Warning, err, None),
             }
@@ -4758,7 +4837,7 @@ impl KadrjApp {
                 frame,
             } => {
                 if generation == self.media_generation
-                    && self.view_transform.is_identity()
+                    && self.is_image_unedited()
                     && let Ok(rgba) = frame
                 {
                     let handle = ImageHandle::from_rgba(rgba.width, rgba.height, rgba.pixels);
@@ -4797,7 +4876,7 @@ impl KadrjApp {
                 handle,
                 allocation,
             } => {
-                if generation == self.media_generation && self.view_transform.is_identity() {
+                if generation == self.media_generation && self.is_image_unedited() {
                     self.svg_state.overlay = Some(SvgOverlay {
                         handle,
                         region_uv,
@@ -4852,6 +4931,8 @@ impl KadrjApp {
                 }
                 Task::none()
             }
+            Message::SaveAsDialogPicked(path) => self.handle_save_as_picked(path),
+            Message::EditSaveCompleted(result) => self.handle_save_completed(result),
             _ => Task::none(),
         }
     }
@@ -4867,7 +4948,61 @@ impl KadrjApp {
                 self.window_id
                     .map_or_else(Task::none, window::toggle_maximize)
             }
-            Message::WindowClose => self.shutdown_and_exit(),
+            Message::WindowClose => self.request_close_window(),
+            Message::UnsavedEditsSave => self.confirm_unsaved_save(),
+            Message::UnsavedEditsDiscard => self.confirm_unsaved_discard(),
+            Message::UnsavedEditsCancel => {
+                self.cancel_unsaved_prompt();
+                Task::none()
+            }
+            Message::EditSetCropPreset(preset) => {
+                self.handle_crop_preset(preset);
+                Task::none()
+            }
+            Message::EditSetCropUnits(units) => {
+                self.handle_crop_units(units);
+                Task::none()
+            }
+            Message::EditCropWidthChanged(raw) => {
+                self.handle_crop_width_input(&raw);
+                Task::none()
+            }
+            Message::EditCropHeightChanged(raw) => {
+                self.handle_crop_height_input(&raw);
+                Task::none()
+            }
+            Message::EditSwitchToCrop => self.open_crop_tool(),
+            Message::EditSwitchToHorizon => self.open_horizon_tool(),
+            Message::EditSetHorizonDegrees(deg) => self.handle_horizon_degrees(deg),
+            Message::EditStepHorizon(steps) => self.handle_horizon_step(steps),
+            Message::EditToggleHorizonAutoCrop => self.handle_horizon_auto_crop(),
+            Message::EditApplyResizePreset(preset) => {
+                self.handle_resize_preset(preset);
+                Task::none()
+            }
+            Message::EditSetResizeUnits(units) => {
+                self.handle_resize_units(units);
+                Task::none()
+            }
+            Message::EditResizeWidthChanged(raw) => {
+                self.handle_resize_width_input(&raw);
+                Task::none()
+            }
+            Message::EditResizeHeightChanged(raw) => {
+                self.handle_resize_height_input(&raw);
+                Task::none()
+            }
+            Message::EditToggleResizeLockAspect => {
+                self.handle_resize_lock_aspect();
+                Task::none()
+            }
+            Message::EditToggleResizeNoUpscale => {
+                self.handle_resize_no_upscale();
+                Task::none()
+            }
+            Message::EditResetTool => self.handle_reset_active_tool(),
+            Message::EditApplyTool => self.apply_active_edit_tool(),
+            Message::EditCancelTool => self.cancel_edit_tool(),
             Message::ConfirmBoundaryNav => self.confirm_boundary_nav(),
             Message::CancelBoundaryNav => {
                 self.pending_boundary_nav = None;
@@ -4916,13 +5051,7 @@ impl KadrjApp {
             Message::OpenFileDialog => self.open_file_dialog(),
             Message::CloseSettings => self.close_settings(),
             Message::TriggerAction(action) => self.handle_action(action),
-            Message::SelectCatalogIndex(idx) => {
-                if let Some(entry) = self.catalog.select_index(idx) {
-                    let path = entry.path.clone();
-                    return self.begin_load_file(path, TargetPage::First);
-                }
-                Task::none()
-            }
+            Message::SelectCatalogIndex(idx) => self.open_catalog_entry_at(idx, TargetPage::First),
             Message::SelectPage(page) => self.select_page(page),
             Message::PageInputSubmit => {
                 if let Ok(num) = self.page_input_value.parse::<usize>()
@@ -4934,10 +5063,7 @@ impl KadrjApp {
                     }
                     if !self.catalog.is_empty() {
                         let target = (num - 1).min(self.catalog.len().saturating_sub(1));
-                        if let Some(entry) = self.catalog.select_index(target) {
-                            let path = entry.path.clone();
-                            return self.begin_load_file(path, TargetPage::First);
-                        }
+                        return self.open_catalog_entry_at(target, TargetPage::First);
                     }
                 }
                 self.sync_page_input();
@@ -5006,11 +5132,12 @@ impl KadrjApp {
         match tool {
             ToolActionId::Properties => self.handle_action(ActionId::ToggleProperties),
             ToolActionId::DeleteToTrash => self.handle_action(ActionId::DeleteToTrash),
-            ToolActionId::RotateLeft => self.apply_view_transform_change(ViewTransform::rotate_ccw),
-            ToolActionId::RotateRight => self.apply_view_transform_change(ViewTransform::rotate_cw),
-            ToolActionId::FlipHorizontal => {
-                self.apply_view_transform_change(ViewTransform::flip_horizontal)
-            }
+            ToolActionId::RotateLeft => self.apply_edit_op(EditOp::RotateCcw),
+            ToolActionId::RotateRight => self.apply_edit_op(EditOp::RotateCw),
+            ToolActionId::FlipHorizontal => self.apply_edit_op(EditOp::FlipHorizontal),
+            ToolActionId::FlipVertical => self.apply_edit_op(EditOp::FlipVertical),
+            ToolActionId::CropAndHorizon => self.open_crop_tool(),
+            ToolActionId::ExactResize => self.open_resize_tool(),
             other => {
                 let ver = other.planned_version().unwrap_or("v0.2");
                 self.show_toast(
@@ -5145,10 +5272,12 @@ impl KadrjApp {
                 ui: *ui,
                 backdrop,
                 content,
+                edit_overlay: self.active_edit_overlay(),
                 can_pan,
                 space_held: self.space_held,
                 track_pointer_activity: self.fullscreen,
-                track_edge_hover: self.config.viewer.edge_nav_mode == EdgeNavMode::Hover,
+                track_edge_hover: self.config.viewer.edge_nav_mode == EdgeNavMode::Hover
+                    && !self.is_editing_tool_active(),
                 on_event: Message::Canvas,
             })
             .width(Length::Fill)
@@ -5169,12 +5298,17 @@ impl KadrjApp {
             layers = layers.push(self.view_empty_state(ui));
         }
 
-        for edge_btn in view_edge_nav_buttons(self, ui) {
-            layers = layers.push(edge_btn);
+        if !self.is_editing_tool_active() {
+            for edge_btn in view_edge_nav_buttons(self, ui) {
+                layers = layers.push(edge_btn);
+            }
+            if let Some(floating) = view_floating_toolbar(self, ui) {
+                layers = layers.push(floating);
+            }
         }
 
-        if let Some(floating) = view_floating_toolbar(self, ui) {
-            layers = layers.push(floating);
+        if let Some(edit_panel) = view_active_edit_panel(self, ui) {
+            layers = layers.push(edit_panel);
         }
 
         if let Some((osd_text, _)) = &self.osd_message {
@@ -5340,6 +5474,9 @@ impl KadrjApp {
         }
         if let Some(pending) = &self.pending_boundary_nav {
             layers = layers.push(view_boundary_nav_confirm_dialog(pending, &ui));
+        }
+        if self.edit.pending_unsaved.is_some() {
+            layers = layers.push(view_unsaved_edits_dialog(self, &ui));
         }
         if let Some(toast) = &self.toast {
             let toast_el = container(toast_card(

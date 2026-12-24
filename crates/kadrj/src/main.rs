@@ -4,6 +4,9 @@
 
 mod app;
 mod bottom_bar;
+mod edit_canvas;
+mod edit_flow;
+mod edit_panels;
 mod input;
 mod overlays;
 mod settings_sections;

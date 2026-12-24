@@ -3,6 +3,7 @@
 pub mod crop;
 pub mod encode;
 pub mod fs_ops;
+pub mod horizon;
 pub mod image_io;
 pub mod jpeg_opt;
 pub mod pdf_compress;

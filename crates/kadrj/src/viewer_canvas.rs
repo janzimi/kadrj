@@ -12,8 +12,12 @@ use iced::{Color, Event, Point, Rectangle, Renderer, Size, Theme, mouse};
 use kadrj_pdf::PdfDocumentLayout;
 use kadrj_platform::BackdropMode;
 use kadrj_ui::UiTheme;
-use kadrj_viewer::{FitResult, MouseButton, MouseInput, RgbaFrame};
+use kadrj_viewer::{CropHandle, FitResult, MouseButton, MouseInput};
 
+use crate::edit_canvas::{
+    EditOverlay, crop_handle_cursor, crop_rect_in_screen, draw_crop_overlay, draw_horizon_overlay,
+    hit_test_crop_handle,
+};
 use crate::input::map_mouse_button;
 
 const DOUBLE_CLICK_MS: u64 = 360;
@@ -22,90 +26,6 @@ const POINTER_ACTIVITY_THROTTLE_MS: u64 = 150;
 const DRAG_THRESHOLD_PX: f32 = 4.0;
 const EDGE_HOVER_ZONE_PX: f32 = 96.0;
 pub const PDF_VIEWPORT_PADDING: f32 = 20.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ViewTransform {
-    /// Clockwise 90-degree turns (`0..4`) applied before `flip_x`.
-    pub quarter_turns_cw: u8,
-    pub flip_x: bool,
-}
-
-impl ViewTransform {
-    pub const IDENTITY: Self = Self {
-        quarter_turns_cw: 0,
-        flip_x: false,
-    };
-
-    pub const fn rotate_cw(&mut self) {
-        self.quarter_turns_cw = if self.flip_x {
-            (self.quarter_turns_cw + 3) % 4
-        } else {
-            (self.quarter_turns_cw + 1) % 4
-        };
-    }
-
-    pub const fn rotate_ccw(&mut self) {
-        self.quarter_turns_cw = if self.flip_x {
-            (self.quarter_turns_cw + 1) % 4
-        } else {
-            (self.quarter_turns_cw + 3) % 4
-        };
-    }
-
-    pub const fn flip_horizontal(&mut self) {
-        self.flip_x = !self.flip_x;
-    }
-
-    #[must_use]
-    pub const fn is_identity(self) -> bool {
-        self.quarter_turns_cw.is_multiple_of(4) && !self.flip_x
-    }
-
-    #[must_use]
-    pub const fn degrees_cw(self) -> u16 {
-        match self.quarter_turns_cw % 4 {
-            1 => 90,
-            2 => 180,
-            3 => 270,
-            _ => 0,
-        }
-    }
-}
-
-#[must_use]
-pub fn transform_rgba_frame(src: &RgbaFrame, transform: ViewTransform) -> RgbaFrame {
-    if transform.is_identity() {
-        return src.clone();
-    }
-
-    let w = src.width as usize;
-    let h = src.height as usize;
-    let turns = transform.quarter_turns_cw % 4;
-    let (out_w, out_h) = if turns % 2 == 1 { (h, w) } else { (w, h) };
-    let mut out = vec![0u8; out_w * out_h * 4];
-
-    for sy in 0..h {
-        let src_row = sy * w;
-        for sx in 0..w {
-            let (rx, ry) = match turns {
-                1 => (h - 1 - sy, sx),
-                2 => (w - 1 - sx, h - 1 - sy),
-                3 => (sy, w - 1 - sx),
-                _ => (sx, sy),
-            };
-            let dx = if transform.flip_x { out_w - 1 - rx } else { rx };
-            let src_idx = (src_row + sx) * 4;
-            let dst_idx = (ry * out_w + dx) * 4;
-            out[dst_idx..dst_idx + 4].copy_from_slice(&src.pixels[src_idx..src_idx + 4]);
-        }
-    }
-
-    RgbaFrame {
-        width: out_w as u32,
-        height: out_h as u32,
-        pixels: out,
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EdgeHoverZone {
@@ -134,6 +54,20 @@ pub enum CanvasEvent {
     ViewportResized(Size),
     PointerActivity,
     EdgeHover(EdgeHoverZone),
+    CropDragStart(CropHandle),
+    CropDragUpdate {
+        dx: i32,
+        dy: i32,
+    },
+    CropDragEnd,
+    HorizonLineUpdate {
+        start: Point,
+        end: Point,
+    },
+    HorizonLineCommit {
+        start: Point,
+        end: Point,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -148,6 +82,8 @@ pub struct CanvasInteraction {
     last_bounds: Option<Size>,
     last_pointer_activity: Option<Instant>,
     last_edge_hover: EdgeHoverZone,
+    crop_drag_start: Option<Point>,
+    horizon_line_start: Option<Point>,
 }
 
 pub struct PdfDrawData<'a> {
@@ -174,6 +110,7 @@ pub struct ViewerCanvas<'a, Message> {
     pub ui: UiTheme,
     pub backdrop: BackdropMode,
     pub content: CanvasContent<'a>,
+    pub edit_overlay: Option<EditOverlay>,
     pub can_pan: bool,
     pub space_held: bool,
     pub track_pointer_activity: bool,
@@ -368,10 +305,35 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         &self,
         state: &mut CanvasInteraction,
         button: MouseButton,
+        bounds_size: Size,
         local: Point,
         window_cursor: Point,
     ) -> Action<Message> {
         state.last_cursor = Some(local);
+        if button == MouseButton::Left
+            && !self.space_held
+            && let Some(EditOverlay::Crop { rect, frame_size }) = self.edit_overlay
+            && let CanvasContent::Image { fit, .. } = self.content
+        {
+            let screen_rect = crop_rect_in_screen(bounds_size, fit, frame_size, rect);
+            if let Some(handle) = hit_test_crop_handle(local, screen_rect) {
+                state.crop_drag_start = Some(local);
+                return Action::publish((self.on_event)(CanvasEvent::CropDragStart(handle)))
+                    .and_capture();
+            }
+            return Action::capture();
+        }
+        if button == MouseButton::Left
+            && !self.space_held
+            && matches!(self.edit_overlay, Some(EditOverlay::Horizon { .. }))
+        {
+            state.horizon_line_start = Some(local);
+            return Action::publish((self.on_event)(CanvasEvent::HorizonLineUpdate {
+                start: local,
+                end: local,
+            }))
+            .and_capture();
+        }
         if button == MouseButton::Right {
             state.right_pressed = true;
             state.right_used_as_chord = false;
@@ -425,6 +387,27 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             }
             return None;
         };
+        if let Some(start) = state.crop_drag_start {
+            if let CanvasContent::Image { fit, .. } = self.content {
+                let scale = (fit.scale as f32).max(1e-4);
+                let dx = ((local.x - start.x) / scale).round() as i32;
+                let dy = ((local.y - start.y) / scale).round() as i32;
+                return Some(
+                    Action::publish((self.on_event)(CanvasEvent::CropDragUpdate { dx, dy }))
+                        .and_capture(),
+                );
+            }
+            return Some(Action::capture());
+        }
+        if let Some(start) = state.horizon_line_start {
+            return Some(
+                Action::publish((self.on_event)(CanvasEvent::HorizonLineUpdate {
+                    start,
+                    end: local,
+                }))
+                .and_capture(),
+            );
+        }
         if state.dragging_button.is_some() {
             if let Some(orig) = state.left_press_origin
                 && ((local.x - orig.x).abs() > DRAG_THRESHOLD_PX
@@ -486,6 +469,21 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
+        if button == MouseButton::Left && state.crop_drag_start.take().is_some() {
+            return Some(Action::publish((self.on_event)(CanvasEvent::CropDragEnd)).and_capture());
+        }
+        if button == MouseButton::Left
+            && let Some(start) = state.horizon_line_start.take()
+        {
+            let end = cursor.position_in(bounds).unwrap_or(start);
+            return Some(
+                Action::publish((self.on_event)(CanvasEvent::HorizonLineCommit {
+                    start,
+                    end,
+                }))
+                .and_capture(),
+            );
+        }
         if state.dragging_button == Some(button) {
             state.dragging_button = None;
             let was_dragged = state.left_dragged;
@@ -554,7 +552,7 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
                 let local = cursor.position_in(bounds)?;
                 let button = map_mouse_button(*raw_btn)?;
                 let win_pos = Point::new(bounds.x + local.x, bounds.y + local.y);
-                Some(self.handle_button_press(state, button, local, win_pos))
+                Some(self.handle_button_press(state, button, bounds.size(), local, win_pos))
             }
             mouse::Event::ButtonReleased(raw_btn) => {
                 let button = map_mouse_button(*raw_btn)?;
@@ -612,6 +610,20 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
                 fit,
             } => {
                 draw_image_content(&mut frame, bounds.size(), handle, *overlay, *fit);
+                match self.edit_overlay {
+                    Some(EditOverlay::Crop { rect, frame_size }) => draw_crop_overlay(
+                        &mut frame,
+                        bounds.size(),
+                        &self.ui,
+                        *fit,
+                        frame_size,
+                        rect,
+                    ),
+                    Some(EditOverlay::Horizon { line }) => {
+                        draw_horizon_overlay(&mut frame, bounds.size(), &self.ui, *fit, line);
+                    }
+                    None => {}
+                }
             }
             CanvasContent::Pdf(pdf) => {
                 draw_pdf_content(&mut frame, bounds.size(), &self.ui, pdf);
@@ -630,69 +642,28 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
         if !cursor.is_over(bounds) {
             return mouse::Interaction::default();
         }
-        if state.dragging_button.is_some() {
+        if state.dragging_button.is_some() || state.crop_drag_start.is_some() {
             mouse::Interaction::Grabbing
+        } else if !self.space_held
+            && let Some(overlay) = self.edit_overlay
+        {
+            match overlay {
+                EditOverlay::Crop { rect, frame_size } => {
+                    if let CanvasContent::Image { fit, .. } = self.content
+                        && let Some(local) = cursor.position_in(bounds)
+                    {
+                        let screen_rect = crop_rect_in_screen(bounds.size(), fit, frame_size, rect);
+                        hit_test_crop_handle(local, screen_rect).map_or_default(crop_handle_cursor)
+                    } else {
+                        mouse::Interaction::default()
+                    }
+                }
+                EditOverlay::Horizon { .. } => mouse::Interaction::Crosshair,
+            }
         } else if self.can_pan || self.space_held {
             mouse::Interaction::Grab
         } else {
             mouse::Interaction::default()
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use kadrj_viewer::RgbaFrame;
-
-    use super::{ViewTransform, transform_rgba_frame};
-
-    #[test]
-    fn view_transform_composes_rotations_and_flip_losslessly() {
-        // Non-square 2x1 dimension swap check.
-        let rect = RgbaFrame::new(2, 1, vec![1, 0, 0, 255, 2, 0, 0, 255]).unwrap();
-        let mut rect_tf = ViewTransform::IDENTITY;
-        rect_tf.rotate_cw();
-        let rect_rot = transform_rgba_frame(&rect, rect_tf);
-        assert_eq!((rect_rot.width, rect_rot.height), (1, 2));
-        assert_eq!([rect_rot.pixels[0], rect_rot.pixels[4]], [1, 2]);
-
-        // Asymmetric 2x2: [[1, 2], [3, 4]]
-        let src = RgbaFrame::new(
-            2,
-            2,
-            vec![
-                1, 0, 0, 255, 2, 0, 0, 255, // top row
-                3, 0, 0, 255, 4, 0, 0, 255, // bottom row
-            ],
-        )
-        .unwrap();
-
-        let mut tf = ViewTransform::IDENTITY;
-        tf.rotate_cw();
-        let r90 = transform_rgba_frame(&src, tf);
-        assert_eq!(
-            [r90.pixels[0], r90.pixels[4], r90.pixels[8], r90.pixels[12]],
-            [3, 1, 4, 2]
-        );
-
-        // rotate_cw -> flip_horizontal -> rotate_ccw equals a vertical flip.
-        tf.flip_horizontal();
-        tf.rotate_ccw();
-        let vflip = transform_rgba_frame(&src, tf);
-        assert_eq!(
-            [
-                vflip.pixels[0],
-                vflip.pixels[4],
-                vflip.pixels[8],
-                vflip.pixels[12],
-            ],
-            [3, 4, 1, 2]
-        );
-
-        // Applying the same vertical-flip sequence again restores identity.
-        tf.rotate_cw();
-        tf.flip_horizontal();
-        tf.rotate_ccw();
-        assert!(tf.is_identity());
     }
 }

@@ -333,6 +333,30 @@ fn view_general_file_state_group<'a>(
     )
 }
 
+fn view_general_editing_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let viewer = &app.config.viewer;
+    settings_group(
+        ui,
+        Some(t!("settings.group_editing").into_owned()),
+        vec![setting_row_item(
+            ui,
+            Some(IconName::Trash),
+            t!("settings.backup_original"),
+            Some(t!("settings.backup_original_desc").into_owned()),
+            viewer.backup_original_to_trash != def.viewer.backup_original_to_trash,
+            toggle_switch(
+                ui,
+                viewer.backup_original_to_trash,
+                Some(Message::ToggleBackupOriginalToTrash),
+            ),
+        )],
+    )
+}
+
 fn view_general_folder_group<'a>(
     app: &'a KadrjApp,
     def: &KadrjConfig,
@@ -504,6 +528,7 @@ pub fn view_general_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
         view_general_folder_group(app, &def, ui),
         view_general_boundary_nav_group(app, &def, ui),
         view_general_file_state_group(app, &def, ui),
+        view_general_editing_group(app, &def, ui),
         slideshow_group,
         data_group,
     ]
@@ -1444,86 +1469,91 @@ fn view_sidebar_behavior_group<'a>(
         SegmentedOption::new(SidebarDefaultTab::Pages, t!("settings.sidebar_tab_pages")),
         SegmentedOption::new(SidebarDefaultTab::Files, t!("settings.sidebar_tab_files")),
     ];
-    let doc_auto_opts = vec![
-        DropdownOption::new(SidebarDocAutoOpen::Off, t!("settings.sidebar_doc_off")),
-        DropdownOption::new(
-            SidebarDocAutoOpen::MultipageOnly,
-            t!("settings.sidebar_doc_multipage"),
+    let mut rows = vec![setting_row_item(
+        ui,
+        Some(IconName::SidebarLeft),
+        t!("settings.sidebar_single_open"),
+        Some(t!("settings.sidebar_single_open_desc").into_owned()),
+        layout.show_left_filmstrip != def.ui_layout.show_left_filmstrip,
+        toggle_switch(
+            ui,
+            layout.show_left_filmstrip,
+            Some(Message::ToggleShowLeftFilmstrip),
         ),
-        DropdownOption::new(
-            SidebarDocAutoOpen::AllDocuments,
-            t!("settings.sidebar_doc_all"),
+    )];
+
+    if !layout.show_left_filmstrip {
+        let doc_auto_opts = vec![
+            DropdownOption::new(SidebarDocAutoOpen::Off, t!("settings.sidebar_doc_off")),
+            DropdownOption::new(
+                SidebarDocAutoOpen::MultipageOnly,
+                t!("settings.sidebar_doc_multipage"),
+            ),
+            DropdownOption::new(
+                SidebarDocAutoOpen::AllDocuments,
+                t!("settings.sidebar_doc_all"),
+            ),
+        ];
+        rows.push(setting_row_item(
+            ui,
+            Some(IconName::FilePdf),
+            t!("settings.sidebar_doc_auto"),
+            Some(t!("settings.sidebar_doc_auto_desc").into_owned()),
+            layout.sidebar_doc_auto_open != def.ui_layout.sidebar_doc_auto_open,
+            dropdown(
+                ui,
+                doc_auto_opts,
+                Some(&layout.sidebar_doc_auto_open),
+                Length::Fixed(ui.tokens.scaled(260.0)),
+                Message::SetSidebarDocAutoOpen,
+            ),
+        ));
+    }
+
+    rows.extend([
+        setting_row_item(
+            ui,
+            None,
+            t!("settings.sidebar_multipage_tab"),
+            Some(t!("settings.sidebar_multipage_tab_desc").into_owned()),
+            layout.sidebar_multipage_tab != def.ui_layout.sidebar_multipage_tab,
+            segmented_control(
+                ui,
+                &tab_opts,
+                &layout.sidebar_multipage_tab,
+                Message::SetSidebarMultipageTab,
+            ),
         ),
-    ];
+        setting_row_item(
+            ui,
+            Some(IconName::Refresh),
+            t!("settings.sidebar_auto_scroll"),
+            Some(t!("settings.sidebar_auto_scroll_desc").into_owned()),
+            layout.sidebar_auto_scroll != def.ui_layout.sidebar_auto_scroll,
+            toggle_switch(
+                ui,
+                layout.sidebar_auto_scroll,
+                Some(Message::ToggleSidebarAutoScroll),
+            ),
+        ),
+        setting_row_item(
+            ui,
+            Some(IconName::Info),
+            t!("settings.sidebar_props_open"),
+            Some(t!("settings.sidebar_props_open_desc").into_owned()),
+            layout.show_properties_panel != def.ui_layout.show_properties_panel,
+            toggle_switch(
+                ui,
+                layout.show_properties_panel,
+                Some(Message::ToggleProperties),
+            ),
+        ),
+    ]);
 
     settings_group(
         ui,
         Some(t!("settings.group_sidebar_behavior").into_owned()),
-        vec![
-            setting_row_item(
-                ui,
-                Some(IconName::SidebarLeft),
-                t!("settings.sidebar_single_open"),
-                Some(t!("settings.sidebar_single_open_desc").into_owned()),
-                layout.show_left_filmstrip != def.ui_layout.show_left_filmstrip,
-                toggle_switch(
-                    ui,
-                    layout.show_left_filmstrip,
-                    Some(Message::ToggleShowLeftFilmstrip),
-                ),
-            ),
-            setting_row_item(
-                ui,
-                Some(IconName::FilePdf),
-                t!("settings.sidebar_doc_auto"),
-                Some(t!("settings.sidebar_doc_auto_desc").into_owned()),
-                layout.sidebar_doc_auto_open != def.ui_layout.sidebar_doc_auto_open,
-                dropdown(
-                    ui,
-                    doc_auto_opts,
-                    Some(&layout.sidebar_doc_auto_open),
-                    Length::Fixed(ui.tokens.scaled(260.0)),
-                    Message::SetSidebarDocAutoOpen,
-                ),
-            ),
-            setting_row_item(
-                ui,
-                None,
-                t!("settings.sidebar_multipage_tab"),
-                Some(t!("settings.sidebar_multipage_tab_desc").into_owned()),
-                layout.sidebar_multipage_tab != def.ui_layout.sidebar_multipage_tab,
-                segmented_control(
-                    ui,
-                    &tab_opts,
-                    &layout.sidebar_multipage_tab,
-                    Message::SetSidebarMultipageTab,
-                ),
-            ),
-            setting_row_item(
-                ui,
-                Some(IconName::Refresh),
-                t!("settings.sidebar_auto_scroll"),
-                Some(t!("settings.sidebar_auto_scroll_desc").into_owned()),
-                layout.sidebar_auto_scroll != def.ui_layout.sidebar_auto_scroll,
-                toggle_switch(
-                    ui,
-                    layout.sidebar_auto_scroll,
-                    Some(Message::ToggleSidebarAutoScroll),
-                ),
-            ),
-            setting_row_item(
-                ui,
-                Some(IconName::Info),
-                t!("settings.sidebar_props_open"),
-                Some(t!("settings.sidebar_props_open_desc").into_owned()),
-                layout.show_properties_panel != def.ui_layout.show_properties_panel,
-                toggle_switch(
-                    ui,
-                    layout.show_properties_panel,
-                    Some(Message::ToggleProperties),
-                ),
-            ),
-        ],
+        rows,
     )
 }
 
@@ -1697,23 +1727,9 @@ fn view_action_matrix_row<'a>(
         .into()
 }
 
-fn view_floating_toolbar_group<'a>(
-    app: &'a KadrjApp,
-    def: &KadrjConfig,
-    ui: &UiTheme,
-) -> Element<'a, Message> {
-    let layout = &app.config.ui_layout;
-    let orient_opts = [
-        SegmentedOption::new(
-            FloatingBarOrientation::Horizontal,
-            t!("settings.orient_horizontal"),
-        ),
-        SegmentedOption::new(
-            FloatingBarOrientation::Vertical,
-            t!("settings.orient_vertical"),
-        ),
-    ];
-    let autohide_opts = vec![
+fn floating_autohide_options(app: &KadrjApp) -> Vec<DropdownOption<u16>> {
+    let current = app.config.ui_layout.floating_toolbar_autohide_secs;
+    let mut opts = vec![
         DropdownOption::new(0u16, t!("settings.autohide_off")),
         DropdownOption::new(2u16, t!("settings.autohide_2s")),
         DropdownOption::new(3u16, t!("settings.autohide_3s")),
@@ -1721,34 +1737,59 @@ fn view_floating_toolbar_group<'a>(
         DropdownOption::new(10u16, t!("settings.autohide_10s")),
         DropdownOption::new(15u16, t!("settings.autohide_15s")),
     ];
+    if !opts.iter().any(|opt| opt.value == current) {
+        let label = match app.config.resolved_language() {
+            kadrj_platform::ResolvedLanguage::Ru => format!("Через {current} с"),
+            kadrj_platform::ResolvedLanguage::En => format!("After {current} s"),
+        };
+        opts.push(DropdownOption::new(current, label));
+        opts.sort_by_key(|opt| opt.value);
+    }
+    opts
+}
 
-    let pos_desc = match layout.floating_toolbar_rel {
-        Some((rx, ry)) => {
-            format!(
-                "{}: {}% × {}%",
-                t!("settings.floating_pos_custom"),
-                rx / 10,
-                ry / 10,
-            )
-        }
-        None => t!("settings.floating_pos_default").into_owned(),
-    };
-    settings_group(
+fn view_floating_toolbar_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let layout = &app.config.ui_layout;
+    let mut rows = vec![setting_row_item(
         ui,
-        Some(t!("settings.group_floating").into_owned()),
-        vec![
-            setting_row_item(
-                ui,
-                Some(IconName::GripVertical),
-                t!("matrix.floating_toggle"),
-                Some(t!("matrix.floating_note").into_owned()),
-                layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled,
-                toggle_switch(
-                    ui,
-                    layout.floating_toolbar_enabled,
-                    Some(Message::ToggleFloatingToolbar),
-                ),
+        Some(IconName::GripVertical),
+        t!("matrix.floating_toggle"),
+        Some(t!("matrix.floating_note").into_owned()),
+        layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled,
+        toggle_switch(
+            ui,
+            layout.floating_toolbar_enabled,
+            Some(Message::ToggleFloatingToolbar),
+        ),
+    )];
+
+    if layout.floating_toolbar_enabled {
+        let orient_opts = [
+            SegmentedOption::new(
+                FloatingBarOrientation::Horizontal,
+                t!("settings.orient_horizontal"),
             ),
+            SegmentedOption::new(
+                FloatingBarOrientation::Vertical,
+                t!("settings.orient_vertical"),
+            ),
+        ];
+        let pos_desc = match layout.floating_toolbar_rel {
+            Some((rx, ry)) => {
+                format!(
+                    "{}: {}% × {}%",
+                    t!("settings.floating_pos_custom"),
+                    rx / 10,
+                    ry / 10,
+                )
+            }
+            None => t!("settings.floating_pos_default").into_owned(),
+        };
+        rows.extend([
             setting_row_item(
                 ui,
                 Some(IconName::LayoutOrientation),
@@ -1796,7 +1837,7 @@ fn view_floating_toolbar_group<'a>(
                     != def.ui_layout.floating_toolbar_autohide_secs,
                 dropdown(
                     ui,
-                    autohide_opts,
+                    floating_autohide_options(app),
                     Some(&layout.floating_toolbar_autohide_secs),
                     Length::Fixed(ui.tokens.scaled(190.0)),
                     Message::SetFloatingAutohideSecs,
@@ -1818,8 +1859,10 @@ fn view_floating_toolbar_group<'a>(
                         .map(|_| Message::ResetFloatingToolbarPosition),
                 ),
             ),
-        ],
-    )
+        ]);
+    }
+
+    settings_group(ui, Some(t!("settings.group_floating").into_owned()), rows)
 }
 
 #[must_use]
@@ -2015,6 +2058,10 @@ const fn action_label_key(action: ActionId) -> &'static str {
         ActionId::OpenFile => "keyact.open_file",
         ActionId::CopyImage => "keyact.copy_image",
         ActionId::PasteImage => "keyact.paste_image",
+        ActionId::Undo => "keyact.undo",
+        ActionId::Redo => "keyact.redo",
+        ActionId::Save => "keyact.save",
+        ActionId::SaveAs => "keyact.save_as",
         ActionId::DeleteToTrash => "keyact.delete_to_trash",
         ActionId::OpenSettings => "keyact.open_settings",
         ActionId::EscapeOrExit => "keyact.escape_or_exit",

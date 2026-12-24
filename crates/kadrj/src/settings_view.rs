@@ -153,6 +153,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::General,
+        title_key: "settings.backup_original",
+        desc_key: Some("settings.backup_original_desc"),
+        keywords: "backup original trash save edit overwrite бэкап оригинал корзина сохранение правка",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
         title_key: "settings.slideshow_interval",
         desc_key: Some("settings.slideshow_interval_desc"),
         keywords: "slideshow interval timer слайд-шоу интервал",
@@ -340,6 +346,7 @@ fn general_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.viewer.nav_boundary_tiff != def.viewer.nav_boundary_tiff)
         + usize::from(cfg.viewer.nav_boundary_pdf != def.viewer.nav_boundary_pdf)
         + usize::from(cfg.viewer.remember_file_state != def.viewer.remember_file_state)
+        + usize::from(cfg.viewer.backup_original_to_trash != def.viewer.backup_original_to_trash)
         + usize::from(cfg.viewer.slideshow_interval_secs != def.viewer.slideshow_interval_secs)
         + usize::from(cfg.viewer.slideshow_loop != def.viewer.slideshow_loop)
 }
@@ -455,6 +462,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.viewer.fixed_window_height = def.viewer.fixed_window_height;
             cfg.viewer.reset_zoom_on_window_shrink = def.viewer.reset_zoom_on_window_shrink;
             cfg.viewer.remember_file_state = def.viewer.remember_file_state;
+            cfg.viewer.backup_original_to_trash = def.viewer.backup_original_to_trash;
             cfg.viewer.nav_boundary_images = def.viewer.nav_boundary_images;
             cfg.viewer.nav_boundary_tiff = def.viewer.nav_boundary_tiff;
             cfg.viewer.nav_boundary_pdf = def.viewer.nav_boundary_pdf;

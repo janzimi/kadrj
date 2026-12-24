@@ -1,0 +1,846 @@
+//! Image editing controller for `KadrjApp`: undo/redo history, instant persisted
+//! rotations when clean, atomic `Ctrl+S` / `Ctrl+Shift+S`, and watcher echo guard.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use iced::widget::image::Handle as ImageHandle;
+use iced::{Point, Task};
+use kadrj_platform::normalize_file_state_key;
+use kadrj_ui::ToastTone;
+use kadrj_viewer::{
+    CropHandle, CropPreset, CropSession, CropUnits, DecodedMedia, EditHistory, EditOp,
+    FolderWatcher, HorizonSession, ResizePreset, ResizeSession, ResizeUnits, RgbaFrame,
+    SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, TargetPage,
+    apply_edit_ops_rgba, overwrite_policy, read_properties, save_rgba_frame,
+    suggest_save_as_filename,
+};
+use rust_i18n::t;
+
+use crate::app::{KadrjApp, Message, PendingImageZoom};
+use crate::edit_canvas::EditOverlay;
+use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
+
+const SELF_SAVE_WATCHER_GRACE: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub(crate) enum PendingUnsavedAction {
+    OpenTarget {
+        path: PathBuf,
+        rescan_folder: bool,
+    },
+    SelectCatalog {
+        index: usize,
+        target_page: TargetPage,
+    },
+    PasteClipboard,
+    CloseWindow,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ActiveEditTool {
+    Crop(CropSession),
+    Horizon {
+        session: HorizonSession,
+        preview_base: RgbaFrame,
+        line: Option<(Point, Point)>,
+    },
+    Resize(ResizeSession),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct EditState {
+    pub(crate) history: EditHistory,
+    pub(crate) saving: bool,
+    pub(crate) last_self_saved: Option<(PathBuf, Instant)>,
+    pub(crate) pending_unsaved: Option<PendingUnsavedAction>,
+    pub(crate) after_save_action: Option<PendingUnsavedAction>,
+    pub(crate) active_tool: Option<ActiveEditTool>,
+    pub(crate) width_text: String,
+    pub(crate) height_text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditSaveResult {
+    pub generation: u64,
+    pub in_place: bool,
+    pub auto_persist: bool,
+    pub outcome: Result<SaveOutcome, SaveError>,
+    pub thumb: Option<RgbaFrame>,
+}
+
+const fn save_as_reason_key(reason: SaveAsReason) -> &'static str {
+    match reason {
+        SaveAsReason::VectorSvg => "edit.protect_svg",
+        SaveAsReason::CameraRaw => "edit.protect_raw",
+        SaveAsReason::Animated => "edit.protect_animated",
+        SaveAsReason::MultiPageContainer => "edit.protect_multipage",
+        SaveAsReason::Document | SaveAsReason::UnsupportedFormat => "edit.protect_format",
+    }
+}
+
+fn edit_op_osd(op: EditOp) -> String {
+    match op {
+        EditOp::RotateCw => "+90°".to_string(),
+        EditOp::RotateCcw => "−90°".to_string(),
+        EditOp::Rotate180 => "180°".to_string(),
+        EditOp::FlipHorizontal => "↔".to_string(),
+        EditOp::FlipVertical => "↕".to_string(),
+        EditOp::Crop(rect) => format!("{} × {}", rect.width, rect.height),
+        EditOp::Horizon { degrees, .. } => format!("{degrees:+.1}°"),
+        EditOp::Resize { width, height } => format!("{width} × {height}"),
+    }
+}
+
+impl KadrjApp {
+    pub(crate) fn reset_edit_state(&mut self) {
+        self.edit.history.clear();
+        self.edit.saving = false;
+        self.edit.pending_unsaved = None;
+        self.edit.after_save_action = None;
+        self.edit.active_tool = None;
+    }
+
+    pub(crate) fn is_editing_tool_active(&self) -> bool {
+        self.edit.active_tool.is_some()
+    }
+
+    pub(crate) fn active_edit_overlay(&self) -> Option<EditOverlay> {
+        match self.edit.active_tool.as_ref()? {
+            ActiveEditTool::Crop(session) => Some(EditOverlay::Crop {
+                rect: session.rect(),
+                frame_size: session.frame_size(),
+            }),
+            ActiveEditTool::Horizon { line, .. } => Some(EditOverlay::Horizon { line: *line }),
+            ActiveEditTool::Resize(_) => None,
+        }
+    }
+
+    fn sync_crop_input_texts(&mut self) {
+        let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_ref() else {
+            return;
+        };
+        match session.units() {
+            CropUnits::Pixels => {
+                self.edit.width_text = session.rect().width.to_string();
+                self.edit.height_text = session.rect().height.to_string();
+            }
+            CropUnits::Millimeters => {
+                let (mm_w, mm_h) = session.dimensions_mm();
+                self.edit.width_text = format!("{mm_w:.1}");
+                self.edit.height_text = format!("{mm_h:.1}");
+            }
+        }
+    }
+
+    fn sync_resize_input_texts(&mut self) {
+        let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_ref() else {
+            return;
+        };
+        let (val_w, val_h) = session.display_values();
+        match session.units() {
+            ResizeUnits::Pixels => {
+                self.edit.width_text = (val_w.round() as u32).to_string();
+                self.edit.height_text = (val_h.round() as u32).to_string();
+            }
+            ResizeUnits::Millimeters | ResizeUnits::Percent => {
+                self.edit.width_text = format!("{val_w:.1}");
+                self.edit.height_text = format!("{val_h:.1}");
+            }
+        }
+    }
+
+    pub(crate) fn open_crop_tool(&mut self) -> Task<Message> {
+        if self.is_pdf_active() {
+            return Task::none();
+        }
+        let restore_task = if matches!(self.edit.active_tool, Some(ActiveEditTool::Horizon { .. }))
+        {
+            self.edit.active_tool = None;
+            self.render_history_and_commit()
+                .map_or_else(Task::none, |(_, task)| task)
+        } else {
+            Task::none()
+        };
+        let Some(frame) = self.current_displayed_rgba() else {
+            return restore_task;
+        };
+        self.edit.active_tool = Some(ActiveEditTool::Crop(CropSession::new(
+            frame.width,
+            frame.height,
+        )));
+        self.sync_crop_input_texts();
+        restore_task
+    }
+
+    pub(crate) fn open_horizon_tool(&mut self) -> Task<Message> {
+        if self.is_pdf_active() {
+            return Task::none();
+        }
+        if matches!(self.edit.active_tool, Some(ActiveEditTool::Horizon { .. })) {
+            return Task::none();
+        }
+        let Some(frame) = self.current_displayed_rgba() else {
+            return Task::none();
+        };
+        self.edit.active_tool = Some(ActiveEditTool::Horizon {
+            session: HorizonSession::new(),
+            preview_base: frame,
+            line: None,
+        });
+        Task::none()
+    }
+
+    pub(crate) fn open_resize_tool(&mut self) -> Task<Message> {
+        if self.is_pdf_active() {
+            return Task::none();
+        }
+        let restore_task = if matches!(self.edit.active_tool, Some(ActiveEditTool::Horizon { .. }))
+        {
+            self.edit.active_tool = None;
+            self.render_history_and_commit()
+                .map_or_else(Task::none, |(_, task)| task)
+        } else {
+            Task::none()
+        };
+        let Some(frame) = self.current_displayed_rgba() else {
+            return restore_task;
+        };
+        self.edit.active_tool = Some(ActiveEditTool::Resize(ResizeSession::new(
+            frame.width,
+            frame.height,
+        )));
+        self.sync_resize_input_texts();
+        restore_task
+    }
+
+    pub(crate) fn cancel_edit_tool(&mut self) -> Task<Message> {
+        let was_horizon = matches!(
+            self.edit.active_tool.take(),
+            Some(ActiveEditTool::Horizon { .. })
+        );
+        if was_horizon {
+            return self
+                .render_history_and_commit()
+                .map_or_else(Task::none, |(_, task)| task);
+        }
+        Task::none()
+    }
+
+    pub(crate) fn apply_active_edit_tool(&mut self) -> Task<Message> {
+        let Some(tool) = self.edit.active_tool.take() else {
+            return Task::none();
+        };
+        match tool {
+            ActiveEditTool::Crop(session) => {
+                if session.is_full_frame() {
+                    return Task::none();
+                }
+                self.apply_edit_op(EditOp::Crop(session.rect().to_crop_rect()))
+            }
+            ActiveEditTool::Horizon { session, .. } => {
+                if session.is_identity() {
+                    return self
+                        .render_history_and_commit()
+                        .map_or_else(Task::none, |(_, task)| task);
+                }
+                self.apply_edit_op(EditOp::Horizon {
+                    degrees: session.degrees(),
+                    auto_crop: session.auto_crop(),
+                })
+            }
+            ActiveEditTool::Resize(session) => {
+                if session.is_unchanged() {
+                    return Task::none();
+                }
+                let (width, height) = session.effective_dimensions();
+                self.apply_edit_op(EditOp::Resize { width, height })
+            }
+        }
+    }
+
+    fn update_horizon_preview(&mut self) -> Task<Message> {
+        let Some(ActiveEditTool::Horizon {
+            session,
+            preview_base,
+            ..
+        }) = self.edit.active_tool.as_ref()
+        else {
+            return Task::none();
+        };
+        let Some(base) = self.current_base_rgba() else {
+            return Task::none();
+        };
+        let displayed = if session.is_identity() {
+            preview_base.clone()
+        } else {
+            apply_edit_ops_rgba(
+                preview_base,
+                &[EditOp::Horizon {
+                    degrees: session.degrees(),
+                    auto_crop: session.auto_crop(),
+                }],
+            )
+        };
+        self.schedule_frame_commit(
+            base,
+            displayed,
+            PendingImageZoom::KeepIfSameDims,
+            false,
+            false,
+        )
+    }
+
+    pub(crate) fn handle_horizon_degrees(&mut self, degrees: f32) -> Task<Message> {
+        if let Some(ActiveEditTool::Horizon { session, line, .. }) = self.edit.active_tool.as_mut()
+        {
+            session.set_degrees(degrees);
+            *line = None;
+            return self.update_horizon_preview();
+        }
+        Task::none()
+    }
+
+    pub(crate) fn handle_horizon_step(&mut self, steps: i32) -> Task<Message> {
+        if let Some(ActiveEditTool::Horizon { session, line, .. }) = self.edit.active_tool.as_mut()
+        {
+            session.step(steps);
+            *line = None;
+            return self.update_horizon_preview();
+        }
+        Task::none()
+    }
+
+    pub(crate) fn handle_horizon_auto_crop(&mut self) -> Task<Message> {
+        if let Some(ActiveEditTool::Horizon { session, .. }) = self.edit.active_tool.as_mut() {
+            session.set_auto_crop(!session.auto_crop());
+            return self.update_horizon_preview();
+        }
+        Task::none()
+    }
+
+    pub(crate) fn handle_horizon_line_update(&mut self, start: Point, end: Point) {
+        if let Some(ActiveEditTool::Horizon { line, .. }) = self.edit.active_tool.as_mut() {
+            *line = Some((start, end));
+        }
+    }
+
+    pub(crate) fn handle_horizon_line_commit(&mut self, start: Point, end: Point) -> Task<Message> {
+        let applied = if let Some(ActiveEditTool::Horizon { session, line, .. }) =
+            self.edit.active_tool.as_mut()
+        {
+            *line = None;
+            session.apply_line((start.x, start.y), (end.x, end.y))
+        } else {
+            false
+        };
+        if applied {
+            return self.update_horizon_preview();
+        }
+        Task::none()
+    }
+
+    pub(crate) fn handle_crop_drag_start(&mut self, handle: CropHandle) {
+        if let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() {
+            session.begin_drag(handle);
+        }
+    }
+
+    pub(crate) fn handle_crop_drag_update(&mut self, dx: i32, dy: i32) {
+        if let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() {
+            session.update_drag((dx, dy));
+            self.sync_crop_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_crop_drag_end(&mut self) {
+        if let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() {
+            session.end_drag();
+            self.sync_crop_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_crop_preset(&mut self, preset: CropPreset) {
+        if let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() {
+            session.set_preset(preset);
+            self.sync_crop_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_crop_units(&mut self, units: CropUnits) {
+        if let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() {
+            session.set_units(units);
+            self.sync_crop_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_crop_width_input(&mut self, raw: &str) {
+        self.edit.width_text = raw.chars().take(8).collect();
+        let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() else {
+            return;
+        };
+        match session.units() {
+            CropUnits::Pixels => {
+                if let Ok(val) = self.edit.width_text.trim().parse::<u32>()
+                    && val >= 1
+                {
+                    session.set_dimensions_px(val, session.rect().height);
+                }
+            }
+            CropUnits::Millimeters => {
+                let normalized = self.edit.width_text.trim().replace(',', ".");
+                if let Ok(val) = normalized.parse::<f64>()
+                    && val > 0.0
+                {
+                    let (_, cur_mm_h) = session.dimensions_mm();
+                    session.set_dimensions_mm(val, cur_mm_h);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_crop_height_input(&mut self, raw: &str) {
+        self.edit.height_text = raw.chars().take(8).collect();
+        let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() else {
+            return;
+        };
+        match session.units() {
+            CropUnits::Pixels => {
+                if let Ok(val) = self.edit.height_text.trim().parse::<u32>()
+                    && val >= 1
+                {
+                    session.set_dimensions_px(session.rect().width, val);
+                }
+            }
+            CropUnits::Millimeters => {
+                let normalized = self.edit.height_text.trim().replace(',', ".");
+                if let Ok(val) = normalized.parse::<f64>()
+                    && val > 0.0
+                {
+                    let (cur_mm_w, _) = session.dimensions_mm();
+                    session.set_dimensions_mm(cur_mm_w, val);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_resize_preset(&mut self, preset: ResizePreset) {
+        if let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() {
+            session.apply_preset(preset);
+            self.sync_resize_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_resize_units(&mut self, units: ResizeUnits) {
+        if let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() {
+            session.set_units(units);
+            self.sync_resize_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_resize_lock_aspect(&mut self) {
+        if let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() {
+            session.set_lock_aspect(!session.lock_aspect());
+            self.sync_resize_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_resize_no_upscale(&mut self) {
+        if let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() {
+            session.set_no_upscale(!session.no_upscale());
+            self.sync_resize_input_texts();
+        }
+    }
+
+    pub(crate) fn handle_resize_width_input(&mut self, raw: &str) {
+        self.edit.width_text = raw.chars().take(8).collect();
+        let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() else {
+            return;
+        };
+        let normalized = self.edit.width_text.trim().replace(',', ".");
+        let Ok(val) = normalized.parse::<f64>() else {
+            return;
+        };
+        if val <= 0.0 {
+            return;
+        }
+        match session.units() {
+            ResizeUnits::Pixels => session.set_width_px(val.round() as u32),
+            ResizeUnits::Millimeters => session.set_width_mm(val),
+            ResizeUnits::Percent => session.set_width_percent(val),
+        }
+    }
+
+    pub(crate) fn handle_resize_height_input(&mut self, raw: &str) {
+        self.edit.height_text = raw.chars().take(8).collect();
+        let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() else {
+            return;
+        };
+        let normalized = self.edit.height_text.trim().replace(',', ".");
+        let Ok(val) = normalized.parse::<f64>() else {
+            return;
+        };
+        if val <= 0.0 {
+            return;
+        }
+        match session.units() {
+            ResizeUnits::Pixels => session.set_height_px(val.round() as u32),
+            ResizeUnits::Millimeters => session.set_height_mm(val),
+            ResizeUnits::Percent => session.set_height_percent(val),
+        }
+    }
+
+    pub(crate) fn handle_reset_active_tool(&mut self) -> Task<Message> {
+        match self.edit.active_tool.as_mut() {
+            Some(ActiveEditTool::Crop(session)) => {
+                session.reset();
+                self.sync_crop_input_texts();
+                Task::none()
+            }
+            Some(ActiveEditTool::Horizon { session, line, .. }) => {
+                session.reset();
+                *line = None;
+                self.update_horizon_preview()
+            }
+            Some(ActiveEditTool::Resize(session)) => {
+                session.reset();
+                self.sync_resize_input_texts();
+                Task::none()
+            }
+            None => Task::none(),
+        }
+    }
+
+    pub(crate) fn is_image_unedited(&self) -> bool {
+        self.edit.history.cursor() == 0
+    }
+
+    pub(crate) fn has_unsaved_edits(&self) -> bool {
+        !self.is_pdf_active() && self.edit.history.is_dirty()
+    }
+
+    pub(crate) fn is_recent_self_save(&self, path: &Path) -> bool {
+        self.edit
+            .last_self_saved
+            .as_ref()
+            .is_some_and(|(saved, at)| {
+                at.elapsed() < SELF_SAVE_WATCHER_GRACE
+                    && normalize_file_state_key(saved) == normalize_file_state_key(path)
+            })
+    }
+
+    fn current_base_rgba(&self) -> Option<RgbaFrame> {
+        self.frame_state
+            .pending_source()
+            .cloned()
+            .or_else(|| self.source_rgba.clone())
+    }
+
+    fn current_displayed_rgba(&self) -> Option<RgbaFrame> {
+        self.frame_state
+            .pending_displayed()
+            .cloned()
+            .or_else(|| self.active_rgba.clone())
+    }
+
+    fn active_overwrite_policy(&self) -> Option<SavePolicy> {
+        let path = self.active_path.as_deref()?;
+        let is_animated = self
+            .active_media
+            .as_deref()
+            .is_some_and(|media| matches!(media, DecodedMedia::Animated(_)));
+        Some(overwrite_policy(path, is_animated, self.total_pages()))
+    }
+
+    fn can_overwrite_in_place(&self) -> bool {
+        matches!(
+            self.active_overwrite_policy(),
+            Some(SavePolicy::Overwrite(_))
+        )
+    }
+
+    fn render_history_and_commit(&mut self) -> Option<(RgbaFrame, Task<Message>)> {
+        let base = self.current_base_rgba()?;
+        let ops = self.edit.history.active_ops();
+        let displayed = apply_edit_ops_rgba(&base, &ops);
+        self.svg_state.clear();
+        let is_svg = self
+            .active_media
+            .as_deref()
+            .is_some_and(|media| matches!(media, DecodedMedia::VectorSvg(_)));
+        let rerender_svg = is_svg && ops.is_empty();
+        let commit_task = self.schedule_frame_commit(
+            base,
+            displayed.clone(),
+            PendingImageZoom::KeepIfSameDims,
+            false,
+            rerender_svg,
+        );
+        Some((displayed, commit_task))
+    }
+
+    fn spawn_save_task(
+        &mut self,
+        frame: RgbaFrame,
+        target: PathBuf,
+        in_place: bool,
+        auto_persist: bool,
+    ) -> Task<Message> {
+        let generation = self.media_generation;
+        let options = SaveImageOptions {
+            backup_original_to_trash: self.config.viewer.backup_original_to_trash,
+            quality_override: None,
+        };
+        let pause_guard = in_place
+            .then(|| self.watcher.as_ref().map(FolderWatcher::pause))
+            .flatten();
+        if in_place {
+            self.edit.last_self_saved = Some((target.clone(), Instant::now()));
+        }
+        self.edit.saving = true;
+        Task::perform(
+            async move {
+                let outcome = save_rgba_frame(&frame, &target, options);
+                let thumb = outcome
+                    .is_ok()
+                    .then(|| downscale_rgba(&frame, MAX_FILE_THUMB_SIDE));
+                drop(pause_guard);
+                EditSaveResult {
+                    generation,
+                    in_place,
+                    auto_persist,
+                    outcome,
+                    thumb,
+                }
+            },
+            Message::EditSaveCompleted,
+        )
+    }
+
+    pub(crate) fn apply_edit_op(&mut self, op: EditOp) -> Task<Message> {
+        if self.is_pdf_active() {
+            self.show_toast(
+                ToastTone::Info,
+                t!("msg.future_feature"),
+                Some("v0.6".to_string()),
+            );
+            return Task::none();
+        }
+        if self.current_base_rgba().is_none() {
+            return Task::none();
+        }
+        let auto_persist = op.is_quarter_rotation()
+            && !self.edit.history.is_dirty()
+            && self.can_overwrite_in_place();
+        self.edit.history.push(op, auto_persist);
+        let Some((displayed, commit_task)) = self.render_history_and_commit() else {
+            return Task::none();
+        };
+        self.show_osd(edit_op_osd(op));
+        if auto_persist && let Some(path) = self.active_path.clone() {
+            let save_task = self.spawn_save_task(displayed, path, true, true);
+            return Task::batch([commit_task, save_task]);
+        }
+        commit_task
+    }
+
+    pub(crate) fn handle_undo(&mut self) -> Task<Message> {
+        let Some(undone) = self.edit.history.undo() else {
+            return Task::none();
+        };
+        let auto_revert =
+            self.edit.history.is_undo_of_auto_persisted(undone) && self.can_overwrite_in_place();
+        let Some((displayed, commit_task)) = self.render_history_and_commit() else {
+            return Task::none();
+        };
+        self.show_osd(t!("edit.undone"));
+        if auto_revert && let Some(path) = self.active_path.clone() {
+            let save_task = self.spawn_save_task(displayed, path, true, true);
+            return Task::batch([commit_task, save_task]);
+        }
+        commit_task
+    }
+
+    pub(crate) fn handle_redo(&mut self) -> Task<Message> {
+        let Some(redone) = self.edit.history.redo() else {
+            return Task::none();
+        };
+        let auto_reapply =
+            self.edit.history.is_redo_of_auto_persisted(redone) && self.can_overwrite_in_place();
+        let Some((displayed, commit_task)) = self.render_history_and_commit() else {
+            return Task::none();
+        };
+        self.show_osd(t!("edit.redone"));
+        if auto_reapply && let Some(path) = self.active_path.clone() {
+            let save_task = self.spawn_save_task(displayed, path, true, true);
+            return Task::batch([commit_task, save_task]);
+        }
+        commit_task
+    }
+
+    pub(crate) fn handle_save_overwrite(&mut self) -> Task<Message> {
+        if self.is_pdf_active() {
+            return Task::none();
+        }
+        let Some(frame) = self.current_displayed_rgba() else {
+            return Task::none();
+        };
+        let Some(path) = self.active_path.clone() else {
+            return self.handle_save_as_dialog();
+        };
+        match self.active_overwrite_policy() {
+            Some(SavePolicy::Overwrite(_)) => self.spawn_save_task(frame, path, true, false),
+            Some(SavePolicy::RequireSaveAs(reason)) => {
+                self.show_toast(ToastTone::Info, t!(save_as_reason_key(reason)), None);
+                self.handle_save_as_dialog()
+            }
+            None => self.handle_save_as_dialog(),
+        }
+    }
+
+    pub(crate) fn handle_save_as_dialog(&mut self) -> Task<Message> {
+        if self.is_pdf_active() || self.current_displayed_rgba().is_none() {
+            return Task::none();
+        }
+        let start_dir = self
+            .active_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| self.catalog.dir())
+            .map(Path::to_path_buf);
+        let suggested = suggest_save_as_filename(self.active_path.as_deref());
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new()
+                    .set_file_name(suggested)
+                    .add_filter("PNG", &["png"])
+                    .add_filter("JPEG", &["jpg", "jpeg"])
+                    .add_filter("WebP", &["webp"])
+                    .add_filter("AVIF", &["avif"])
+                    .add_filter("BMP", &["bmp"])
+                    .add_filter("TIFF", &["tif", "tiff"])
+                    .add_filter("QOI", &["qoi"]);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog
+                    .save_file()
+                    .await
+                    .map(|handle| handle.path().to_path_buf())
+            },
+            Message::SaveAsDialogPicked,
+        )
+    }
+
+    pub(crate) fn handle_save_as_picked(&mut self, picked: Option<PathBuf>) -> Task<Message> {
+        let Some(mut target) = picked else {
+            self.edit.after_save_action = None;
+            return Task::none();
+        };
+        if SaveFormat::from_path(&target).is_none() && target.extension().is_none() {
+            target.set_extension("png");
+        }
+        let Some(frame) = self.current_displayed_rgba() else {
+            return Task::none();
+        };
+        let in_place = self
+            .active_path
+            .as_deref()
+            .is_some_and(|cur| normalize_file_state_key(cur) == normalize_file_state_key(&target));
+        self.spawn_save_task(frame, target, in_place, false)
+    }
+
+    pub(crate) fn handle_save_completed(&mut self, result: EditSaveResult) -> Task<Message> {
+        self.edit.saving = false;
+        match result.outcome {
+            Ok(outcome) => {
+                self.preloader.invalidate_path(&outcome.path);
+                if result.in_place {
+                    self.edit.last_self_saved = Some((outcome.path.clone(), Instant::now()));
+                }
+                if let Some(thumb) = result.thumb {
+                    self.file_thumbs.insert(
+                        outcome.path.clone(),
+                        ImageHandle::from_rgba(thumb.width, thumb.height, thumb.pixels),
+                    );
+                }
+                if result.generation == self.media_generation {
+                    self.edit.history.mark_saved();
+                    if let Some(pending) = self.edit.after_save_action.take() {
+                        return self.execute_pending_unsaved(pending);
+                    }
+                    if !result.auto_persist {
+                        let name = outcome
+                            .path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned());
+                        self.show_toast(ToastTone::Success, t!("edit.saved"), name);
+                    }
+                    if result.in_place {
+                        let props_path = outcome.path;
+                        let generation = result.generation;
+                        return Task::perform(
+                            async move { read_properties(&props_path).ok() },
+                            move |props| Message::PropertiesLoaded { generation, props },
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Err(err) => {
+                self.edit.after_save_action = None;
+                self.show_toast(
+                    ToastTone::Danger,
+                    t!("edit.save_failed"),
+                    Some(err.to_string()),
+                );
+                Task::none()
+            }
+        }
+    }
+
+    pub(crate) fn request_close_window(&mut self) -> Task<Message> {
+        if self.has_unsaved_edits() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::CloseWindow);
+            return Task::none();
+        }
+        self.shutdown_and_exit()
+    }
+
+    pub(crate) fn confirm_unsaved_save(&mut self) -> Task<Message> {
+        let Some(action) = self.edit.pending_unsaved.take() else {
+            return Task::none();
+        };
+        self.edit.after_save_action = Some(action);
+        self.handle_save_overwrite()
+    }
+
+    pub(crate) fn confirm_unsaved_discard(&mut self) -> Task<Message> {
+        let Some(action) = self.edit.pending_unsaved.take() else {
+            return Task::none();
+        };
+        self.edit.after_save_action = None;
+        self.edit.history.clear();
+        self.execute_pending_unsaved(action)
+    }
+
+    pub(crate) fn cancel_unsaved_prompt(&mut self) {
+        self.edit.pending_unsaved = None;
+        self.edit.after_save_action = None;
+        self.sync_page_input();
+    }
+
+    fn execute_pending_unsaved(&mut self, action: PendingUnsavedAction) -> Task<Message> {
+        match action {
+            PendingUnsavedAction::OpenTarget {
+                path,
+                rescan_folder,
+            } => self.open_target_path(path, rescan_folder),
+            PendingUnsavedAction::SelectCatalog { index, target_page } => {
+                self.open_catalog_entry_at(index, target_page)
+            }
+            PendingUnsavedAction::PasteClipboard => self.paste_clipboard_image(),
+            PendingUnsavedAction::CloseWindow => self.shutdown_and_exit(),
+        }
+    }
+}

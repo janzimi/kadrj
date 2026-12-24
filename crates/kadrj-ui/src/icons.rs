@@ -58,6 +58,12 @@ const SVG_TRIANGLE_LEFT: &[u8] = include_bytes!("../assets/icons/triangle-left.s
 const SVG_TRIANGLE_RIGHT: &[u8] = include_bytes!("../assets/icons/triangle-right.svg");
 const SVG_CHEVRONS_LEFT: &[u8] = include_bytes!("../assets/icons/chevrons-left.svg");
 const SVG_CHEVRONS_RIGHT: &[u8] = include_bytes!("../assets/icons/chevrons-right.svg");
+const SVG_FLIP_VERTICAL: &[u8] = include_bytes!("../assets/icons/flip-vertical.svg");
+const SVG_HORIZON: &[u8] = include_bytes!("../assets/icons/horizon.svg");
+const SVG_RESIZE: &[u8] = include_bytes!("../assets/icons/resize.svg");
+const SVG_SAVE: &[u8] = include_bytes!("../assets/icons/save.svg");
+const SVG_UNDO: &[u8] = include_bytes!("../assets/icons/undo.svg");
+const SVG_REDO: &[u8] = include_bytes!("../assets/icons/redo.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -114,6 +120,12 @@ pub enum IconName {
     TriangleRight,
     ChevronsLeft,
     ChevronsRight,
+    FlipVertical,
+    Horizon,
+    Resize,
+    Save,
+    Undo,
+    Redo,
 }
 
 impl IconName {
@@ -170,6 +182,12 @@ impl IconName {
         Self::TriangleRight,
         Self::ChevronsLeft,
         Self::ChevronsRight,
+        Self::FlipVertical,
+        Self::Horizon,
+        Self::Resize,
+        Self::Save,
+        Self::Undo,
+        Self::Redo,
     ];
 
     #[must_use]
@@ -227,6 +245,12 @@ impl IconName {
             Self::TriangleRight => SVG_TRIANGLE_RIGHT,
             Self::ChevronsLeft => SVG_CHEVRONS_LEFT,
             Self::ChevronsRight => SVG_CHEVRONS_RIGHT,
+            Self::FlipVertical => SVG_FLIP_VERTICAL,
+            Self::Horizon => SVG_HORIZON,
+            Self::Resize => SVG_RESIZE,
+            Self::Save => SVG_SAVE,
+            Self::Undo => SVG_UNDO,
+            Self::Redo => SVG_REDO,
         }
     }
 

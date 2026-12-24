@@ -12,7 +12,9 @@ pub enum ToolActionId {
     RotateLeft,
     RotateRight,
     FlipHorizontal,
+    FlipVertical,
     CropAndHorizon,
+    ExactResize,
     CompressResize,
     BatchMode,
     ContactSheet,
@@ -27,7 +29,9 @@ impl ToolActionId {
         Self::RotateLeft,
         Self::RotateRight,
         Self::FlipHorizontal,
+        Self::FlipVertical,
         Self::CropAndHorizon,
+        Self::ExactResize,
         Self::CompressResize,
         Self::BatchMode,
         Self::ContactSheet,
@@ -43,7 +47,9 @@ impl ToolActionId {
             Self::RotateLeft => "rot_left",
             Self::RotateRight => "rot_right",
             Self::FlipHorizontal => "flip_h",
+            Self::FlipVertical => "flip_v",
             Self::CropAndHorizon => "crop",
+            Self::ExactResize => "resize",
             Self::CompressResize => "compress",
             Self::BatchMode => "batch",
             Self::ContactSheet => "contact_sheet",
@@ -64,12 +70,14 @@ impl ToolActionId {
     pub const fn default_placement(self) -> ActionPlacement {
         match self {
             Self::Properties | Self::DeleteToTrash => ActionPlacement::Right,
-            Self::RotateLeft | Self::RotateRight | Self::FlipHorizontal => {
-                ActionPlacement::Floating
-            }
-            // Future v0.2+ tools stay hidden by default until explicitly enabled in settings.
-            Self::CropAndHorizon
-            | Self::CompressResize
+            Self::RotateLeft
+            | Self::RotateRight
+            | Self::FlipHorizontal
+            | Self::FlipVertical
+            | Self::CropAndHorizon
+            | Self::ExactResize => ActionPlacement::Floating,
+            // Future v0.3+ tools stay hidden by default until explicitly enabled in settings.
+            Self::CompressResize
             | Self::BatchMode
             | Self::ContactSheet
             | Self::PdfTextOcr
@@ -84,9 +92,15 @@ impl ToolActionId {
             | Self::DeleteToTrash
             | Self::RotateLeft
             | Self::RotateRight
-            | Self::FlipHorizontal => None,
-            Self::CropAndHorizon | Self::CompressResize | Self::BatchMode => Some("v0.2"),
-            Self::ContactSheet | Self::PdfTextOcr | Self::PdfStampSign => Some("v0.3"),
+            | Self::FlipHorizontal
+            | Self::FlipVertical
+            | Self::CropAndHorizon
+            | Self::ExactResize => None,
+            Self::CompressResize => Some("v0.3"),
+            Self::BatchMode => Some("v0.4"),
+            Self::ContactSheet => Some("v0.5"),
+            Self::PdfTextOcr => Some("v0.6"),
+            Self::PdfStampSign => Some("v0.7"),
         }
     }
 
@@ -429,10 +443,13 @@ mod tests {
                 ToolActionId::RotateLeft,
                 ToolActionId::RotateRight,
                 ToolActionId::FlipHorizontal,
+                ToolActionId::FlipVertical,
+                ToolActionId::CropAndHorizon,
+                ToolActionId::ExactResize,
             ]
         );
         assert_eq!(
-            effective_action_placement(&cfg, ToolActionId::CropAndHorizon),
+            effective_action_placement(&cfg, ToolActionId::CompressResize),
             ActionPlacement::Hidden
         );
 
@@ -443,6 +460,9 @@ mod tests {
                 ToolActionId::RotateLeft,
                 ToolActionId::RotateRight,
                 ToolActionId::FlipHorizontal,
+                ToolActionId::FlipVertical,
+                ToolActionId::CropAndHorizon,
+                ToolActionId::ExactResize,
             ]
         );
 
@@ -469,18 +489,18 @@ mod tests {
 
         set_action_placement(
             &mut cfg,
-            ToolActionId::CropAndHorizon,
+            ToolActionId::CompressResize,
             ActionPlacement::More,
         );
         assert_eq!(
-            effective_action_placement(&cfg, ToolActionId::CropAndHorizon),
+            effective_action_placement(&cfg, ToolActionId::CompressResize),
             ActionPlacement::More
         );
 
         reset_action_matrix(&mut cfg);
         assert_eq!(ordered_tool_actions(&cfg), ToolActionId::ALL);
         assert_eq!(
-            effective_action_placement(&cfg, ToolActionId::CropAndHorizon),
+            effective_action_placement(&cfg, ToolActionId::CompressResize),
             ActionPlacement::Hidden
         );
     }

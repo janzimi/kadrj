@@ -85,6 +85,10 @@ pub enum ActionId {
     OpenFile,
     CopyImage,
     PasteImage,
+    Undo,
+    Redo,
+    Save,
+    SaveAs,
     DeleteToTrash,
     OpenSettings,
     EscapeOrExit,
@@ -118,6 +122,10 @@ const ACTION_NAMES: &[(ActionId, &str)] = &[
     (ActionId::OpenFile, "open_file"),
     (ActionId::CopyImage, "copy_image"),
     (ActionId::PasteImage, "paste_image"),
+    (ActionId::Undo, "undo"),
+    (ActionId::Redo, "redo"),
+    (ActionId::Save, "save"),
+    (ActionId::SaveAs, "save_as"),
     (ActionId::DeleteToTrash, "delete_to_trash"),
     (ActionId::OpenSettings, "open_settings"),
     (ActionId::EscapeOrExit, "escape_or_exit"),
@@ -161,6 +169,11 @@ impl Modifiers {
     pub const CTRL: Self = Self {
         ctrl: true,
         shift: false,
+        alt: false,
+    };
+    pub const CTRL_SHIFT: Self = Self {
+        ctrl: true,
+        shift: true,
         alt: false,
     };
     pub const SHIFT: Self = Self {
@@ -543,8 +556,32 @@ fn push_unique_capped(list: &mut Vec<Binding>, binding: Binding) {
     }
 }
 
-fn kadrj_ordinary_entries() -> Vec<(ActionId, Vec<Binding>)> {
+fn edit_ordinary_entries() -> Vec<(ActionId, Vec<Binding>)> {
     vec![
+        (
+            ActionId::Undo,
+            vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyZ)],
+        ),
+        (
+            ActionId::Redo,
+            vec![
+                Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyY),
+                Binding::key_with(Modifiers::CTRL_SHIFT, PhysicalKey::KeyZ),
+            ],
+        ),
+        (
+            ActionId::Save,
+            vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyS)],
+        ),
+        (
+            ActionId::SaveAs,
+            vec![Binding::key_with(Modifiers::CTRL_SHIFT, PhysicalKey::KeyS)],
+        ),
+    ]
+}
+
+fn kadrj_ordinary_entries() -> Vec<(ActionId, Vec<Binding>)> {
+    let mut rows = vec![
         (
             ActionId::NextItem,
             vec![
@@ -655,7 +692,9 @@ fn kadrj_ordinary_entries() -> Vec<(ActionId, Vec<Binding>)> {
             ActionId::EscapeOrExit,
             vec![Binding::key(PhysicalKey::Escape)],
         ),
-    ]
+    ];
+    rows.extend(edit_ordinary_entries());
+    rows
 }
 
 fn apply_picview_overrides(rows: &mut Vec<(ActionId, Vec<Binding>)>) {
@@ -776,6 +815,41 @@ fn build_contextual_defaults(
         ctx.insert(
             (tool_mode, ActionId::EscapeOrExit),
             vec![Binding::key(PhysicalKey::Escape)],
+        );
+    }
+
+    for edit_mode in [InputMode::Crop, InputMode::Horizon] {
+        ctx.insert(
+            (edit_mode, ActionId::ZoomIn),
+            vec![
+                Binding::mouse(MouseInput::WheelUp),
+                Binding::key(PhysicalKey::Equal),
+            ],
+        );
+        ctx.insert(
+            (edit_mode, ActionId::ZoomOut),
+            vec![
+                Binding::mouse(MouseInput::WheelDown),
+                Binding::key(PhysicalKey::Minus),
+            ],
+        );
+        ctx.insert(
+            (edit_mode, ActionId::ZoomResetFit),
+            vec![
+                Binding::key(PhysicalKey::Digit0),
+                Binding::mouse(MouseInput::Click(MouseButton::Middle)),
+            ],
+        );
+        ctx.insert(
+            (edit_mode, ActionId::Undo),
+            vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyZ)],
+        );
+        ctx.insert(
+            (edit_mode, ActionId::Redo),
+            vec![
+                Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyY),
+                Binding::key_with(Modifiers::CTRL_SHIFT, PhysicalKey::KeyZ),
+            ],
         );
     }
 
@@ -1034,6 +1108,29 @@ mod tests {
         assert_eq!(
             keymap.resolve(InputMode::Crop, Binding::key(PhysicalKey::Escape)),
             Some(ActionId::EscapeOrExit)
+        );
+    }
+
+    #[test]
+    fn resolves_edit_shortcuts_and_zoom_in_crop_mode() {
+        let keymap = Keymap::from_preset(KeymapPreset::Kadrj, &ViewerConfig::default());
+        assert_eq!(
+            keymap.resolve(
+                InputMode::Viewer,
+                Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyZ)
+            ),
+            Some(ActionId::Undo)
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::Viewer,
+                Binding::key_with(Modifiers::CTRL_SHIFT, PhysicalKey::KeyS)
+            ),
+            Some(ActionId::SaveAs)
+        );
+        assert_eq!(
+            keymap.resolve(InputMode::Crop, Binding::mouse(MouseInput::WheelUp)),
+            Some(ActionId::ZoomIn)
         );
     }
 

@@ -73,7 +73,9 @@ pub(crate) fn tool_label(tool: ToolActionId) -> String {
         ToolActionId::RotateLeft => "action.rot_left",
         ToolActionId::RotateRight => "action.rot_right",
         ToolActionId::FlipHorizontal => "action.flip_h",
+        ToolActionId::FlipVertical => "action.flip_v",
         ToolActionId::CropAndHorizon => "action.crop",
+        ToolActionId::ExactResize => "action.resize",
         ToolActionId::CompressResize => "action.compress",
         ToolActionId::BatchMode => "action.batch",
         ToolActionId::ContactSheet => "action.contact_sheet",
@@ -513,99 +515,113 @@ fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     )
 }
 
-fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Message>> {
     let has_file = app.active_path.is_some();
+    let can_save_img = !app.is_pdf_active() && app.active_rgba.is_some();
+    vec![
+        pop_item(
+            ui,
+            Some(IconName::FolderOpen),
+            t!("file.open"),
+            Some("Ctrl+O"),
+            false,
+            Some(Message::OpenFileDialog),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Save),
+            t!("file.save"),
+            Some("Ctrl+S"),
+            false,
+            (can_save_img && app.has_unsaved_edits())
+                .then_some(Message::TriggerAction(ActionId::Save)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Image),
+            t!("file.save_as"),
+            Some("Ctrl+Shift+S"),
+            false,
+            can_save_img.then_some(Message::TriggerAction(ActionId::SaveAs)),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::Copy),
+            t!("file.copy_image"),
+            Some("Ctrl+C"),
+            false,
+            app.active_rgba
+                .is_some()
+                .then_some(Message::TriggerAction(ActionId::CopyImage)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Copy),
+            t!("file.copy_path"),
+            None,
+            false,
+            has_file.then_some(Message::CopyFilePath),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Plus),
+            t!("file.paste_image"),
+            Some("Ctrl+V"),
+            false,
+            Some(Message::TriggerAction(ActionId::PasteImage)),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::Printer),
+            t!("file.print"),
+            Some("Ctrl+P"),
+            false,
+            has_file.then_some(Message::RunToolAction(ToolActionId::ContactSheet)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::FolderOpen),
+            t!("file.open_folder"),
+            None,
+            false,
+            has_file.then_some(Message::OpenContainingFolder),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Monitor),
+            t!("file.open_with"),
+            None,
+            false,
+            has_file.then_some(Message::ShowPlannedFeature("v0.4")),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::Fullscreen),
+            t!("file.fullscreen"),
+            Some("F11"),
+            app.fullscreen,
+            Some(Message::ToggleFullscreen),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Close),
+            t!("file.exit"),
+            Some("Alt+F4"),
+            false,
+            Some(Message::WindowClose),
+        ),
+    ]
+}
+
+fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let top_h = ui.tokens.scaled(36.0);
     hover_popover_shell(
         ui,
         app.config.ui_layout.panel_shadows,
-        vec![
-            pop_item(
-                ui,
-                Some(IconName::FolderOpen),
-                t!("file.open"),
-                Some("Ctrl+O"),
-                false,
-                Some(Message::OpenFileDialog),
-            ),
-            pop_item(
-                ui,
-                Some(IconName::Image),
-                t!("file.save_as"),
-                Some("Ctrl+Shift+S"),
-                false,
-                has_file.then_some(Message::ShowPlannedFeature("v0.2")),
-            ),
-            divider(ui),
-            pop_item(
-                ui,
-                Some(IconName::Copy),
-                t!("file.copy_image"),
-                Some("Ctrl+C"),
-                false,
-                app.active_rgba
-                    .is_some()
-                    .then_some(Message::TriggerAction(ActionId::CopyImage)),
-            ),
-            pop_item(
-                ui,
-                Some(IconName::Copy),
-                t!("file.copy_path"),
-                None,
-                false,
-                has_file.then_some(Message::CopyFilePath),
-            ),
-            pop_item(
-                ui,
-                Some(IconName::Plus),
-                t!("file.paste_image"),
-                Some("Ctrl+V"),
-                false,
-                Some(Message::TriggerAction(ActionId::PasteImage)),
-            ),
-            divider(ui),
-            pop_item(
-                ui,
-                Some(IconName::Printer),
-                t!("file.print"),
-                Some("Ctrl+P"),
-                false,
-                has_file.then_some(Message::RunToolAction(ToolActionId::ContactSheet)),
-            ),
-            pop_item(
-                ui,
-                Some(IconName::FolderOpen),
-                t!("file.open_folder"),
-                None,
-                false,
-                has_file.then_some(Message::OpenContainingFolder),
-            ),
-            pop_item(
-                ui,
-                Some(IconName::Monitor),
-                t!("file.open_with"),
-                None,
-                false,
-                has_file.then_some(Message::ShowPlannedFeature("v0.4")),
-            ),
-            divider(ui),
-            pop_item(
-                ui,
-                Some(IconName::Fullscreen),
-                t!("file.fullscreen"),
-                Some("F11"),
-                app.fullscreen,
-                Some(Message::ToggleFullscreen),
-            ),
-            pop_item(
-                ui,
-                Some(IconName::Close),
-                t!("file.exit"),
-                Some("Alt+F4"),
-                false,
-                Some(Message::WindowClose),
-            ),
-        ],
+        file_popover_items(app, ui),
         HoverPopoverLayout {
             align_x: Horizontal::Left,
             align_y: Vertical::Top,
@@ -1530,6 +1546,53 @@ pub fn view_boundary_nav_confirm_dialog<'a>(
         body,
         footer,
         Some(Message::CancelBoundaryNav),
+    )
+}
+
+#[must_use]
+pub fn view_unsaved_edits_dialog<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let file_name = app
+        .active_path
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+        .map_or_else(
+            || t!("edit.unsaved_untitled").into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    let body_text = format!("{}: «{file_name}»?", t!("edit.unsaved_body"));
+    let body = text(body_text)
+        .size(ui.tokens.text.body)
+        .color(ui.palette.text_secondary.to_iced());
+    let footer = row![
+        action_button(
+            ui,
+            t!("edit.unsaved_cancel"),
+            None,
+            ButtonTone::Ghost,
+            Some(Message::UnsavedEditsCancel),
+        ),
+        action_button(
+            ui,
+            t!("edit.unsaved_discard"),
+            None,
+            ButtonTone::Danger,
+            Some(Message::UnsavedEditsDiscard),
+        ),
+        action_button(
+            ui,
+            t!("edit.unsaved_save"),
+            Some(IconName::Save),
+            ButtonTone::Primary,
+            Some(Message::UnsavedEditsSave),
+        ),
+    ]
+    .spacing(ui.tokens.spacing.sm);
+    modal_dialog(
+        ui,
+        t!("edit.unsaved_title"),
+        body,
+        footer,
+        Some(Message::UnsavedEditsCancel),
     )
 }
 
