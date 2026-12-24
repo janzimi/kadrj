@@ -1,11 +1,13 @@
-//! Compact bottom toolbars for active editing modes (crop, horizon, resize).
+//! Adaptive editing panels for crop, horizon, and resize (`Right` sidebar, `Bottom`/`Top` bars).
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Row, Space, container, opaque, row, text};
-use iced::{Background, Border, Element, Length, Padding};
+use iced::widget::{Column, Row, Space, button, column, container, opaque, row, scrollable, text};
+use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
+use kadrj_platform::EditPanelPosition;
 use kadrj_ui::{
-    ButtonTone, DropdownOption, IconName, SegmentedOption, UiTheme, action_button, dropdown,
-    icon_button, segmented_control, text_field, toggle_switch, toolbar_separator, ui_slider,
+    ButtonTone, DropdownOption, IconName, SegmentedOption, TooltipPosition, UiTheme, action_button,
+    dropdown, hairline_h, hairline_v, icon, icon_button, segmented_control, text_field,
+    toggle_switch, toolbar_separator, ui_slider, ui_tooltip,
 };
 use kadrj_viewer::{
     CropPreset, CropSession, CropUnits, HorizonSession, ResizePreset, ResizeSession, ResizeUnits,
@@ -16,59 +18,297 @@ use crate::app::{KadrjApp, Message};
 use crate::edit_flow::ActiveEditTool;
 use crate::overlays::{PanelShadowKind, ui_panel_shadow};
 
-fn crop_preset_label(preset: CropPreset) -> String {
-    let key = match preset {
-        CropPreset::Free => "edit.crop_free",
-        CropPreset::Original => "edit.crop_original",
-        CropPreset::Ratio1x1 => "edit.crop_1x1",
-        CropPreset::Ratio4x3 => "edit.crop_4x3",
-        CropPreset::Ratio3x2 => "edit.crop_3x2",
-        CropPreset::Ratio16x9 => "edit.crop_16x9",
-        CropPreset::A4Portrait => "edit.crop_a4_portrait",
-        CropPreset::A4Landscape => "edit.crop_a4_landscape",
-    };
-    t!(key).into_owned()
+const EDIT_SIDEBAR_WIDTH: f32 = 274.0;
+const COMPACT_BAR_BREAKPOINT: f32 = 980.0;
+
+#[derive(Clone, Copy)]
+struct SidebarChrome {
+    overlay: bool,
+    can_apply: bool,
+    can_reset: bool,
 }
 
-fn edit_panel_shell<'a>(
-    app: &'a KadrjApp,
-    ui: &UiTheme,
-    content: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let bg = ui.palette.overlay_surface.to_iced();
-    let border_col = ui.palette.overlay_border.to_iced();
-    let shadow = ui_panel_shadow(
-        ui,
-        app.config.ui_layout.panel_shadows,
-        PanelShadowKind::Capsule,
-    );
-    let radius = ui.tokens.radius.lg;
+fn crop_preset_label(preset: CropPreset) -> String {
+    match preset {
+        CropPreset::Free => t!("edit.crop_free").into_owned(),
+        CropPreset::Original => t!("edit.crop_original").into_owned(),
+        CropPreset::Ratio1x1 => t!("edit.crop_1x1").into_owned(),
+        CropPreset::Ratio4x5 => "4:5".to_string(),
+        CropPreset::Ratio4x3 => t!("edit.crop_4x3").into_owned(),
+        CropPreset::Ratio3x4 => "3:4".to_string(),
+        CropPreset::Ratio3x2 => t!("edit.crop_3x2").into_owned(),
+        CropPreset::Ratio2x3 => "2:3".to_string(),
+        CropPreset::Ratio16x9 => t!("edit.crop_16x9").into_owned(),
+        CropPreset::Ratio9x16 => "9:16".to_string(),
+        CropPreset::A4Portrait => t!("edit.crop_a4_portrait").into_owned(),
+        CropPreset::A4Landscape => t!("edit.crop_a4_landscape").into_owned(),
+    }
+}
 
-    let panel = container(content)
-        .padding(Padding::from([8.0, 12.0]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
+const fn resize_preset_label(preset: ResizePreset) -> &'static str {
+    match preset {
+        ResizePreset::Width800 => "↔ 800 px",
+        ResizePreset::Width1024 => "↔ 1024 px",
+        ResizePreset::Width1280 => "↔ 1280 px",
+        ResizePreset::Width1600 => "↔ 1600 px",
+        ResizePreset::Width1920 => "↔ 1920 px",
+        ResizePreset::Width2560 => "↔ 2560 px",
+        ResizePreset::Percent75 => "75%",
+        ResizePreset::Percent50 => "50%",
+        ResizePreset::Percent25 => "25%",
+    }
+}
+
+fn section_label<'a>(ui: &UiTheme, label: impl Into<String>) -> Element<'a, Message> {
+    text(label.into())
+        .size(ui.tokens.text.micro)
+        .font(ui.tokens.fonts.semibold)
+        .color(ui.palette.text_muted.to_iced())
+        .into()
+}
+
+fn labeled_toggle_row<'a>(
+    ui: &UiTheme,
+    label: impl Into<String>,
+    checked: bool,
+    msg: Message,
+) -> Element<'a, Message> {
+    row![
+        text(label.into())
+            .size(ui.tokens.text.caption)
+            .color(ui.palette.text_primary.to_iced()),
+        Space::new().width(Length::Fill),
+        toggle_switch(ui, checked, Some(msg)),
+    ]
+    .align_y(Vertical::Center)
+    .into()
+}
+
+fn dims_metric_row<'a>(
+    ui: &UiTheme,
+    label: impl Into<String>,
+    dims: (u32, u32),
+    highlight: bool,
+    primary: bool,
+) -> Element<'a, Message> {
+    let val_color = if highlight {
+        ui.palette.accent_fg.to_iced()
+    } else if primary {
+        ui.palette.text_primary.to_iced()
+    } else {
+        ui.palette.text_muted.to_iced()
+    };
+    row![
+        section_label(ui, label),
+        Space::new().width(Length::Fill),
+        text(format!("{} × {} px", dims.0, dims.1))
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.tabular)
+            .color(val_color),
+    ]
+    .align_y(Vertical::Center)
+    .into()
+}
+
+fn output_dims_block<'a>(
+    ui: &UiTheme,
+    out_dims: (u32, u32),
+    orig_dims: Option<(u32, u32)>,
+) -> Element<'a, Message> {
+    let changed = orig_dims.is_some_and(|orig| orig != out_dims);
+    let out_row = dims_metric_row(ui, t!("edit.output_size"), out_dims, changed, true);
+    if let Some(orig) = orig_dims {
+        let orig_row = dims_metric_row(ui, t!("edit.crop_original"), orig, false, false);
+        return column![orig_row, out_row].spacing(5).into();
+    }
+    out_row
+}
+
+fn preset_chip<'a>(
+    ui: &UiTheme,
+    label: impl Into<String>,
+    active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let accent_border = ui.palette.accent_border.to_iced();
+    let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let border_idle = ui.palette.border.to_iced();
+    let fg = if active {
+        ui.palette.accent_fg.to_iced()
+    } else {
+        ui.palette.text_primary.to_iced()
+    };
+    let radius = ui.tokens.radius.sm;
+
+    button(
+        container(
+            text(label.into())
+                .size(ui.tokens.text.caption)
+                .font(if active {
+                    ui.tokens.fonts.semibold
+                } else {
+                    ui.tokens.fonts.regular
+                })
+                .color(fg),
+        )
+        .width(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([5.0, 6.0]))
+    .on_press(on_press)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                accent_soft
+            } else if hovered {
+                hover_bg
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: fg,
             border: Border {
-                color: border_col,
+                color: if active { accent_border } else { border_idle },
                 width: 1.0,
                 radius: radius.into(),
             },
-            shadow,
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
+fn edit_bar_shell<'a>(
+    ui: &UiTheme,
+    at_top: bool,
+    content: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let surface_bg = ui.palette.surface.to_iced();
+    let body = container(content)
+        .width(Length::Fill)
+        .padding(Padding::from([7.0, 12.0]))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(surface_bg)),
             ..container::Style::default()
         });
+    if at_top {
+        column![body, hairline_h(ui)].width(Length::Fill).into()
+    } else {
+        column![hairline_h(ui), body].width(Length::Fill).into()
+    }
+}
 
-    container(opaque(panel))
+fn edit_sidebar_shell<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    chrome: SidebarChrome,
+    header_left: Element<'a, Message>,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let panel_bg = ui.palette.surface.to_iced();
+    let drawer_shadow = if chrome.overlay {
+        ui_panel_shadow(
+            ui,
+            app.config.ui_layout.panel_shadows,
+            PanelShadowKind::SideDrawer,
+        )
+    } else {
+        Shadow::default()
+    };
+
+    let header = container(
+        row![
+            header_left,
+            Space::new().width(Length::Fill),
+            ui_tooltip(
+                ui,
+                icon_button(
+                    ui,
+                    IconName::Close,
+                    ButtonTone::Ghost,
+                    Some(Message::EditCancelTool),
+                ),
+                t!("edit.cancel"),
+                TooltipPosition::Bottom,
+            ),
+        ]
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .height(Length::Fixed(ui.tokens.scaled(40.0)))
+    .padding(Padding {
+        top: 0.0,
+        right: 6.0,
+        bottom: 0.0,
+        left: 10.0,
+    })
+    .align_y(Vertical::Center);
+
+    let footer = container(
+        row![
+            ui_tooltip(
+                ui,
+                icon_button(
+                    ui,
+                    IconName::Refresh,
+                    ButtonTone::Ghost,
+                    chrome.can_reset.then_some(Message::EditResetTool),
+                ),
+                t!("edit.reset"),
+                TooltipPosition::Top,
+            ),
+            Space::new().width(Length::Fill),
+            action_button(
+                ui,
+                t!("edit.cancel"),
+                None,
+                ButtonTone::Secondary,
+                Some(Message::EditCancelTool),
+            ),
+            action_button(
+                ui,
+                t!("edit.apply"),
+                Some(IconName::Check),
+                ButtonTone::Primary,
+                chrome.can_apply.then_some(Message::EditApplyTool),
+            ),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([8.0, 10.0]));
+
+    let panel_body = container(
+        column![
+            header,
+            hairline_h(ui),
+            scrollable(container(body).padding(12.0)).height(Length::Fill),
+            hairline_h(ui),
+            footer,
+        ]
         .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(Padding {
-            top: 0.0,
-            right: 12.0,
-            bottom: 16.0,
-            left: 12.0,
-        })
-        .align_x(Horizontal::Center)
-        .align_y(Vertical::Bottom)
-        .into()
+        .height(Length::Fill),
+    )
+    .width(Length::Fixed(ui.tokens.scaled(EDIT_SIDEBAR_WIDTH)))
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(panel_bg)),
+        shadow: drawer_shadow,
+        ..container::Style::default()
+    });
+
+    let panel = row![hairline_v(ui), panel_body].height(Length::Fill);
+    if chrome.overlay {
+        opaque(panel)
+    } else {
+        panel.into()
+    }
 }
 
 fn view_crop_horizon_tabs<'a>(ui: &UiTheme, horizon_active: bool) -> Element<'a, Message> {
@@ -101,63 +341,20 @@ fn view_crop_horizon_tabs<'a>(ui: &UiTheme, horizon_active: bool) -> Element<'a,
     .into()
 }
 
-fn view_crop_panel<'a>(
-    app: &'a KadrjApp,
+fn view_bar_action_buttons<'a>(
     ui: &UiTheme,
-    session: &CropSession,
+    can_apply: bool,
+    can_reset: bool,
 ) -> Element<'a, Message> {
-    let preset_opts: Vec<DropdownOption<CropPreset>> = CropPreset::ALL
-        .iter()
-        .map(|&preset| DropdownOption::new(preset, crop_preset_label(preset)))
-        .collect();
-    let unit_opts = [
-        SegmentedOption::new(CropUnits::Pixels, t!("edit.unit_px")),
-        SegmentedOption::new(CropUnits::Millimeters, t!("edit.unit_mm")),
-    ];
-    let field_w = Length::Fixed(ui.tokens.scaled(68.0));
-    let active_preset = session.preset();
-    let active_units = session.units();
-
-    let content = row![
-        view_crop_horizon_tabs(ui, false),
-        toolbar_separator(ui, ui.tokens.scaled(20.0)),
-        dropdown(
-            ui,
-            preset_opts,
-            Some(&active_preset),
-            Length::Fixed(ui.tokens.scaled(148.0)),
-            Message::EditSetCropPreset,
-        ),
-        toolbar_separator(ui, ui.tokens.scaled(20.0)),
-        text_field(
-            ui,
-            "W",
-            &app.edit.width_text,
-            field_w,
-            ui.tokens.fonts.tabular,
-            Message::EditCropWidthChanged,
-        ),
-        text("×")
-            .size(ui.tokens.text.body)
-            .color(ui.palette.overlay_text_muted.to_iced()),
-        text_field(
-            ui,
-            "H",
-            &app.edit.height_text,
-            field_w,
-            ui.tokens.fonts.tabular,
-            Message::EditCropHeightChanged,
-        ),
-        segmented_control(ui, &unit_opts, &active_units, Message::EditSetCropUnits),
-        toolbar_separator(ui, ui.tokens.scaled(20.0)),
+    row![
         action_button(
             ui,
             t!("edit.reset"),
             Some(IconName::Refresh),
             ButtonTone::Ghost,
-            (!session.is_full_frame()).then_some(Message::EditResetTool),
+            can_reset.then_some(Message::EditResetTool),
         ),
-        Space::new().width(Length::Fixed(4.0)),
+        Space::new().width(Length::Fixed(2.0)),
         action_button(
             ui,
             t!("edit.cancel"),
@@ -170,22 +367,281 @@ fn view_crop_panel<'a>(
             t!("edit.apply"),
             Some(IconName::Check),
             ButtonTone::Primary,
-            Some(Message::EditApplyTool),
+            can_apply.then_some(Message::EditApplyTool),
+        ),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center)
+    .into()
+}
+
+fn view_crop_sidebar<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    session: &CropSession,
+    overlay: bool,
+) -> Element<'a, Message> {
+    let active_preset = session.preset();
+    let active_units = session.units();
+    let unit_opts = [
+        SegmentedOption::new(CropUnits::Pixels, t!("edit.unit_px")),
+        SegmentedOption::new(CropUnits::Millimeters, t!("edit.unit_mm")),
+    ];
+    let mut presets_grid = Column::new().spacing(6);
+    for pair in CropPreset::ALL.chunks(2) {
+        let mut line = Row::new().spacing(6);
+        for &preset in pair {
+            line = line.push(preset_chip(
+                ui,
+                crop_preset_label(preset),
+                preset == active_preset,
+                Message::EditSetCropPreset(preset),
+            ));
+        }
+        presets_grid = presets_grid.push(line);
+    }
+    let rect = session.rect();
+    let body = column![
+        section_label(ui, t!("edit.preset")),
+        presets_grid,
+        hairline_h(ui),
+        row![
+            section_label(ui, t!("edit.size")),
+            Space::new().width(Length::Fill),
+            segmented_control(ui, &unit_opts, &active_units, Message::EditSetCropUnits),
+        ]
+        .align_y(Vertical::Center),
+        row![
+            text_field(
+                ui,
+                "W",
+                &app.edit.width_text,
+                Length::FillPortion(1),
+                ui.tokens.fonts.tabular,
+                Message::EditCropWidthChanged,
+            ),
+            text("×")
+                .size(ui.tokens.text.body)
+                .color(ui.palette.text_muted.to_iced()),
+            text_field(
+                ui,
+                "H",
+                &app.edit.height_text,
+                Length::FillPortion(1),
+                ui.tokens.fonts.tabular,
+                Message::EditCropHeightChanged,
+            ),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center),
+        output_dims_block(ui, (rect.width, rect.height), Some(session.frame_size())),
+    ]
+    .spacing(10);
+
+    let changed = !session.is_full_frame();
+    edit_sidebar_shell(
+        app,
+        ui,
+        SidebarChrome {
+            overlay,
+            can_apply: changed,
+            can_reset: changed,
+        },
+        view_crop_horizon_tabs(ui, false),
+        body.into(),
+    )
+}
+
+fn view_crop_bar<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    session: &CropSession,
+    at_top: bool,
+) -> Element<'a, Message> {
+    let preset_opts: Vec<DropdownOption<CropPreset>> = CropPreset::ALL
+        .iter()
+        .map(|&preset| DropdownOption::new(preset, crop_preset_label(preset)))
+        .collect();
+    let unit_opts = [
+        SegmentedOption::new(CropUnits::Pixels, t!("edit.unit_px")),
+        SegmentedOption::new(CropUnits::Millimeters, t!("edit.unit_mm")),
+    ];
+    let field_w = Length::Fixed(ui.tokens.scaled(68.0));
+    let active_preset = session.preset();
+    let active_units = session.units();
+    let changed = !session.is_full_frame();
+
+    let left_group = row![
+        view_crop_horizon_tabs(ui, false),
+        toolbar_separator(ui, ui.tokens.scaled(20.0)),
+        dropdown(
+            ui,
+            preset_opts,
+            Some(&active_preset),
+            Length::Fixed(ui.tokens.scaled(148.0)),
+            Message::EditSetCropPreset,
         ),
     ]
     .spacing(6)
     .align_y(Vertical::Center);
 
-    edit_panel_shell(app, ui, content.into())
+    let size_group = row![
+        text_field(
+            ui,
+            "W",
+            &app.edit.width_text,
+            field_w,
+            ui.tokens.fonts.tabular,
+            Message::EditCropWidthChanged,
+        ),
+        text("×")
+            .size(ui.tokens.text.body)
+            .color(ui.palette.text_muted.to_iced()),
+        text_field(
+            ui,
+            "H",
+            &app.edit.height_text,
+            field_w,
+            ui.tokens.fonts.tabular,
+            Message::EditCropHeightChanged,
+        ),
+        segmented_control(ui, &unit_opts, &active_units, Message::EditSetCropUnits),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center);
+
+    let actions = view_bar_action_buttons(ui, changed, changed);
+    let content: Element<'a, Message> =
+        if app.window_size.width < ui.tokens.scaled(COMPACT_BAR_BREAKPOINT) {
+            column![
+                row![left_group, size_group]
+                    .spacing(10)
+                    .align_y(Vertical::Center),
+                actions,
+            ]
+            .spacing(6)
+            .align_x(Horizontal::Center)
+            .into()
+        } else {
+            row![
+                left_group,
+                toolbar_separator(ui, ui.tokens.scaled(20.0)),
+                size_group,
+                toolbar_separator(ui, ui.tokens.scaled(20.0)),
+                actions,
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center)
+            .into()
+        };
+
+    edit_bar_shell(ui, at_top, content)
 }
 
-fn view_horizon_panel<'a>(
+fn view_horizon_sidebar<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
     session: HorizonSession,
+    orig_size: (u32, u32),
+    overlay: bool,
 ) -> Element<'a, Message> {
     let deg = session.degrees();
-    let content = row![
+    let changed = !session.is_identity();
+    let angle_col = if changed {
+        ui.palette.accent_fg.to_iced()
+    } else {
+        ui.palette.text_primary.to_iced()
+    };
+    let hint_bg = ui.palette.surface_sunken.to_iced();
+    let hint_border = ui.palette.border.to_iced();
+    let hint_radius = ui.tokens.radius.sm;
+
+    let body = column![
+        row![
+            section_label(ui, t!("edit.angle")),
+            Space::new().width(Length::Fill),
+            text(format!("{deg:+.1}°"))
+                .size(ui.tokens.text.body)
+                .font(ui.tokens.fonts.tabular)
+                .color(angle_col),
+        ]
+        .align_y(Vertical::Center),
+        row![
+            icon_button(
+                ui,
+                IconName::Minus,
+                ButtonTone::Secondary,
+                (deg > -45.0).then_some(Message::EditStepHorizon(-1)),
+            ),
+            container(ui_slider(
+                ui,
+                -45.0f32..=45.0f32,
+                deg,
+                0.1f32,
+                Message::EditSetHorizonDegrees,
+            ))
+            .width(Length::Fill),
+            icon_button(
+                ui,
+                IconName::Plus,
+                ButtonTone::Secondary,
+                (deg < 45.0).then_some(Message::EditStepHorizon(1)),
+            ),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center),
+        container(
+            text(t!("edit.horizon_line_hint").into_owned())
+                .size(ui.tokens.text.micro)
+                .color(ui.palette.text_secondary.to_iced()),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([6.0, 8.0]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(hint_bg)),
+            border: Border {
+                color: hint_border,
+                width: 1.0,
+                radius: hint_radius.into(),
+            },
+            ..container::Style::default()
+        }),
+        hairline_h(ui),
+        labeled_toggle_row(
+            ui,
+            t!("edit.horizon_autocrop"),
+            session.auto_crop(),
+            Message::EditToggleHorizonAutoCrop,
+        ),
+        output_dims_block(ui, session.output_dimensions(orig_size), Some(orig_size)),
+    ]
+    .spacing(10);
+
+    edit_sidebar_shell(
+        app,
+        ui,
+        SidebarChrome {
+            overlay,
+            can_apply: changed,
+            can_reset: changed,
+        },
+        view_crop_horizon_tabs(ui, true),
+        body.into(),
+    )
+}
+
+fn view_horizon_bar<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    session: HorizonSession,
+    orig_size: (u32, u32),
+    at_top: bool,
+) -> Element<'a, Message> {
+    let deg = session.degrees();
+    let changed = !session.is_identity();
+    let (out_w, out_h) = session.output_dimensions(orig_size);
+
+    let slider_group = row![
         view_crop_horizon_tabs(ui, true),
         toolbar_separator(ui, ui.tokens.scaled(20.0)),
         icon_button(
@@ -211,61 +667,187 @@ fn view_horizon_panel<'a>(
         text(format!("{deg:+.1}°"))
             .size(ui.tokens.text.caption)
             .font(ui.tokens.fonts.tabular)
-            .color(ui.palette.overlay_text.to_iced())
+            .color(ui.palette.text_primary.to_iced())
             .width(Length::Fixed(ui.tokens.scaled(46.0)))
             .align_x(Horizontal::Right),
-        toolbar_separator(ui, ui.tokens.scaled(20.0)),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center);
+
+    let options_group = row![
         text(t!("edit.horizon_autocrop").into_owned())
             .size(ui.tokens.text.caption)
-            .color(ui.palette.overlay_text_muted.to_iced()),
+            .color(ui.palette.text_secondary.to_iced()),
         toggle_switch(
             ui,
             session.auto_crop(),
             Some(Message::EditToggleHorizonAutoCrop)
         ),
-        toolbar_separator(ui, ui.tokens.scaled(20.0)),
-        action_button(
-            ui,
-            t!("edit.reset"),
-            Some(IconName::Refresh),
-            ButtonTone::Ghost,
-            (!session.is_identity()).then_some(Message::EditResetTool),
-        ),
-        Space::new().width(Length::Fixed(4.0)),
-        action_button(
-            ui,
-            t!("edit.cancel"),
-            None,
-            ButtonTone::Secondary,
-            Some(Message::EditCancelTool),
-        ),
-        action_button(
-            ui,
-            t!("edit.apply"),
-            Some(IconName::Check),
-            ButtonTone::Primary,
-            Some(Message::EditApplyTool),
-        ),
+        text(format!("{out_w}×{out_h}"))
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.tabular)
+            .color(ui.palette.text_muted.to_iced()),
     ]
     .spacing(6)
     .align_y(Vertical::Center);
 
-    edit_panel_shell(app, ui, content.into())
+    let actions = view_bar_action_buttons(ui, changed, changed);
+    let content: Element<'a, Message> =
+        if app.window_size.width < ui.tokens.scaled(COMPACT_BAR_BREAKPOINT) {
+            column![
+                slider_group,
+                row![
+                    options_group,
+                    toolbar_separator(ui, ui.tokens.scaled(18.0)),
+                    actions
+                ]
+                .spacing(8)
+                .align_y(Vertical::Center),
+            ]
+            .spacing(6)
+            .align_x(Horizontal::Center)
+            .into()
+        } else {
+            row![
+                slider_group,
+                toolbar_separator(ui, ui.tokens.scaled(20.0)),
+                options_group,
+                toolbar_separator(ui, ui.tokens.scaled(20.0)),
+                actions,
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center)
+            .into()
+        };
+
+    edit_bar_shell(ui, at_top, content)
 }
 
-const fn resize_preset_label(preset: ResizePreset) -> &'static str {
-    match preset {
-        ResizePreset::Width1024 => "1024",
-        ResizePreset::Width1600 => "1600",
-        ResizePreset::Width1920 => "1920",
-        ResizePreset::Percent50 => "50%",
+fn view_resize_presets_grid<'a>(ui: &UiTheme) -> Element<'a, Message> {
+    let mut grid = Column::new().spacing(6);
+    for pair in ResizePreset::WIDTH_PRESETS.chunks(2) {
+        let mut line = Row::new().spacing(6);
+        for &preset in pair {
+            line = line.push(preset_chip(
+                ui,
+                resize_preset_label(preset),
+                false,
+                Message::EditApplyResizePreset(preset),
+            ));
+        }
+        grid = grid.push(line);
     }
+    let mut pct_row = Row::new().spacing(6);
+    for &preset in ResizePreset::PERCENT_PRESETS {
+        pct_row = pct_row.push(preset_chip(
+            ui,
+            resize_preset_label(preset),
+            false,
+            Message::EditApplyResizePreset(preset),
+        ));
+    }
+    grid.push(pct_row).into()
 }
 
-fn view_resize_panel<'a>(
+fn view_resize_sidebar<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
     session: &ResizeSession,
+    overlay: bool,
+) -> Element<'a, Message> {
+    let unit_opts = [
+        SegmentedOption::new(ResizeUnits::Pixels, t!("edit.unit_px")),
+        SegmentedOption::new(ResizeUnits::Millimeters, t!("edit.unit_mm")),
+        SegmentedOption::new(ResizeUnits::Percent, "%"),
+    ];
+    let active_units = session.units();
+    let changed = !session.is_unchanged();
+    let header_left = row![
+        icon(
+            IconName::Resize,
+            ui.tokens.scaled(15.0),
+            ui.palette.text_secondary.to_iced(),
+        ),
+        text(t!("action.resize").into_owned())
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.semibold)
+            .color(ui.palette.text_primary.to_iced()),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center);
+
+    let body = column![
+        row![
+            section_label(ui, t!("edit.size")),
+            Space::new().width(Length::Fill),
+            segmented_control(ui, &unit_opts, &active_units, Message::EditSetResizeUnits),
+        ]
+        .align_y(Vertical::Center),
+        row![
+            text_field(
+                ui,
+                "W",
+                &app.edit.width_text,
+                Length::FillPortion(1),
+                ui.tokens.fonts.tabular,
+                Message::EditResizeWidthChanged,
+            ),
+            text("×")
+                .size(ui.tokens.text.body)
+                .color(ui.palette.text_muted.to_iced()),
+            text_field(
+                ui,
+                "H",
+                &app.edit.height_text,
+                Length::FillPortion(1),
+                ui.tokens.fonts.tabular,
+                Message::EditResizeHeightChanged,
+            ),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center),
+        section_label(ui, t!("edit.resize_presets")),
+        view_resize_presets_grid(ui),
+        hairline_h(ui),
+        labeled_toggle_row(
+            ui,
+            t!("edit.resize_lock"),
+            session.lock_aspect(),
+            Message::EditToggleResizeLockAspect,
+        ),
+        labeled_toggle_row(
+            ui,
+            t!("edit.resize_no_upscale"),
+            session.no_upscale(),
+            Message::EditToggleResizeNoUpscale,
+        ),
+        hairline_h(ui),
+        output_dims_block(
+            ui,
+            session.effective_dimensions(),
+            Some(session.source_size()),
+        ),
+    ]
+    .spacing(10);
+
+    edit_sidebar_shell(
+        app,
+        ui,
+        SidebarChrome {
+            overlay,
+            can_apply: changed,
+            can_reset: changed,
+        },
+        header_left.into(),
+        body.into(),
+    )
+}
+
+fn view_resize_bar<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    session: &ResizeSession,
+    at_top: bool,
 ) -> Element<'a, Message> {
     let unit_opts = [
         SegmentedOption::new(ResizeUnits::Pixels, t!("edit.unit_px")),
@@ -275,9 +857,10 @@ fn view_resize_panel<'a>(
     let field_w = Length::Fixed(ui.tokens.scaled(68.0));
     let active_units = session.units();
     let (eff_w, eff_h) = session.effective_dimensions();
+    let changed = !session.is_unchanged();
 
     let mut presets_row = Row::new().spacing(4).align_y(Vertical::Center);
-    for &preset in ResizePreset::ALL {
+    for &preset in ResizePreset::BAR_QUICK {
         presets_row = presets_row.push(action_button(
             ui,
             resize_preset_label(preset),
@@ -287,7 +870,7 @@ fn view_resize_panel<'a>(
         ));
     }
 
-    let content = row![
+    let size_group = row![
         text_field(
             ui,
             "W",
@@ -298,7 +881,7 @@ fn view_resize_panel<'a>(
         ),
         text("×")
             .size(ui.tokens.text.body)
-            .color(ui.palette.overlay_text_muted.to_iced()),
+            .color(ui.palette.text_muted.to_iced()),
         text_field(
             ui,
             "H",
@@ -310,10 +893,14 @@ fn view_resize_panel<'a>(
         segmented_control(ui, &unit_opts, &active_units, Message::EditSetResizeUnits),
         toolbar_separator(ui, ui.tokens.scaled(20.0)),
         presets_row,
-        toolbar_separator(ui, ui.tokens.scaled(20.0)),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center);
+
+    let toggles_group = row![
         text(t!("edit.resize_lock").into_owned())
             .size(ui.tokens.text.caption)
-            .color(ui.palette.overlay_text_muted.to_iced()),
+            .color(ui.palette.text_secondary.to_iced()),
         toggle_switch(
             ui,
             session.lock_aspect(),
@@ -321,7 +908,7 @@ fn view_resize_panel<'a>(
         ),
         text(t!("edit.resize_no_upscale").into_owned())
             .size(ui.tokens.text.caption)
-            .color(ui.palette.overlay_text_muted.to_iced()),
+            .color(ui.palette.text_secondary.to_iced()),
         toggle_switch(
             ui,
             session.no_upscale(),
@@ -331,34 +918,61 @@ fn view_resize_panel<'a>(
         text(format!("{eff_w}×{eff_h}"))
             .size(ui.tokens.text.caption)
             .font(ui.tokens.fonts.tabular)
-            .color(ui.palette.overlay_text_muted.to_iced()),
-        action_button(
-            ui,
-            t!("edit.cancel"),
-            None,
-            ButtonTone::Secondary,
-            Some(Message::EditCancelTool),
-        ),
-        action_button(
-            ui,
-            t!("edit.apply"),
-            Some(IconName::Check),
-            ButtonTone::Primary,
-            (!session.is_unchanged()).then_some(Message::EditApplyTool),
-        ),
+            .color(ui.palette.text_muted.to_iced()),
     ]
     .spacing(6)
     .align_y(Vertical::Center);
 
-    edit_panel_shell(app, ui, content.into())
+    let actions = view_bar_action_buttons(ui, changed, changed);
+    let content: Element<'a, Message> =
+        if app.window_size.width < ui.tokens.scaled(COMPACT_BAR_BREAKPOINT) {
+            column![
+                size_group,
+                row![toggles_group, actions]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+            ]
+            .spacing(6)
+            .align_x(Horizontal::Center)
+            .into()
+        } else {
+            row![
+                size_group,
+                toolbar_separator(ui, ui.tokens.scaled(20.0)),
+                toggles_group,
+                actions,
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center)
+            .into()
+        };
+
+    edit_bar_shell(ui, at_top, content)
 }
 
 #[must_use]
-pub fn view_active_edit_panel<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Element<'a, Message>> {
+pub fn view_active_edit_panel<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    overlay: bool,
+) -> Option<Element<'a, Message>> {
     let tool = app.edit.active_tool.as_ref()?;
+    let pos = app.config.ui_layout.edit_panel_position;
+    if pos == EditPanelPosition::Right {
+        return match tool {
+            ActiveEditTool::Crop(session) => Some(view_crop_sidebar(app, ui, session, overlay)),
+            ActiveEditTool::Horizon {
+                session, orig_size, ..
+            } => Some(view_horizon_sidebar(app, ui, *session, *orig_size, overlay)),
+            ActiveEditTool::Resize(session) => Some(view_resize_sidebar(app, ui, session, overlay)),
+        };
+    }
+    let at_top = pos == EditPanelPosition::Top;
     match tool {
-        ActiveEditTool::Crop(session) => Some(view_crop_panel(app, ui, session)),
-        ActiveEditTool::Horizon { session, .. } => Some(view_horizon_panel(app, ui, *session)),
-        ActiveEditTool::Resize(session) => Some(view_resize_panel(app, ui, session)),
+        ActiveEditTool::Crop(session) => Some(view_crop_bar(app, ui, session, at_top)),
+        ActiveEditTool::Horizon {
+            session, orig_size, ..
+        } => Some(view_horizon_bar(app, ui, *session, *orig_size, at_top)),
+        ActiveEditTool::Resize(session) => Some(view_resize_bar(app, ui, session, at_top)),
     }
 }

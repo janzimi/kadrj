@@ -756,6 +756,59 @@ fn assign_wheel_action(
     );
 }
 
+fn add_edit_mode_bindings(
+    ctx: &mut BTreeMap<(InputMode, ActionId), Vec<Binding>>,
+    edit_mode: InputMode,
+) {
+    ctx.insert(
+        (edit_mode, ActionId::ZoomIn),
+        vec![
+            Binding::mouse(MouseInput::WheelUp),
+            Binding::key(PhysicalKey::Equal),
+        ],
+    );
+    ctx.insert(
+        (edit_mode, ActionId::ZoomOut),
+        vec![
+            Binding::mouse(MouseInput::WheelDown),
+            Binding::key(PhysicalKey::Minus),
+        ],
+    );
+    ctx.insert(
+        (edit_mode, ActionId::ZoomResetFit),
+        vec![
+            Binding::key(PhysicalKey::Digit0),
+            Binding::mouse(MouseInput::Click(MouseButton::Middle)),
+        ],
+    );
+    ctx.insert(
+        (edit_mode, ActionId::ZoomActual100),
+        vec![Binding::key(PhysicalKey::Digit1)],
+    );
+    ctx.insert(
+        (edit_mode, ActionId::CycleBackdrop),
+        vec![Binding::key(PhysicalKey::KeyB)],
+    );
+    ctx.insert(
+        (edit_mode, ActionId::ToggleFullscreen),
+        vec![
+            Binding::key(PhysicalKey::F11),
+            Binding::key_with(Modifiers::ALT, PhysicalKey::Enter),
+        ],
+    );
+    ctx.insert(
+        (edit_mode, ActionId::CopyImage),
+        vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyC)],
+    );
+    ctx.insert(
+        (edit_mode, ActionId::OpenSettings),
+        vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::Comma)],
+    );
+    for (action, bindings) in edit_ordinary_entries() {
+        ctx.insert((edit_mode, action), bindings);
+    }
+}
+
 fn build_contextual_defaults(
     viewer_cfg: &ViewerConfig,
 ) -> BTreeMap<(InputMode, ActionId), Vec<Binding>> {
@@ -819,38 +872,7 @@ fn build_contextual_defaults(
     }
 
     for edit_mode in [InputMode::Crop, InputMode::Horizon] {
-        ctx.insert(
-            (edit_mode, ActionId::ZoomIn),
-            vec![
-                Binding::mouse(MouseInput::WheelUp),
-                Binding::key(PhysicalKey::Equal),
-            ],
-        );
-        ctx.insert(
-            (edit_mode, ActionId::ZoomOut),
-            vec![
-                Binding::mouse(MouseInput::WheelDown),
-                Binding::key(PhysicalKey::Minus),
-            ],
-        );
-        ctx.insert(
-            (edit_mode, ActionId::ZoomResetFit),
-            vec![
-                Binding::key(PhysicalKey::Digit0),
-                Binding::mouse(MouseInput::Click(MouseButton::Middle)),
-            ],
-        );
-        ctx.insert(
-            (edit_mode, ActionId::Undo),
-            vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyZ)],
-        );
-        ctx.insert(
-            (edit_mode, ActionId::Redo),
-            vec![
-                Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyY),
-                Binding::key_with(Modifiers::CTRL_SHIFT, PhysicalKey::KeyZ),
-            ],
-        );
+        add_edit_mode_bindings(&mut ctx, edit_mode);
     }
 
     ctx
@@ -1132,6 +1154,27 @@ mod tests {
             keymap.resolve(InputMode::Crop, Binding::mouse(MouseInput::WheelUp)),
             Some(ActionId::ZoomIn)
         );
+        for mode in [InputMode::Crop, InputMode::Horizon] {
+            assert_eq!(
+                keymap.resolve(mode, Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyS)),
+                Some(ActionId::Save)
+            );
+            assert_eq!(
+                keymap.resolve(
+                    mode,
+                    Binding::key_with(Modifiers::CTRL_SHIFT, PhysicalKey::KeyS)
+                ),
+                Some(ActionId::SaveAs)
+            );
+            assert_eq!(
+                keymap.resolve(mode, Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyC)),
+                Some(ActionId::CopyImage)
+            );
+            assert_eq!(
+                keymap.resolve(mode, Binding::key(PhysicalKey::ArrowRight)),
+                None
+            );
+        }
     }
 
     #[test]

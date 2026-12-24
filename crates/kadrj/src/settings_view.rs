@@ -207,6 +207,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::Actions,
+        title_key: "settings.edit_panel_position",
+        desc_key: Some("settings.edit_panel_position_desc"),
+        keywords: "edit panel position crop horizon resize sidebar right bottom top панель редактирования положение справа снизу сверху",
+    },
+    SearchEntry {
+        tab: SettingsTab::Actions,
         title_key: "settings.floating_bar",
         desc_key: Some("settings.floating_bar_desc"),
         keywords: "floating toolbar orientation settings autohide hide position drag reset плавающая панель автоскрытие ориентация настройки позиция",
@@ -396,7 +402,10 @@ fn sidebar_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
 }
 
 fn actions_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
-    usize::from(cfg.ui_layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled)
+    usize::from(cfg.ui_layout.edit_panel_position != def.ui_layout.edit_panel_position)
+        + usize::from(
+            cfg.ui_layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled,
+        )
         + usize::from(
             cfg.ui_layout.floating_toolbar_orientation
                 != def.ui_layout.floating_toolbar_orientation,
@@ -515,6 +524,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.ui_layout.show_properties_panel = def.ui_layout.show_properties_panel;
         }
         SettingsTab::Actions => {
+            cfg.ui_layout.edit_panel_position = def.ui_layout.edit_panel_position;
             cfg.ui_layout.floating_toolbar_enabled = def.ui_layout.floating_toolbar_enabled;
             cfg.ui_layout.floating_toolbar_orientation = def.ui_layout.floating_toolbar_orientation;
             cfg.ui_layout.floating_toolbar_position = def.ui_layout.floating_toolbar_position;
@@ -859,7 +869,10 @@ pub fn view_reset_all_confirm_dialog<'a>(ui: &UiTheme) -> Element<'a, Message> {
         t!("settings.reset_confirm_title"),
         body,
         footer,
-        Some(Message::CancelResetAllConfirm),
+        Some((
+            Message::CancelResetAllConfirm,
+            t!("edit.unsaved_cancel").into_owned(),
+        )),
     )
 }
 

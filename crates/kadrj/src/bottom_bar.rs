@@ -12,13 +12,14 @@ use kadrj_ui::{
     ButtonTone, IconName, TooltipPosition, UiTheme, action_button, hairline_h, icon,
     toolbar_separator, ui_tooltip,
 };
-use kadrj_viewer::{
-    ActionId, SEPARATOR_ITEM, ToolActionId, actions_in_placement, resolved_block_items,
-};
+use kadrj_viewer::{ActionId, SEPARATOR_ITEM, ToolActionId, resolved_block_items};
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PopoverKind};
-use crate::overlays::{PanelShadowKind, tool_label, ui_panel_shadow};
+use crate::overlays::{
+    PanelShadowKind, active_media_class, is_tool_supported_for_media, tool_label, ui_panel_shadow,
+    visible_tools_in_placement,
+};
 use crate::viewer_canvas::backdrop_colors;
 
 #[must_use]
@@ -633,11 +634,12 @@ fn build_nav_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
 
 fn build_right_actions<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let mut row_el = Row::new().spacing(2).align_y(Vertical::Center);
-    let tools = actions_in_placement(&app.config.ui_layout, ActionPlacement::Right);
+    let media = active_media_class(app);
+    let tools = visible_tools_in_placement(app, ActionPlacement::Right);
     for tool in tools {
         let active = tool == ToolActionId::Properties && app.config.ui_layout.show_properties_panel;
         let danger = tool == ToolActionId::DeleteToTrash;
-        let enabled = app.active_path.is_some() || tool == ToolActionId::Properties;
+        let enabled = is_tool_supported_for_media(tool, media);
         let btn = bar_btn(
             ui,
             tool_icon(tool),

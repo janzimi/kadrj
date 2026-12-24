@@ -6,7 +6,6 @@ use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
 
 use crate::icons::{IconName, icon};
 use crate::widgets::UiTheme;
-use crate::widgets::button::{ButtonTone, icon_button};
 use crate::widgets::surface::divider;
 
 pub use iced::widget::tooltip::Position as TooltipPosition;
@@ -154,13 +153,60 @@ pub fn toast_card<'a, Message: Clone + 'a>(
         .into()
 }
 
+fn dialog_close_button<'a, Message: Clone + 'a>(
+    ui: &UiTheme,
+    on_press: Message,
+    tooltip_label: String,
+) -> Element<'a, Message> {
+    let pal = ui.palette;
+    let side = ui.tokens.control.height_sm;
+    let radius = ui.tokens.radius.sm;
+    let fg = pal.text_muted.to_iced();
+    let fg_hover = pal.text_primary.to_iced();
+    let hover_bg = pal.surface_hover.to_iced();
+    let pressed_bg = pal.surface_pressed.to_iced();
+
+    let btn = button(
+        container(icon(IconName::Close, ui.tokens.control.icon_sm, fg))
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .padding(0)
+    .on_press(on_press)
+    .style(move |_theme, status| {
+        let (bg, text_color) = match status {
+            button::Status::Hovered => (hover_bg, fg_hover),
+            button::Status::Pressed => (pressed_bg, fg_hover),
+            _ => (Color::TRANSPARENT, fg),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    });
+
+    if tooltip_label.is_empty() {
+        btn.into()
+    } else {
+        ui_tooltip(ui, btn, tooltip_label, TooltipPosition::Bottom)
+    }
+}
+
 #[must_use]
 pub fn modal_dialog<'a, Message: Clone + 'a>(
     ui: &UiTheme,
     title: impl Into<String>,
     body: impl Into<Element<'a, Message>>,
     footer: impl Into<Element<'a, Message>>,
-    on_close: Option<Message>,
+    on_close: Option<(Message, String)>,
 ) -> Element<'a, Message> {
     let pal = ui.palette;
     let elev = ui.tokens.elevation;
@@ -168,7 +214,7 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     let mut header = row![
         container(
             text(title.into())
-                .size(ui.tokens.text.section)
+                .size(ui.tokens.text.body)
                 .font(ui.tokens.fonts.semibold)
                 .color(pal.text_primary.to_iced()),
         )
@@ -176,13 +222,8 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     ]
     .align_y(Vertical::Center);
 
-    if let Some(close_msg) = on_close {
-        header = header.push(icon_button(
-            ui,
-            IconName::Close,
-            ButtonTone::Ghost,
-            Some(close_msg),
-        ));
+    if let Some((close_msg, close_tip)) = on_close {
+        header = header.push(dialog_close_button(ui, close_msg, close_tip));
     }
 
     let panel_content = column![
@@ -194,7 +235,7 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
             .width(Length::Fill)
             .align_x(Horizontal::Right),
     ]
-    .spacing(ui.tokens.spacing.md)
+    .spacing(ui.tokens.spacing.sm)
     .width(Length::Fill);
 
     let bg = pal.surface.to_iced();
@@ -207,7 +248,12 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     let dialog_box = container(panel_content)
         .max_width(ui.tokens.control.dialog_max_width)
         .width(Length::Fill)
-        .padding(ui.tokens.scaled(20.0))
+        .padding(Padding {
+            top: ui.tokens.scaled(12.0),
+            right: ui.tokens.scaled(16.0),
+            bottom: ui.tokens.scaled(14.0),
+            left: ui.tokens.scaled(16.0),
+        })
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {

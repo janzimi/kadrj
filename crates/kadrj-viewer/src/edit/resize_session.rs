@@ -14,14 +14,43 @@ pub enum ResizeUnits {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizePreset {
+    Width800,
     Width1024,
+    Width1280,
     Width1600,
     Width1920,
+    Width2560,
+    Percent75,
     Percent50,
+    Percent25,
 }
 
 impl ResizePreset {
     pub const ALL: &'static [Self] = &[
+        Self::Width800,
+        Self::Width1024,
+        Self::Width1280,
+        Self::Width1600,
+        Self::Width1920,
+        Self::Width2560,
+        Self::Percent75,
+        Self::Percent50,
+        Self::Percent25,
+    ];
+
+    pub const WIDTH_PRESETS: &'static [Self] = &[
+        Self::Width800,
+        Self::Width1024,
+        Self::Width1280,
+        Self::Width1600,
+        Self::Width1920,
+        Self::Width2560,
+    ];
+
+    pub const PERCENT_PRESETS: &'static [Self] =
+        &[Self::Percent75, Self::Percent50, Self::Percent25];
+
+    pub const BAR_QUICK: &'static [Self] = &[
         Self::Width1024,
         Self::Width1600,
         Self::Width1920,
@@ -150,10 +179,15 @@ impl ResizeSession {
     pub fn apply_preset(&mut self, preset: ResizePreset) {
         self.lock_aspect = true;
         match preset {
+            ResizePreset::Width800 => self.set_width_px(800),
             ResizePreset::Width1024 => self.set_width_px(1024),
+            ResizePreset::Width1280 => self.set_width_px(1280),
             ResizePreset::Width1600 => self.set_width_px(1600),
             ResizePreset::Width1920 => self.set_width_px(1920),
+            ResizePreset::Width2560 => self.set_width_px(2560),
+            ResizePreset::Percent75 => self.set_width_percent(75.0),
             ResizePreset::Percent50 => self.set_width_percent(50.0),
+            ResizePreset::Percent25 => self.set_width_percent(25.0),
         }
     }
 
@@ -205,6 +239,7 @@ mod tests {
 
     #[test]
     fn presets_respect_aspect_lock_and_no_upscale_toggle() {
+        assert_eq!(ResizePreset::ALL.len(), 9);
         let mut small = ResizeSession::new(800, 600);
         small.apply_preset(ResizePreset::Width1920);
         assert_eq!(small.effective_dimensions(), (800, 600));
@@ -214,8 +249,18 @@ mod tests {
         assert_eq!(small.effective_dimensions(), (1920, 1440));
         assert!(!small.is_unchanged());
 
+        small.apply_preset(ResizePreset::Width2560);
+        assert_eq!(small.effective_dimensions(), (2560, 1920));
+
+        small.apply_preset(ResizePreset::Width1280);
+        assert_eq!(small.effective_dimensions(), (1280, 960));
+
+        small.apply_preset(ResizePreset::Percent75);
+        assert_eq!(small.effective_dimensions(), (600, 450));
         small.apply_preset(ResizePreset::Percent50);
         assert_eq!(small.effective_dimensions(), (400, 300));
+        small.apply_preset(ResizePreset::Percent25);
+        assert_eq!(small.effective_dimensions(), (200, 150));
     }
 
     #[test]

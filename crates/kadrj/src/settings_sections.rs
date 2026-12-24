@@ -6,9 +6,9 @@ use iced::widget::{Column, Row, Space, button, column, container, mouse_area, ro
 use iced::{Background, Border, Color, Element, Length, Padding, mouse};
 use kadrj_platform::{
     ActionPlacement, BackdropMode, BottomBarStyle, DEFAULT_TITLE_TEMPLATE, DarkVariant,
-    EdgeNavIconStyle, EdgeNavMode, FallbackSortField, FileNavBoundaryMode, FilmstripThumbSize,
-    FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KadrjConfig, KeymapPreset,
-    LanguageMode, MAX_EDGE_NAV_SIZE_PX, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
+    EdgeNavIconStyle, EdgeNavMode, EditPanelPosition, FallbackSortField, FileNavBoundaryMode,
+    FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KadrjConfig,
+    KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
     MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, SidebarDefaultTab,
     SidebarDocAutoOpen, ThemePreference, UiShadowLevel, WheelAction, WindowBehaviorMode,
     always_on_top_supported,
@@ -1870,6 +1870,29 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
     let def = KadrjConfig::default();
     let layout = &app.config.ui_layout;
 
+    let edit_pos_opts = [
+        SegmentedOption::new(EditPanelPosition::Right, t!("settings.edit_panel_right")),
+        SegmentedOption::new(EditPanelPosition::Bottom, t!("settings.edit_panel_bottom")),
+        SegmentedOption::new(EditPanelPosition::Top, t!("settings.edit_panel_top")),
+    ];
+    let edit_panel_group = settings_group(
+        ui,
+        Some(t!("settings.group_edit_panel").into_owned()),
+        vec![setting_row_item(
+            ui,
+            Some(IconName::Crop),
+            t!("settings.edit_panel_position"),
+            Some(t!("settings.edit_panel_position_desc").into_owned()),
+            layout.edit_panel_position != def.ui_layout.edit_panel_position,
+            segmented_control(
+                ui,
+                &edit_pos_opts,
+                &layout.edit_panel_position,
+                Message::SetEditPanelPosition,
+            ),
+        )],
+    );
+
     let rows: Vec<Element<'a, Message>> = ordered_tool_actions(layout)
         .into_iter()
         .map(|tool| view_action_matrix_row(app, ui, tool))
@@ -1883,6 +1906,7 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
 
     column![
         view_page_header(app, ui),
+        edit_panel_group,
         view_floating_toolbar_group(app, &def, ui),
         text(t!("matrix.drag_hint").into_owned())
             .size(ui.tokens.text.caption)

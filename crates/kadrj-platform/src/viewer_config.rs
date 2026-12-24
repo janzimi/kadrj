@@ -129,6 +129,15 @@ pub enum FloatingBarOrientation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum EditPanelPosition {
+    #[default]
+    Right,
+    Bottom,
+    Top,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum KeymapPreset {
     #[default]
     Kadrj,
@@ -486,6 +495,8 @@ pub struct UiLayoutConfig {
     pub floating_toolbar_show_orient: bool,
     pub floating_toolbar_show_settings: bool,
     pub floating_toolbar_autohide_secs: u16,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub edit_panel_position: EditPanelPosition,
     #[serde(deserialize_with = "deserialize_lenient_enum_map")]
     pub action_placements: BTreeMap<String, ActionPlacement>,
     pub action_order: Vec<String>,
@@ -520,6 +531,7 @@ impl Default for UiLayoutConfig {
             floating_toolbar_show_orient: true,
             floating_toolbar_show_settings: false,
             floating_toolbar_autohide_secs: 0,
+            edit_panel_position: EditPanelPosition::Right,
             action_placements: BTreeMap::new(),
             action_order: Vec::new(),
             other: BTreeMap::new(),
@@ -612,13 +624,13 @@ impl KeymapConfig {
 mod tests {
     use super::{
         ActionPlacement, BackdropMode, BottomBarBlockId, EdgeNavIconStyle, EdgeNavMode,
-        FileNavBoundaryMode, FilmstripThumbSize, FullscreenClickNav, ImageDefaultZoom,
-        KeymapConfig, KeymapPreset, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT,
-        MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX,
-        MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH,
-        MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, SidebarDefaultTab,
-        SidebarDocAutoOpen, UiLayoutConfig, UiShadowLevel, ViewerConfig, WheelAction,
-        WindowBehaviorMode,
+        EditPanelPosition, FileNavBoundaryMode, FilmstripThumbSize, FullscreenClickNav,
+        ImageDefaultZoom, KeymapConfig, KeymapPreset, MAX_EDGE_NAV_SIZE_PX,
+        MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS,
+        MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT,
+        MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle,
+        PdfViewMode, SidebarDefaultTab, SidebarDocAutoOpen, UiLayoutConfig, UiShadowLevel,
+        ViewerConfig, WheelAction, WindowBehaviorMode,
     };
 
     #[test]
@@ -787,6 +799,20 @@ mod tests {
         let legacy_norm = legacy_off.normalized();
         assert_eq!(legacy_norm.sidebar_doc_auto_open, SidebarDocAutoOpen::Off);
         assert!(!legacy_norm.auto_open_multipage_sidebar);
+
+        assert_eq!(
+            UiLayoutConfig::default().edit_panel_position,
+            EditPanelPosition::Right
+        );
+        let top_cfg: UiLayoutConfig =
+            serde_json::from_str(r#"{"edit_panel_position": "TOP"}"#).unwrap();
+        assert_eq!(top_cfg.edit_panel_position, EditPanelPosition::Top);
+        let bottom_cfg: UiLayoutConfig =
+            serde_json::from_str(r#"{"edit_panel_position": "bottom"}"#).unwrap();
+        assert_eq!(bottom_cfg.edit_panel_position, EditPanelPosition::Bottom);
+        let invalid_cfg: UiLayoutConfig =
+            serde_json::from_str(r#"{"edit_panel_position": "left"}"#).unwrap();
+        assert_eq!(invalid_cfg.edit_panel_position, EditPanelPosition::Right);
     }
 
     #[test]

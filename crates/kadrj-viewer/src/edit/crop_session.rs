@@ -18,9 +18,13 @@ pub enum CropPreset {
     Free,
     Original,
     Ratio1x1,
+    Ratio4x5,
     Ratio4x3,
+    Ratio3x4,
     Ratio3x2,
+    Ratio2x3,
     Ratio16x9,
+    Ratio9x16,
     A4Portrait,
     A4Landscape,
 }
@@ -30,9 +34,13 @@ impl CropPreset {
         Self::Free,
         Self::Original,
         Self::Ratio1x1,
+        Self::Ratio4x5,
         Self::Ratio4x3,
+        Self::Ratio3x4,
         Self::Ratio3x2,
+        Self::Ratio2x3,
         Self::Ratio16x9,
+        Self::Ratio9x16,
         Self::A4Portrait,
         Self::A4Landscape,
     ];
@@ -43,9 +51,13 @@ impl CropPreset {
             Self::Free => None,
             Self::Original => Some(f64::from(frame_size.0.max(1)) / f64::from(frame_size.1.max(1))),
             Self::Ratio1x1 => Some(1.0),
+            Self::Ratio4x5 => Some(4.0 / 5.0),
             Self::Ratio4x3 => Some(4.0 / 3.0),
+            Self::Ratio3x4 => Some(3.0 / 4.0),
             Self::Ratio3x2 => Some(3.0 / 2.0),
+            Self::Ratio2x3 => Some(2.0 / 3.0),
             Self::Ratio16x9 => Some(16.0 / 9.0),
+            Self::Ratio9x16 => Some(9.0 / 16.0),
             Self::A4Portrait => Some(210.0 / 297.0),
             Self::A4Landscape => Some(297.0 / 210.0),
         }
@@ -348,6 +360,40 @@ impl CropSession {
         self.set_dimensions_px(width_px, height_px);
     }
 
+    pub fn set_width_px(&mut self, width: u32) {
+        if let Some(ratio) = self.preset.aspect_ratio(self.frame_size) {
+            let (clamped_w, clamped_h) =
+                clamp_with_aspect((f64::from(width), 0.0), self.frame_size, ratio, true);
+            self.set_dimensions_px(clamped_w, clamped_h);
+        } else {
+            self.set_dimensions_px(width, self.rect.height);
+        }
+    }
+
+    pub fn set_height_px(&mut self, height: u32) {
+        if let Some(ratio) = self.preset.aspect_ratio(self.frame_size) {
+            let (clamped_w, clamped_h) =
+                clamp_with_aspect((0.0, f64::from(height)), self.frame_size, ratio, false);
+            self.set_dimensions_px(clamped_w, clamped_h);
+        } else {
+            self.set_dimensions_px(self.rect.width, height);
+        }
+    }
+
+    pub fn set_width_mm(&mut self, width_mm: f64) {
+        if width_mm.is_finite() && width_mm > 0.0 {
+            let width_px = (width_mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
+            self.set_width_px(width_px);
+        }
+    }
+
+    pub fn set_height_mm(&mut self, height_mm: f64) {
+        if height_mm.is_finite() && height_mm > 0.0 {
+            let height_px = (height_mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
+            self.set_height_px(height_px);
+        }
+    }
+
     pub const fn begin_drag(&mut self, handle: CropHandle) {
         self.drag_origin = Some((handle, self.rect));
     }
@@ -393,6 +439,15 @@ mod tests {
         session.set_preset(CropPreset::Ratio1x1);
         assert_eq!(session.rect(), OrientedRect::new(500, 0, 1000, 1000));
 
+        session.set_preset(CropPreset::Ratio4x5);
+        assert_eq!((session.rect().width, session.rect().height), (800, 1000));
+
+        session.set_preset(CropPreset::Ratio3x4);
+        assert_eq!((session.rect().width, session.rect().height), (750, 1000));
+
+        session.set_preset(CropPreset::Ratio9x16);
+        assert_eq!((session.rect().width, session.rect().height), (563, 1000));
+
         session.set_preset(CropPreset::A4Portrait);
         let a4 = session.rect();
         let ratio = f64::from(a4.width) / f64::from(a4.height);
@@ -427,5 +482,26 @@ mod tests {
             OrientedRect::new(start.x, start.y, 300, 300)
         );
         session.end_drag();
+    }
+
+    #[test]
+    fn manual_side_input_preserves_active_preset_aspect_ratio() {
+        let mut session = CropSession::new(1600, 1200);
+        session.set_preset(CropPreset::Ratio16x9);
+        assert_eq!((session.rect().width, session.rect().height), (1600, 900));
+
+        session.set_width_px(800);
+        assert_eq!((session.rect().width, session.rect().height), (800, 450));
+
+        session.set_height_px(900);
+        assert_eq!((session.rect().width, session.rect().height), (1600, 900));
+
+        session.set_preset(CropPreset::Ratio1x1);
+        session.set_width_mm(25.4);
+        assert_eq!((session.rect().width, session.rect().height), (300, 300));
+
+        session.set_preset(CropPreset::Free);
+        session.set_width_px(500);
+        assert_eq!((session.rect().width, session.rect().height), (500, 300));
     }
 }

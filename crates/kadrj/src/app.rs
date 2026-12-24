@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
 use iced::widget::scrollable::{AbsoluteOffset, Viewport as ScrollViewport};
-use iced::widget::{Canvas, Row, Space, column, container, operation, stack, text};
+use iced::widget::{Canvas, Row, Space, column, container, operation, row, stack, text};
 use iced::{
     Background, Border, Element, Event, Length, Padding, Point, Size, Subscription, Task, Theme,
     keyboard, time, window,
@@ -26,18 +26,18 @@ use kadrj_pdf::{
 use kadrj_platform::{
     ActionPlacement, BackdropMode, BottomBarStyle, ClipboardRgba, ConfigStore,
     DEFAULT_TITLE_TEMPLATE, DarkVariant, DisplayBackend, EdgeNavIconStyle, EdgeNavMode,
-    FallbackSortField, FileManagerSort, FileNavBoundaryMode, FileStateStore, FileViewState,
-    FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KadrjConfig,
-    KeymapConfig, KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT,
-    MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
-    MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom,
-    PdfModeSwitcherStyle, PdfViewMode, PhysicalRect, SavedZoomMode, SidebarDefaultTab,
-    SidebarDocAutoOpen, StartupConfigLoader, SystemPrefs, SystemTheme, TaskbarProgress,
-    TaskbarState, ThemePreference, UiShadowLevel, WheelAction, Win32Chrome, WindowBehaviorMode,
-    always_on_top_supported, capture_window_placement, copy_rgba_image, copy_text,
-    detect_display_backend, detect_preloader_budget_bytes, detect_system_prefs,
-    folder_position_state, move_to_trash, open_allowed_url, open_local_path, paste_rgba_image,
-    query_folder_sort_async, query_monitors,
+    EditPanelPosition, FallbackSortField, FileManagerSort, FileNavBoundaryMode, FileStateStore,
+    FileViewState, FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav,
+    ImageDefaultZoom, KadrjConfig, KeymapConfig, KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX,
+    MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS,
+    MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH,
+    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, PhysicalRect,
+    SavedZoomMode, SidebarDefaultTab, SidebarDocAutoOpen, StartupConfigLoader, SystemPrefs,
+    SystemTheme, TaskbarProgress, TaskbarState, ThemePreference, UiShadowLevel, WheelAction,
+    Win32Chrome, WindowBehaviorMode, always_on_top_supported, capture_window_placement,
+    copy_rgba_image, copy_text, detect_display_backend, detect_preloader_budget_bytes,
+    detect_system_prefs, folder_position_state, move_to_trash, open_allowed_url, open_local_path,
+    paste_rgba_image, query_folder_sort_async, query_monitors,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, IconName, MAX_UI_SCALE_PERCENT,
@@ -57,6 +57,7 @@ use kadrj_viewer::{
 use rust_i18n::t;
 
 use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_capsule};
+use crate::edit_canvas::EditOverlayCanvas;
 use crate::edit_flow::{ActiveEditTool, EditSaveResult, EditState, PendingUnsavedAction};
 use crate::edit_panels::view_active_edit_panel;
 use crate::input::{map_modifiers, map_physical_key};
@@ -97,6 +98,7 @@ const TIFF_THUMB_WINDOW_RADIUS: usize = 5;
 const TIFF_THUMB_MAX_BATCH: usize = 14;
 const WHEEL_PAGE_ACCUM_RESET_MS: u64 = 350;
 const PDF_RESERVED: ReservedSpace = ReservedSpace::new(20.0, 20.0, 20.0, 20.0);
+const EDIT_RESERVED: ReservedSpace = ReservedSpace::new(24.0, 24.0, 24.0, 24.0);
 const FULLSCREEN_HIDE_SECS: u64 = 2;
 const OSD_VISIBLE_MS: u64 = 1200;
 const TOAST_VISIBLE_SECS: u64 = 3;
@@ -176,6 +178,7 @@ pub enum Message {
     FloatingBarHover(bool),
     FloatingBarDragStart,
     ResetFloatingToolbarPosition,
+    SetEditPanelPosition(EditPanelPosition),
     EdgeNavBtnHover(EdgeHoverZone),
     ConfirmBoundaryNav,
     CancelBoundaryNav,
@@ -381,6 +384,7 @@ pub(crate) enum PendingImageZoom {
     DefaultImage,
     SavedState(FileViewState),
     KeepIfSameDims,
+    FitEdit { allow_upscale: bool },
     Unchanged,
 }
 
@@ -1027,15 +1031,23 @@ impl KadrjApp {
         }
     }
 
-    pub(crate) fn active_reserved_space(&self) -> ReservedSpace {
-        if self.is_pdf_active() {
-            PDF_RESERVED
+    pub(crate) fn active_image_reserved_space(&self) -> ReservedSpace {
+        if self.is_editing_tool_active() {
+            EDIT_RESERVED
         } else {
             ReservedSpace::default()
         }
     }
 
-    fn image_fit_allows_upscale(&self) -> bool {
+    pub(crate) fn active_reserved_space(&self) -> ReservedSpace {
+        if self.is_pdf_active() {
+            PDF_RESERVED
+        } else {
+            self.active_image_reserved_space()
+        }
+    }
+
+    pub(crate) fn image_fit_allows_upscale(&self) -> bool {
         self.fullscreen || self.config.viewer.default_image_zoom == ImageDefaultZoom::FitStretch
     }
 
@@ -1054,7 +1066,7 @@ impl KadrjApp {
             mode,
             allow_upscale,
             self.viewport_size,
-            ReservedSpace::default(),
+            self.active_image_reserved_space(),
         );
     }
 
@@ -1098,7 +1110,7 @@ impl KadrjApp {
         let reserved = if is_pdf {
             PDF_RESERVED
         } else {
-            ReservedSpace::default()
+            self.active_image_reserved_space()
         };
         self.fitter.restore_state(
             mode,
@@ -1336,9 +1348,8 @@ impl KadrjApp {
     pub(crate) fn active_input_mode(&self) -> InputMode {
         if let Some(tool) = &self.edit.active_tool {
             return match tool {
-                ActiveEditTool::Crop(_) => InputMode::Crop,
+                ActiveEditTool::Crop(_) | ActiveEditTool::Resize(_) => InputMode::Crop,
                 ActiveEditTool::Horizon { .. } => InputMode::Horizon,
-                ActiveEditTool::Resize(_) => InputMode::Viewer,
             };
         }
         if self.fullscreen {
@@ -1675,7 +1686,7 @@ impl KadrjApp {
         if let Some(handle) = self.active_handle.take() {
             let fit = self
                 .fitter
-                .compute(self.viewport_size, ReservedSpace::default());
+                .compute(self.viewport_size, self.active_image_reserved_space());
             self.frame_state.stale_visual = Some(StaleVisual::Image {
                 handle,
                 _allocation: self.frame_state.active_allocation.take(),
@@ -1824,8 +1835,19 @@ impl KadrjApp {
             PendingImageZoom::KeepIfSameDims => {
                 self.fitter.set_content_size(dims.0, dims.1);
                 if prev_dims != Some(dims) || self.fullscreen {
-                    self.apply_default_zoom_for_image();
+                    if self.is_editing_tool_active() {
+                        self.fitter
+                            .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
+                        self.fitter.set_fit_window();
+                    } else {
+                        self.apply_default_zoom_for_image();
+                    }
                 }
+            }
+            PendingImageZoom::FitEdit { allow_upscale } => {
+                self.fitter.set_content_size(dims.0, dims.1);
+                self.fitter.set_allow_upscale_on_fit(allow_upscale);
+                self.fitter.set_fit_window();
             }
             PendingImageZoom::Unchanged => {}
         }
@@ -1936,7 +1958,7 @@ impl KadrjApp {
         )
     }
 
-    fn schedule_svg_rerender(&mut self) {
+    pub(crate) fn schedule_svg_rerender(&mut self) {
         if self.is_image_unedited()
             && self
                 .active_media
@@ -1965,7 +1987,7 @@ impl KadrjApp {
         }
         let fit = self
             .fitter
-            .compute(self.viewport_size, ReservedSpace::default());
+            .compute(self.viewport_size, self.active_image_reserved_space());
         let dest_w = (fit.display_width as f32).max(1.0);
         let dest_h = (fit.display_height as f32).max(1.0);
         let dest_x = (vp_w - dest_w) * 0.5 + fit.pan_x as f32;
@@ -3058,7 +3080,7 @@ impl KadrjApp {
                     return Some(self.apply_pdf_zoom(None, true, ImageFitter::set_actual_size));
                 }
                 self.fitter
-                    .set_actual_size(self.viewport_size, ReservedSpace::default());
+                    .set_actual_size(self.viewport_size, self.active_image_reserved_space());
                 self.maybe_rerender_svg()
             }
             ActionId::ZoomFitWidth => {
@@ -3199,18 +3221,17 @@ impl KadrjApp {
             self.show_osd(format!("{pct}%"));
             return task;
         }
-        let anchor = cursor.map_or(
+        let reserved = self.active_image_reserved_space();
+        let avail = self.viewport_size.available(reserved);
+        let anchor = cursor.map_or((avail.width * 0.5, avail.height * 0.5), |pt| {
             (
-                self.viewport_size.width * 0.5,
-                self.viewport_size.height * 0.5,
-            ),
-            |pt| (f64::from(pt.x), f64::from(pt.y)),
-        );
+                f64::from(pt.x) - reserved.left,
+                f64::from(pt.y) - reserved.top,
+            )
+        });
         self.fitter
-            .zoom_at_cursor(factor, anchor, self.viewport_size, ReservedSpace::default());
-        let pct = self
-            .fitter
-            .zoom_percent(self.viewport_size, ReservedSpace::default());
+            .zoom_at_cursor(factor, anchor, self.viewport_size, reserved);
+        let pct = self.fitter.zoom_percent(self.viewport_size, reserved);
         self.show_osd(format!("{pct}%"));
         self.schedule_svg_rerender();
         Task::none()
@@ -3362,7 +3383,7 @@ impl KadrjApp {
     }
 
     fn copy_active_image(&mut self) {
-        let Some(frame) = &self.active_rgba else {
+        let Some(frame) = self.current_committed_rgba() else {
             return;
         };
         if let Ok(clip) = ClipboardRgba::new(
@@ -3426,6 +3447,8 @@ impl KadrjApp {
         self.active_handle = None;
         self.source_rgba = None;
         self.active_rgba = None;
+        self.active_properties = None;
+        self.reset_edit_state();
         self.frame_state = FrameTransitionState::default();
         self.clear_pdf_buffers();
         self.pdf_zoom_debounce = None;
@@ -3543,6 +3566,22 @@ impl KadrjApp {
             keyboard::key::Physical::Code(
                 keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
             ) => self.confirm_boundary_nav(),
+            _ => Task::none(),
+        }
+    }
+
+    fn handle_unsaved_dialog_key(
+        &mut self,
+        physical_key: keyboard::key::Physical,
+    ) -> Task<Message> {
+        match physical_key {
+            keyboard::key::Physical::Code(keyboard::key::Code::Escape) => {
+                self.cancel_unsaved_prompt();
+                Task::none()
+            }
+            keyboard::key::Physical::Code(
+                keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
+            ) => self.confirm_unsaved_save(),
             _ => Task::none(),
         }
     }
@@ -3725,10 +3764,7 @@ impl KadrjApp {
             }) => {
                 self.held_modifiers = map_modifiers(modifiers);
                 if self.edit.pending_unsaved.is_some() {
-                    if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
-                        self.cancel_unsaved_prompt();
-                    }
-                    return Task::none();
+                    return self.handle_unsaved_dialog_key(physical_key);
                 }
                 if self.pending_boundary_nav.is_some() {
                     return self.handle_boundary_dialog_key(physical_key);
@@ -3743,7 +3779,11 @@ impl KadrjApp {
                         }
                         return Task::none();
                     }
-                    if self.is_editing_tool_active() && key == PhysicalKey::Enter {
+                    if self.is_editing_tool_active()
+                        && self.active_popover.is_none()
+                        && self.held_modifiers == kadrj_viewer::Modifiers::NONE
+                        && key == PhysicalKey::Enter
+                    {
                         return self.apply_active_edit_tool();
                     }
                     let binding = Binding::key_with(self.held_modifiers, key);
@@ -3792,7 +3832,15 @@ impl KadrjApp {
             (None, true) => MouseInput::WheelUp,
             (None, false) => MouseInput::WheelDown,
         };
-        let binding = Binding::mouse_with(self.held_modifiers, input);
+        let effective_mods = if self.is_editing_tool_active()
+            && chord_button.is_none()
+            && self.held_modifiers == kadrj_viewer::Modifiers::CTRL
+        {
+            kadrj_viewer::Modifiers::NONE
+        } else {
+            self.held_modifiers
+        };
+        let binding = Binding::mouse_with(effective_mods, input);
         let Some(action) = self.keymap.resolve(self.active_input_mode(), binding) else {
             return Task::none();
         };
@@ -3886,7 +3934,7 @@ impl KadrjApp {
                         Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
                 } else {
                     self.fitter
-                        .clamp_pan(self.viewport_size, ReservedSpace::default());
+                        .clamp_pan(self.viewport_size, self.active_image_reserved_space());
                     self.schedule_svg_rerender();
                 }
                 Task::none()
@@ -3910,7 +3958,7 @@ impl KadrjApp {
                     f64::from(dx),
                     f64::from(dy),
                     self.viewport_size,
-                    ReservedSpace::default(),
+                    self.active_image_reserved_space(),
                 );
                 self.schedule_svg_rerender();
                 Task::none()
@@ -4269,6 +4317,12 @@ impl KadrjApp {
             Message::SetPanelShadows(level) => {
                 self.config.ui_layout.panel_shadows = *level;
                 self.persist();
+            }
+            Message::SetEditPanelPosition(pos) => {
+                if self.config.ui_layout.edit_panel_position != *pos {
+                    self.config.ui_layout.edit_panel_position = *pos;
+                    self.persist();
+                }
             }
             Message::ToggleQat(action) => {
                 toggle_qat_action(&mut self.config.ui_layout, *action);
@@ -5076,8 +5130,11 @@ impl KadrjApp {
                         fitter.set_manual_scale(scale, vp, reserved);
                     });
                 }
-                self.fitter
-                    .set_manual_scale(scale, self.viewport_size, ReservedSpace::default());
+                self.fitter.set_manual_scale(
+                    scale,
+                    self.viewport_size,
+                    self.active_image_reserved_space(),
+                );
                 self.schedule_svg_rerender();
                 Task::none()
             }
@@ -5253,7 +5310,7 @@ impl KadrjApp {
     pub(crate) fn view_viewport(&self, ui: &UiTheme) -> Element<'_, Message> {
         let fit = self
             .fitter
-            .compute(self.viewport_size, ReservedSpace::default());
+            .compute(self.viewport_size, self.active_image_reserved_space());
         let (content, backdrop) = self.resolve_canvas_content(fit);
 
         let pdf_can_pan = self.pdf_layout.as_ref().is_some_and(|layout| {
@@ -5267,12 +5324,18 @@ impl KadrjApp {
             fit.can_pan
         };
 
+        let active_edit_overlay = self.active_edit_overlay();
+        let edit_overlay_layer = match (&content, active_edit_overlay) {
+            (CanvasContent::Image { fit: img_fit, .. }, Some(overlay)) => Some((*img_fit, overlay)),
+            _ => None,
+        };
+
         let canvas_view: Element<'_, Message> = container(
             Canvas::new(ViewerCanvas {
                 ui: *ui,
                 backdrop,
                 content,
-                edit_overlay: self.active_edit_overlay(),
+                edit_overlay: active_edit_overlay,
                 can_pan,
                 space_held: self.space_held,
                 track_pointer_activity: self.fullscreen,
@@ -5290,6 +5353,23 @@ impl KadrjApp {
 
         let mut layers = stack![canvas_view];
 
+        if let Some((img_fit, overlay)) = edit_overlay_layer {
+            let overlay_view: Element<'_, Message> = container(
+                Canvas::new(EditOverlayCanvas {
+                    ui: *ui,
+                    fit: img_fit,
+                    overlay,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .into();
+            layers = layers.push(overlay_view);
+        }
+
         if self.active_handle.is_none()
             && self.pdf_layout.is_none()
             && self.frame_state.stale_visual.is_none()
@@ -5305,10 +5385,6 @@ impl KadrjApp {
             if let Some(floating) = view_floating_toolbar(self, ui) {
                 layers = layers.push(floating);
             }
-        }
-
-        if let Some(edit_panel) = view_active_edit_panel(self, ui) {
-            layers = layers.push(edit_panel);
         }
 
         if let Some((osd_text, _)) = &self.osd_message {
@@ -5405,60 +5481,117 @@ impl KadrjApp {
             .into()
     }
 
+    fn view_fullscreen_shell(&self, ui: &UiTheme) -> Element<'_, Message> {
+        let viewport = self.view_viewport(ui);
+        if let Some(edit_panel) = view_active_edit_panel(self, ui, false) {
+            return match self.config.ui_layout.edit_panel_position {
+                EditPanelPosition::Right => row![viewport, edit_panel]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                EditPanelPosition::Top => column![edit_panel, viewport]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                EditPanelPosition::Bottom => column![viewport, edit_panel]
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+            };
+        }
+        let mut fs_layers = stack![viewport];
+        if self.fullscreen_bar_visible {
+            fs_layers = fs_layers.push(view_fullscreen_capsule(self, ui));
+        }
+        fs_layers.into()
+    }
+
+    fn view_windowed_shell(&self, ui: &UiTheme) -> Element<'_, Message> {
+        let editing = self.is_editing_tool_active();
+        let edit_pos = self.config.ui_layout.edit_panel_position;
+        let side_overlay = self.window_size.width < 900.0;
+        let show_right_edit = editing && edit_pos == EditPanelPosition::Right;
+        let show_props = self.config.ui_layout.show_properties_panel && !show_right_edit;
+
+        let mut body_row = Row::new().width(Length::Fill).height(Length::Fill);
+        if self.filmstrip_visible {
+            body_row = body_row.push(view_left_filmstrip(self, ui));
+        }
+        body_row = body_row.push(self.view_viewport(ui));
+        if show_right_edit
+            && !side_overlay
+            && let Some(panel) = view_active_edit_panel(self, ui, false)
+        {
+            body_row = body_row.push(panel);
+        } else if show_props && !side_overlay {
+            body_row = body_row.push(view_properties_panel(self, ui, false));
+        }
+
+        let right_drawer = if show_right_edit && side_overlay {
+            view_active_edit_panel(self, ui, true)
+        } else if show_props && side_overlay {
+            Some(view_properties_panel(self, ui, true))
+        } else {
+            None
+        };
+        let body_area: Element<'_, Message> = if let Some(drawer) = right_drawer {
+            let right_overlay = container(drawer)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Right);
+            stack![body_row, right_overlay].into()
+        } else {
+            body_row.into()
+        };
+
+        let mut root_col = column![view_top_bar(self, ui)]
+            .width(Length::Fill)
+            .height(Length::Fill);
+        if editing
+            && edit_pos == EditPanelPosition::Top
+            && let Some(panel) = view_active_edit_panel(self, ui, false)
+        {
+            root_col = root_col.push(panel);
+        }
+        root_col = root_col.push(body_area);
+
+        if editing {
+            if edit_pos == EditPanelPosition::Bottom
+                && let Some(panel) = view_active_edit_panel(self, ui, false)
+            {
+                root_col = root_col.push(panel);
+            }
+            return root_col.into();
+        }
+
+        if self.edit_ui_mode {
+            root_col = root_col.push(view_edit_ui_banner(ui));
+        }
+
+        if self.config.ui_layout.bottom_bar_style == BottomBarStyle::Capsule && !self.edit_ui_mode {
+            let capsule_overlay = container(view_bottom_bar(self, ui))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 14.0,
+                    left: 0.0,
+                })
+                .align_y(Vertical::Bottom);
+            stack![root_col, capsule_overlay].into()
+        } else {
+            root_col.push(view_bottom_bar(self, ui)).into()
+        }
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
         let ui = self.ui_theme();
 
         let main_shell: Element<'_, Message> = if self.fullscreen {
-            let mut fs_layers = stack![self.view_viewport(&ui)];
-            if self.fullscreen_bar_visible {
-                fs_layers = fs_layers.push(view_fullscreen_capsule(self, &ui));
-            }
-            fs_layers.into()
+            self.view_fullscreen_shell(&ui)
         } else {
-            let props_overlay = self.window_size.width < 900.0;
-            let mut body_row = Row::new().width(Length::Fill).height(Length::Fill);
-            if self.filmstrip_visible {
-                body_row = body_row.push(view_left_filmstrip(self, &ui));
-            }
-            body_row = body_row.push(self.view_viewport(&ui));
-            if self.config.ui_layout.show_properties_panel && !props_overlay {
-                body_row = body_row.push(view_properties_panel(self, &ui, false));
-            }
-            let body_area: Element<'_, Message> =
-                if self.config.ui_layout.show_properties_panel && props_overlay {
-                    let right_overlay = container(view_properties_panel(self, &ui, true))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .align_x(Horizontal::Right);
-                    stack![body_row, right_overlay].into()
-                } else {
-                    body_row.into()
-                };
-
-            let mut root_col = column![view_top_bar(self, &ui), body_area]
-                .width(Length::Fill)
-                .height(Length::Fill);
-            if self.edit_ui_mode {
-                root_col = root_col.push(view_edit_ui_banner(&ui));
-            }
-
-            if self.config.ui_layout.bottom_bar_style == BottomBarStyle::Capsule
-                && !self.edit_ui_mode
-            {
-                let capsule_overlay = container(view_bottom_bar(self, &ui))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 0.0,
-                        bottom: 14.0,
-                        left: 0.0,
-                    })
-                    .align_y(Vertical::Bottom);
-                stack![root_col, capsule_overlay].into()
-            } else {
-                root_col.push(view_bottom_bar(self, &ui)).into()
-            }
+            self.view_windowed_shell(&ui)
         };
 
         let mut layers = stack![main_shell];

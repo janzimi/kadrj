@@ -96,10 +96,10 @@ impl HorizonSession {
     }
 
     pub fn apply_line(&mut self, start: (f32, f32), end: (f32, f32)) -> bool {
-        let Some(angle) = angle_from_horizon_line(start, end) else {
+        let Some(delta) = angle_from_horizon_line(start, end) else {
             return false;
         };
-        self.degrees = angle;
+        self.set_degrees(self.degrees + delta);
         true
     }
 
@@ -163,5 +163,16 @@ mod tests {
         session.set_auto_crop(false);
         let expanded = session.output_dimensions((1000, 600));
         assert!(expanded.0 > 1000 && expanded.1 > 600);
+    }
+
+    #[test]
+    fn repeated_horizon_line_accumulates_refinement_angle() {
+        let mut session = HorizonSession::new();
+        assert!(session.apply_line((0.0, 0.0), (100.0, 10.0)));
+        assert!((session.degrees() - (-5.7)).abs() < 1e-5);
+
+        // Small follow-up correction on the already rotated preview refines the angle.
+        assert!(session.apply_line((0.0, 2.0), (100.0, 0.0)));
+        assert!((session.degrees() - (-4.6)).abs() < 1e-5);
     }
 }

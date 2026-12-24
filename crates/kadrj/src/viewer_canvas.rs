@@ -15,8 +15,7 @@ use kadrj_ui::UiTheme;
 use kadrj_viewer::{CropHandle, FitResult, MouseButton, MouseInput};
 
 use crate::edit_canvas::{
-    EditOverlay, crop_handle_cursor, crop_rect_in_screen, draw_crop_overlay, draw_horizon_overlay,
-    hit_test_crop_handle,
+    EditOverlay, crop_handle_cursor, crop_rect_in_screen, hit_test_crop_handle,
 };
 use crate::input::map_mouse_button;
 
@@ -610,20 +609,6 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
                 fit,
             } => {
                 draw_image_content(&mut frame, bounds.size(), handle, *overlay, *fit);
-                match self.edit_overlay {
-                    Some(EditOverlay::Crop { rect, frame_size }) => draw_crop_overlay(
-                        &mut frame,
-                        bounds.size(),
-                        &self.ui,
-                        *fit,
-                        frame_size,
-                        rect,
-                    ),
-                    Some(EditOverlay::Horizon { line }) => {
-                        draw_horizon_overlay(&mut frame, bounds.size(), &self.ui, *fit, line);
-                    }
-                    None => {}
-                }
             }
             CanvasContent::Pdf(pdf) => {
                 draw_pdf_content(&mut frame, bounds.size(), &self.ui, pdf);

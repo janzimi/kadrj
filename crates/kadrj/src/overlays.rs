@@ -66,6 +66,70 @@ pub(crate) fn ui_panel_shadow(ui: &UiTheme, level: UiShadowLevel, kind: PanelSha
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveMediaClass {
+    Empty,
+    Image { has_file: bool },
+    Pdf,
+}
+
+#[must_use]
+pub(crate) fn active_media_class(app: &KadrjApp) -> ActiveMediaClass {
+    if app.is_pdf_active() {
+        return ActiveMediaClass::Pdf;
+    }
+    let has_file = app.active_path.is_some();
+    let has_image = app.load_error.is_none()
+        && (has_file || app.active_rgba.is_some() || app.active_handle.is_some());
+    if has_image {
+        ActiveMediaClass::Image { has_file }
+    } else {
+        ActiveMediaClass::Empty
+    }
+}
+
+#[must_use]
+pub(crate) const fn is_tool_supported_for_media(
+    tool: ToolActionId,
+    media: ActiveMediaClass,
+) -> bool {
+    match tool {
+        ToolActionId::Properties => true,
+        ToolActionId::DeleteToTrash | ToolActionId::BatchMode | ToolActionId::ContactSheet => {
+            match media {
+                ActiveMediaClass::Pdf => true,
+                ActiveMediaClass::Image { has_file } => has_file,
+                ActiveMediaClass::Empty => false,
+            }
+        }
+        ToolActionId::RotateLeft
+        | ToolActionId::RotateRight
+        | ToolActionId::FlipHorizontal
+        | ToolActionId::FlipVertical
+        | ToolActionId::CropAndHorizon
+        | ToolActionId::ExactResize
+        | ToolActionId::CompressResize => matches!(media, ActiveMediaClass::Image { .. }),
+        ToolActionId::PdfTextOcr | ToolActionId::PdfStampSign => {
+            matches!(media, ActiveMediaClass::Pdf)
+        }
+    }
+}
+
+#[must_use]
+pub(crate) fn visible_tools_in_placement(
+    app: &KadrjApp,
+    placement: ActionPlacement,
+) -> Vec<ToolActionId> {
+    let all = actions_in_placement(&app.config.ui_layout, placement);
+    if app.edit_ui_mode {
+        return all;
+    }
+    let media = active_media_class(app);
+    all.into_iter()
+        .filter(|&tool| is_tool_supported_for_media(tool, media))
+        .collect()
+}
+
 pub(crate) fn tool_label(tool: ToolActionId) -> String {
     let key = match tool {
         ToolActionId::Properties => "action.props",
@@ -456,7 +520,7 @@ fn view_pdf_modes_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Me
 
 fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let mut items: Vec<Element<'a, Message>> =
-        actions_in_placement(&app.config.ui_layout, ActionPlacement::More)
+        visible_tools_in_placement(app, ActionPlacement::More)
             .into_iter()
             .map(|tool| {
                 pop_item(
@@ -970,7 +1034,7 @@ fn floating_toolbar_size_for(
 
 #[must_use]
 pub(crate) fn floating_toolbar_bounds_size(app: &KadrjApp, ui: &UiTheme) -> (f32, f32) {
-    let tools = actions_in_placement(&app.config.ui_layout, ActionPlacement::Floating);
+    let tools = visible_tools_in_placement(app, ActionPlacement::Floating);
     let vertical =
         app.config.ui_layout.floating_toolbar_orientation == FloatingBarOrientation::Vertical;
     let extra = floating_extra_btn_count(&app.config.ui_layout);
@@ -1196,8 +1260,9 @@ fn build_floating_toolbar_box<'a>(
         build_floating_grip(app, ui, tip_pos),
         float_sep(ui, vertical),
     ];
+    let media = active_media_class(app);
     for &tool in tools {
-        let enabled = app.active_path.is_some() || tool == ToolActionId::Properties;
+        let enabled = is_tool_supported_for_media(tool, media);
         let btn = float_icon_btn(
             ui,
             tool_icon(tool),
@@ -1281,10 +1346,13 @@ fn build_floating_toolbar_box<'a>(
 }
 
 pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Element<'a, Message>> {
-    if !app.config.ui_layout.floating_toolbar_enabled || app.fullscreen {
+    if !app.config.ui_layout.floating_toolbar_enabled
+        || app.fullscreen
+        || active_media_class(app) == ActiveMediaClass::Empty
+    {
         return None;
     }
-    let tools = actions_in_placement(&app.config.ui_layout, ActionPlacement::Floating);
+    let tools = visible_tools_in_placement(app, ActionPlacement::Floating);
     if tools.is_empty() {
         return None;
     }
@@ -1545,7 +1613,10 @@ pub fn view_boundary_nav_confirm_dialog<'a>(
         t!(title_key),
         body,
         footer,
-        Some(Message::CancelBoundaryNav),
+        Some((
+            Message::CancelBoundaryNav,
+            t!("edit.unsaved_cancel").into_owned(),
+        )),
     )
 }
 
@@ -1564,13 +1635,6 @@ pub fn view_unsaved_edits_dialog<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element
         .size(ui.tokens.text.body)
         .color(ui.palette.text_secondary.to_iced());
     let footer = row![
-        action_button(
-            ui,
-            t!("edit.unsaved_cancel"),
-            None,
-            ButtonTone::Ghost,
-            Some(Message::UnsavedEditsCancel),
-        ),
         action_button(
             ui,
             t!("edit.unsaved_discard"),
@@ -1592,13 +1656,21 @@ pub fn view_unsaved_edits_dialog<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element
         t!("edit.unsaved_title"),
         body,
         footer,
-        Some(Message::UnsavedEditsCancel),
+        Some((
+            Message::UnsavedEditsCancel,
+            t!("edit.unsaved_cancel").into_owned(),
+        )),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FLOATING_EDGE_MARGIN, floating_rel_to_px, px_to_floating_rel};
+    use kadrj_viewer::ToolActionId;
+
+    use super::{
+        ActiveMediaClass, FLOATING_EDGE_MARGIN, floating_rel_to_px, is_tool_supported_for_media,
+        px_to_floating_rel,
+    };
 
     #[test]
     fn floating_rel_snaps_to_edges_and_scales_across_resizes() {
@@ -1616,5 +1688,63 @@ mod tests {
         let top_right_max = floating_rel_to_px((1.0, 0.0), (1920.0, 1080.0), bar);
         assert!((top_right_max.0 - (1920.0 - 200.0 - FLOATING_EDGE_MARGIN)).abs() < 1e-4);
         assert!((top_right_max.1 - FLOATING_EDGE_MARGIN).abs() < 1e-4);
+    }
+
+    #[test]
+    fn tool_filter_matches_image_pdf_and_empty_states() {
+        let img_file = ActiveMediaClass::Image { has_file: true };
+        let img_clip = ActiveMediaClass::Image { has_file: false };
+
+        assert!(is_tool_supported_for_media(
+            ToolActionId::CropAndHorizon,
+            img_file
+        ));
+        assert!(is_tool_supported_for_media(
+            ToolActionId::CropAndHorizon,
+            img_clip
+        ));
+        assert!(!is_tool_supported_for_media(
+            ToolActionId::CropAndHorizon,
+            ActiveMediaClass::Pdf
+        ));
+        assert!(!is_tool_supported_for_media(
+            ToolActionId::RotateLeft,
+            ActiveMediaClass::Pdf
+        ));
+        assert!(!is_tool_supported_for_media(
+            ToolActionId::ExactResize,
+            ActiveMediaClass::Empty
+        ));
+
+        assert!(is_tool_supported_for_media(
+            ToolActionId::PdfTextOcr,
+            ActiveMediaClass::Pdf
+        ));
+        assert!(!is_tool_supported_for_media(
+            ToolActionId::PdfTextOcr,
+            img_file
+        ));
+
+        assert!(is_tool_supported_for_media(
+            ToolActionId::DeleteToTrash,
+            img_file
+        ));
+        assert!(is_tool_supported_for_media(
+            ToolActionId::DeleteToTrash,
+            ActiveMediaClass::Pdf
+        ));
+        assert!(!is_tool_supported_for_media(
+            ToolActionId::DeleteToTrash,
+            img_clip
+        ));
+        assert!(!is_tool_supported_for_media(
+            ToolActionId::DeleteToTrash,
+            ActiveMediaClass::Empty
+        ));
+
+        assert!(is_tool_supported_for_media(
+            ToolActionId::Properties,
+            ActiveMediaClass::Empty
+        ));
     }
 }

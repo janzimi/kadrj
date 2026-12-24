@@ -6,13 +6,13 @@ use std::time::{Duration, Instant};
 
 use iced::widget::image::Handle as ImageHandle;
 use iced::{Point, Task};
-use kadrj_platform::normalize_file_state_key;
+use kadrj_platform::{EditPanelPosition, normalize_file_state_key};
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CropHandle, CropPreset, CropSession, CropUnits, DecodedMedia, EditHistory, EditOp,
-    FolderWatcher, HorizonSession, ResizePreset, ResizeSession, ResizeUnits, RgbaFrame,
-    SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, TargetPage,
-    apply_edit_ops_rgba, overwrite_policy, read_properties, save_rgba_frame,
+    FolderWatcher, HorizonSession, ReservedSpace, ResizePreset, ResizeSession, ResizeUnits,
+    RgbaFrame, SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy,
+    TargetPage, apply_edit_ops_rgba, overwrite_policy, read_properties, save_rgba_frame,
     suggest_save_as_filename,
 };
 use rust_i18n::t;
@@ -22,6 +22,7 @@ use crate::edit_canvas::EditOverlay;
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
 
 const SELF_SAVE_WATCHER_GRACE: Duration = Duration::from_secs(2);
+const HORIZON_PREVIEW_MAX_PIXELS: u64 = 360_000;
 
 #[derive(Debug, Clone)]
 pub(crate) enum PendingUnsavedAction {
@@ -42,10 +43,25 @@ pub(crate) enum ActiveEditTool {
     Crop(CropSession),
     Horizon {
         session: HorizonSession,
-        preview_base: RgbaFrame,
+        orig_size: (u32, u32),
+        preview_proxy: RgbaFrame,
+        preview_dirty: bool,
         line: Option<(Point, Point)>,
     },
     Resize(ResizeSession),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ReopenToolSpec {
+    Crop(CropUnits),
+    Horizon {
+        auto_crop: bool,
+    },
+    Resize {
+        units: ResizeUnits,
+        lock_aspect: bool,
+        no_upscale: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -92,6 +108,43 @@ fn edit_op_osd(op: EditOp) -> String {
     }
 }
 
+fn make_horizon_proxy(frame: &RgbaFrame) -> RgbaFrame {
+    let pixels = u64::from(frame.width) * u64::from(frame.height);
+    if pixels <= HORIZON_PREVIEW_MAX_PIXELS {
+        return frame.clone();
+    }
+    let ratio = (HORIZON_PREVIEW_MAX_PIXELS as f64 / pixels as f64).sqrt();
+    let max_side = (f64::from(frame.width.max(frame.height)) * ratio)
+        .floor()
+        .max(64.0) as u32;
+    downscale_rgba(frame, max_side)
+}
+
+fn format_crop_dim(session: &CropSession, is_width: bool) -> String {
+    match session.units() {
+        CropUnits::Pixels => {
+            if is_width {
+                session.rect().width.to_string()
+            } else {
+                session.rect().height.to_string()
+            }
+        }
+        CropUnits::Millimeters => {
+            let (mm_w, mm_h) = session.dimensions_mm();
+            format!("{:.1}", if is_width { mm_w } else { mm_h })
+        }
+    }
+}
+
+fn format_resize_dim(session: &ResizeSession, is_width: bool) -> String {
+    let (val_w, val_h) = session.display_values();
+    let val = if is_width { val_w } else { val_h };
+    match session.units() {
+        ResizeUnits::Pixels => (val.round() as u32).to_string(),
+        ResizeUnits::Millimeters | ResizeUnits::Percent => format!("{val:.1}"),
+    }
+}
+
 impl KadrjApp {
     pub(crate) fn reset_edit_state(&mut self) {
         self.edit.history.clear();
@@ -103,6 +156,76 @@ impl KadrjApp {
 
     pub(crate) fn is_editing_tool_active(&self) -> bool {
         self.edit.active_tool.is_some()
+    }
+
+    pub(crate) fn has_pending_tool_changes(&self) -> bool {
+        match self.edit.active_tool.as_ref() {
+            Some(ActiveEditTool::Crop(session)) => !session.is_full_frame(),
+            Some(ActiveEditTool::Horizon { session, .. }) => !session.is_identity(),
+            Some(ActiveEditTool::Resize(session)) => !session.is_unchanged(),
+            None => false,
+        }
+    }
+
+    fn fit_for_edit_tool(&mut self) {
+        self.fitter
+            .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
+        self.fitter.set_fit_window();
+        self.schedule_svg_rerender();
+    }
+
+    fn active_reopen_spec(&self) -> Option<ReopenToolSpec> {
+        match self.edit.active_tool.as_ref()? {
+            ActiveEditTool::Crop(session) => Some(ReopenToolSpec::Crop(session.units())),
+            ActiveEditTool::Horizon { session, .. } => Some(ReopenToolSpec::Horizon {
+                auto_crop: session.auto_crop(),
+            }),
+            ActiveEditTool::Resize(session) => Some(ReopenToolSpec::Resize {
+                units: session.units(),
+                lock_aspect: session.lock_aspect(),
+                no_upscale: session.no_upscale(),
+            }),
+        }
+    }
+
+    fn reopen_sidebar_tool(&mut self, spec: ReopenToolSpec) {
+        let Some(frame) = self.current_committed_rgba() else {
+            return;
+        };
+        match spec {
+            ReopenToolSpec::Crop(units) => {
+                let mut session = CropSession::new(frame.width, frame.height);
+                session.set_units(units);
+                self.edit.active_tool = Some(ActiveEditTool::Crop(session));
+                self.sync_crop_input_texts();
+            }
+            ReopenToolSpec::Horizon { auto_crop } => {
+                let mut session = HorizonSession::new();
+                session.set_auto_crop(auto_crop);
+                let orig_size = (frame.width, frame.height);
+                let preview_proxy = make_horizon_proxy(&frame);
+                self.edit.active_tool = Some(ActiveEditTool::Horizon {
+                    session,
+                    orig_size,
+                    preview_proxy,
+                    preview_dirty: false,
+                    line: None,
+                });
+            }
+            ReopenToolSpec::Resize {
+                units,
+                lock_aspect,
+                no_upscale,
+            } => {
+                let mut session = ResizeSession::new(frame.width, frame.height);
+                session.set_units(units);
+                session.set_lock_aspect(lock_aspect);
+                session.set_no_upscale(no_upscale);
+                self.edit.active_tool = Some(ActiveEditTool::Resize(session));
+                self.sync_resize_input_texts();
+            }
+        }
+        self.fit_for_edit_tool();
     }
 
     pub(crate) fn active_edit_overlay(&self) -> Option<EditOverlay> {
@@ -120,57 +243,47 @@ impl KadrjApp {
         let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_ref() else {
             return;
         };
-        match session.units() {
-            CropUnits::Pixels => {
-                self.edit.width_text = session.rect().width.to_string();
-                self.edit.height_text = session.rect().height.to_string();
-            }
-            CropUnits::Millimeters => {
-                let (mm_w, mm_h) = session.dimensions_mm();
-                self.edit.width_text = format!("{mm_w:.1}");
-                self.edit.height_text = format!("{mm_h:.1}");
-            }
-        }
+        self.edit.width_text = format_crop_dim(session, true);
+        self.edit.height_text = format_crop_dim(session, false);
     }
 
     fn sync_resize_input_texts(&mut self) {
         let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_ref() else {
             return;
         };
-        let (val_w, val_h) = session.display_values();
-        match session.units() {
-            ResizeUnits::Pixels => {
-                self.edit.width_text = (val_w.round() as u32).to_string();
-                self.edit.height_text = (val_h.round() as u32).to_string();
-            }
-            ResizeUnits::Millimeters | ResizeUnits::Percent => {
-                self.edit.width_text = format!("{val_w:.1}");
-                self.edit.height_text = format!("{val_h:.1}");
-            }
-        }
+        self.edit.width_text = format_resize_dim(session, true);
+        self.edit.height_text = format_resize_dim(session, false);
     }
 
     pub(crate) fn open_crop_tool(&mut self) -> Task<Message> {
         if self.is_pdf_active() {
             return Task::none();
         }
-        let restore_task = if matches!(self.edit.active_tool, Some(ActiveEditTool::Horizon { .. }))
-        {
-            self.edit.active_tool = None;
-            self.render_history_and_commit()
-                .map_or_else(Task::none, |(_, task)| task)
-        } else {
-            Task::none()
-        };
-        let Some(frame) = self.current_displayed_rgba() else {
-            return restore_task;
+        let restore_full = matches!(
+            self.edit.active_tool,
+            Some(ActiveEditTool::Horizon {
+                preview_dirty: true,
+                ..
+            })
+        );
+        let Some(frame) = self.current_committed_rgba() else {
+            return Task::none();
         };
         self.edit.active_tool = Some(ActiveEditTool::Crop(CropSession::new(
             frame.width,
             frame.height,
         )));
         self.sync_crop_input_texts();
-        restore_task
+        self.fit_for_edit_tool();
+        if restore_full {
+            let zoom = PendingImageZoom::FitEdit {
+                allow_upscale: self.image_fit_allows_upscale(),
+            };
+            return self
+                .render_history_and_commit_with_zoom(zoom)
+                .map_or_else(Task::none, |(_, task)| task);
+        }
+        Task::none()
     }
 
     pub(crate) fn open_horizon_tool(&mut self) -> Task<Message> {
@@ -180,14 +293,19 @@ impl KadrjApp {
         if matches!(self.edit.active_tool, Some(ActiveEditTool::Horizon { .. })) {
             return Task::none();
         }
-        let Some(frame) = self.current_displayed_rgba() else {
+        let Some(frame) = self.current_committed_rgba() else {
             return Task::none();
         };
+        let orig_size = (frame.width, frame.height);
+        let preview_proxy = make_horizon_proxy(&frame);
         self.edit.active_tool = Some(ActiveEditTool::Horizon {
             session: HorizonSession::new(),
-            preview_base: frame,
+            orig_size,
+            preview_proxy,
+            preview_dirty: false,
             line: None,
         });
+        self.fit_for_edit_tool();
         Task::none()
     }
 
@@ -195,31 +313,46 @@ impl KadrjApp {
         if self.is_pdf_active() {
             return Task::none();
         }
-        let restore_task = if matches!(self.edit.active_tool, Some(ActiveEditTool::Horizon { .. }))
-        {
-            self.edit.active_tool = None;
-            self.render_history_and_commit()
-                .map_or_else(Task::none, |(_, task)| task)
-        } else {
-            Task::none()
-        };
-        let Some(frame) = self.current_displayed_rgba() else {
-            return restore_task;
+        let restore_full = matches!(
+            self.edit.active_tool,
+            Some(ActiveEditTool::Horizon {
+                preview_dirty: true,
+                ..
+            })
+        );
+        let Some(frame) = self.current_committed_rgba() else {
+            return Task::none();
         };
         self.edit.active_tool = Some(ActiveEditTool::Resize(ResizeSession::new(
             frame.width,
             frame.height,
         )));
         self.sync_resize_input_texts();
-        restore_task
+        self.fit_for_edit_tool();
+        if restore_full {
+            let zoom = PendingImageZoom::FitEdit {
+                allow_upscale: self.image_fit_allows_upscale(),
+            };
+            return self
+                .render_history_and_commit_with_zoom(zoom)
+                .map_or_else(Task::none, |(_, task)| task);
+        }
+        Task::none()
     }
 
     pub(crate) fn cancel_edit_tool(&mut self) -> Task<Message> {
-        let was_horizon = matches!(
+        let restore_full = matches!(
             self.edit.active_tool.take(),
-            Some(ActiveEditTool::Horizon { .. })
+            Some(ActiveEditTool::Horizon {
+                preview_dirty: true,
+                ..
+            })
         );
-        if was_horizon {
+        self.fitter
+            .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
+        self.fitter
+            .clamp_pan(self.viewport_size, ReservedSpace::default());
+        if restore_full {
             return self
                 .render_history_and_commit()
                 .map_or_else(Task::none, |(_, task)| task);
@@ -228,21 +361,51 @@ impl KadrjApp {
     }
 
     pub(crate) fn apply_active_edit_tool(&mut self) -> Task<Message> {
+        let keep_sidebar = self.config.ui_layout.edit_panel_position == EditPanelPosition::Right;
+        let reopen_spec = keep_sidebar.then(|| self.active_reopen_spec()).flatten();
         let Some(tool) = self.edit.active_tool.take() else {
             return Task::none();
         };
-        match tool {
+        let task = match tool {
             ActiveEditTool::Crop(session) => {
+                self.fitter
+                    .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
                 if session.is_full_frame() {
+                    if keep_sidebar {
+                        self.edit.active_tool = Some(ActiveEditTool::Crop(session));
+                    } else {
+                        self.fitter
+                            .clamp_pan(self.viewport_size, ReservedSpace::default());
+                    }
                     return Task::none();
                 }
                 self.apply_edit_op(EditOp::Crop(session.rect().to_crop_rect()))
             }
-            ActiveEditTool::Horizon { session, .. } => {
+            ActiveEditTool::Horizon {
+                session,
+                orig_size,
+                preview_proxy,
+                preview_dirty,
+                ..
+            } => {
+                self.fitter
+                    .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
                 if session.is_identity() {
-                    return self
-                        .render_history_and_commit()
-                        .map_or_else(Task::none, |(_, task)| task);
+                    if keep_sidebar {
+                        self.edit.active_tool = Some(ActiveEditTool::Horizon {
+                            session,
+                            orig_size,
+                            preview_proxy,
+                            preview_dirty: false,
+                            line: None,
+                        });
+                    }
+                    if preview_dirty {
+                        return self
+                            .render_history_and_commit()
+                            .map_or_else(Task::none, |(_, task)| task);
+                    }
+                    return Task::none();
                 }
                 self.apply_edit_op(EditOp::Horizon {
                     degrees: session.degrees(),
@@ -251,41 +414,53 @@ impl KadrjApp {
             }
             ActiveEditTool::Resize(session) => {
                 if session.is_unchanged() {
+                    if keep_sidebar {
+                        self.edit.active_tool = Some(ActiveEditTool::Resize(session));
+                    }
                     return Task::none();
                 }
                 let (width, height) = session.effective_dimensions();
                 self.apply_edit_op(EditOp::Resize { width, height })
             }
+        };
+        if let Some(spec) = reopen_spec {
+            self.reopen_sidebar_tool(spec);
         }
+        task
     }
 
     fn update_horizon_preview(&mut self) -> Task<Message> {
         let Some(ActiveEditTool::Horizon {
             session,
-            preview_base,
+            orig_size,
+            preview_proxy,
+            preview_dirty,
             ..
-        }) = self.edit.active_tool.as_ref()
+        }) = self.edit.active_tool.as_mut()
         else {
             return Task::none();
         };
-        let Some(base) = self.current_base_rgba() else {
-            return Task::none();
-        };
+        let downscaled = *orig_size != (preview_proxy.width, preview_proxy.height);
+        *preview_dirty = true;
         let displayed = if session.is_identity() {
-            preview_base.clone()
+            preview_proxy.clone()
         } else {
             apply_edit_ops_rgba(
-                preview_base,
+                preview_proxy,
                 &[EditOp::Horizon {
                     degrees: session.degrees(),
                     auto_crop: session.auto_crop(),
                 }],
             )
         };
+        let Some(base) = self.current_base_rgba() else {
+            return Task::none();
+        };
+        let allow_upscale = downscaled || self.image_fit_allows_upscale();
         self.schedule_frame_commit(
             base,
             displayed,
-            PendingImageZoom::KeepIfSameDims,
+            PendingImageZoom::FitEdit { allow_upscale },
             false,
             false,
         )
@@ -376,51 +551,75 @@ impl KadrjApp {
 
     pub(crate) fn handle_crop_width_input(&mut self, raw: &str) {
         self.edit.width_text = raw.chars().take(8).collect();
+        let trimmed = self.edit.width_text.trim();
         let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() else {
             return;
         };
-        match session.units() {
+        let applied = match session.units() {
             CropUnits::Pixels => {
-                if let Ok(val) = self.edit.width_text.trim().parse::<u32>()
-                    && val >= 1
-                {
-                    session.set_dimensions_px(val, session.rect().height);
-                }
+                trimmed
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v >= 1)
+                    .is_some_and(|val| {
+                        session.set_width_px(val);
+                        true
+                    })
             }
-            CropUnits::Millimeters => {
-                let normalized = self.edit.width_text.trim().replace(',', ".");
-                if let Ok(val) = normalized.parse::<f64>()
-                    && val > 0.0
-                {
-                    let (_, cur_mm_h) = session.dimensions_mm();
-                    session.set_dimensions_mm(val, cur_mm_h);
-                }
-            }
+            CropUnits::Millimeters => trimmed
+                .replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|&v| v > 0.0)
+                .is_some_and(|val| {
+                    session.set_width_mm(val);
+                    true
+                }),
+        };
+        if applied
+            && session
+                .preset()
+                .aspect_ratio(session.frame_size())
+                .is_some()
+        {
+            self.edit.height_text = format_crop_dim(session, false);
         }
     }
 
     pub(crate) fn handle_crop_height_input(&mut self, raw: &str) {
         self.edit.height_text = raw.chars().take(8).collect();
+        let trimmed = self.edit.height_text.trim();
         let Some(ActiveEditTool::Crop(session)) = self.edit.active_tool.as_mut() else {
             return;
         };
-        match session.units() {
+        let applied = match session.units() {
             CropUnits::Pixels => {
-                if let Ok(val) = self.edit.height_text.trim().parse::<u32>()
-                    && val >= 1
-                {
-                    session.set_dimensions_px(session.rect().width, val);
-                }
+                trimmed
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v >= 1)
+                    .is_some_and(|val| {
+                        session.set_height_px(val);
+                        true
+                    })
             }
-            CropUnits::Millimeters => {
-                let normalized = self.edit.height_text.trim().replace(',', ".");
-                if let Ok(val) = normalized.parse::<f64>()
-                    && val > 0.0
-                {
-                    let (cur_mm_w, _) = session.dimensions_mm();
-                    session.set_dimensions_mm(cur_mm_w, val);
-                }
-            }
+            CropUnits::Millimeters => trimmed
+                .replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|&v| v > 0.0)
+                .is_some_and(|val| {
+                    session.set_height_mm(val);
+                    true
+                }),
+        };
+        if applied
+            && session
+                .preset()
+                .aspect_ratio(session.frame_size())
+                .is_some()
+        {
+            self.edit.width_text = format_crop_dim(session, true);
         }
     }
 
@@ -454,10 +653,10 @@ impl KadrjApp {
 
     pub(crate) fn handle_resize_width_input(&mut self, raw: &str) {
         self.edit.width_text = raw.chars().take(8).collect();
+        let normalized = self.edit.width_text.trim().replace(',', ".");
         let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() else {
             return;
         };
-        let normalized = self.edit.width_text.trim().replace(',', ".");
         let Ok(val) = normalized.parse::<f64>() else {
             return;
         };
@@ -469,14 +668,17 @@ impl KadrjApp {
             ResizeUnits::Millimeters => session.set_width_mm(val),
             ResizeUnits::Percent => session.set_width_percent(val),
         }
+        if session.lock_aspect() {
+            self.edit.height_text = format_resize_dim(session, false);
+        }
     }
 
     pub(crate) fn handle_resize_height_input(&mut self, raw: &str) {
         self.edit.height_text = raw.chars().take(8).collect();
+        let normalized = self.edit.height_text.trim().replace(',', ".");
         let Some(ActiveEditTool::Resize(session)) = self.edit.active_tool.as_mut() else {
             return;
         };
-        let normalized = self.edit.height_text.trim().replace(',', ".");
         let Ok(val) = normalized.parse::<f64>() else {
             return;
         };
@@ -488,6 +690,9 @@ impl KadrjApp {
             ResizeUnits::Millimeters => session.set_height_mm(val),
             ResizeUnits::Percent => session.set_height_percent(val),
         }
+        if session.lock_aspect() {
+            self.edit.width_text = format_resize_dim(session, true);
+        }
     }
 
     pub(crate) fn handle_reset_active_tool(&mut self) -> Task<Message> {
@@ -497,10 +702,25 @@ impl KadrjApp {
                 self.sync_crop_input_texts();
                 Task::none()
             }
-            Some(ActiveEditTool::Horizon { session, line, .. }) => {
+            Some(ActiveEditTool::Horizon {
+                session,
+                line,
+                preview_dirty,
+                ..
+            }) => {
                 session.reset();
                 *line = None;
-                self.update_horizon_preview()
+                let was_dirty = *preview_dirty;
+                *preview_dirty = false;
+                if was_dirty {
+                    let zoom = PendingImageZoom::FitEdit {
+                        allow_upscale: self.image_fit_allows_upscale(),
+                    };
+                    return self
+                        .render_history_and_commit_with_zoom(zoom)
+                        .map_or_else(Task::none, |(_, task)| task);
+                }
+                Task::none()
             }
             Some(ActiveEditTool::Resize(session)) => {
                 session.reset();
@@ -543,6 +763,21 @@ impl KadrjApp {
             .or_else(|| self.active_rgba.clone())
     }
 
+    pub(crate) fn current_committed_rgba(&self) -> Option<RgbaFrame> {
+        if matches!(
+            self.edit.active_tool,
+            Some(ActiveEditTool::Horizon {
+                preview_dirty: true,
+                ..
+            })
+        ) {
+            let base = self.current_base_rgba()?;
+            let ops = self.edit.history.active_ops();
+            return Some(apply_edit_ops_rgba(&base, &ops));
+        }
+        self.current_displayed_rgba()
+    }
+
     fn active_overwrite_policy(&self) -> Option<SavePolicy> {
         let path = self.active_path.as_deref()?;
         let is_animated = self
@@ -560,6 +795,13 @@ impl KadrjApp {
     }
 
     fn render_history_and_commit(&mut self) -> Option<(RgbaFrame, Task<Message>)> {
+        self.render_history_and_commit_with_zoom(PendingImageZoom::KeepIfSameDims)
+    }
+
+    fn render_history_and_commit_with_zoom(
+        &mut self,
+        zoom: PendingImageZoom,
+    ) -> Option<(RgbaFrame, Task<Message>)> {
         let base = self.current_base_rgba()?;
         let ops = self.edit.history.active_ops();
         let displayed = apply_edit_ops_rgba(&base, &ops);
@@ -569,13 +811,8 @@ impl KadrjApp {
             .as_deref()
             .is_some_and(|media| matches!(media, DecodedMedia::VectorSvg(_)));
         let rerender_svg = is_svg && ops.is_empty();
-        let commit_task = self.schedule_frame_commit(
-            base,
-            displayed.clone(),
-            PendingImageZoom::KeepIfSameDims,
-            false,
-            rerender_svg,
-        );
+        let commit_task =
+            self.schedule_frame_commit(base, displayed.clone(), zoom, false, rerender_svg);
         Some((displayed, commit_task))
     }
 
@@ -629,6 +866,7 @@ impl KadrjApp {
         if self.current_base_rgba().is_none() {
             return Task::none();
         }
+        self.edit.active_tool = None;
         let auto_persist = op.is_quarter_rotation()
             && !self.edit.history.is_dirty()
             && self.can_overwrite_in_place();
@@ -645,14 +883,24 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_undo(&mut self) -> Task<Message> {
+        if self.has_pending_tool_changes() {
+            self.show_osd(t!("edit.undone"));
+            return self.handle_reset_active_tool();
+        }
+        let keep_sidebar = self.config.ui_layout.edit_panel_position == EditPanelPosition::Right;
+        let reopen_spec = keep_sidebar.then(|| self.active_reopen_spec()).flatten();
         let Some(undone) = self.edit.history.undo() else {
             return Task::none();
         };
+        self.edit.active_tool = None;
         let auto_revert =
             self.edit.history.is_undo_of_auto_persisted(undone) && self.can_overwrite_in_place();
         let Some((displayed, commit_task)) = self.render_history_and_commit() else {
             return Task::none();
         };
+        if let Some(spec) = reopen_spec {
+            self.reopen_sidebar_tool(spec);
+        }
         self.show_osd(t!("edit.undone"));
         if auto_revert && let Some(path) = self.active_path.clone() {
             let save_task = self.spawn_save_task(displayed, path, true, true);
@@ -662,14 +910,20 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_redo(&mut self) -> Task<Message> {
+        let keep_sidebar = self.config.ui_layout.edit_panel_position == EditPanelPosition::Right;
+        let reopen_spec = keep_sidebar.then(|| self.active_reopen_spec()).flatten();
         let Some(redone) = self.edit.history.redo() else {
             return Task::none();
         };
+        self.edit.active_tool = None;
         let auto_reapply =
             self.edit.history.is_redo_of_auto_persisted(redone) && self.can_overwrite_in_place();
         let Some((displayed, commit_task)) = self.render_history_and_commit() else {
             return Task::none();
         };
+        if let Some(spec) = reopen_spec {
+            self.reopen_sidebar_tool(spec);
+        }
         self.show_osd(t!("edit.redone"));
         if auto_reapply && let Some(path) = self.active_path.clone() {
             let save_task = self.spawn_save_task(displayed, path, true, true);
@@ -679,28 +933,45 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_save_overwrite(&mut self) -> Task<Message> {
-        if self.is_pdf_active() {
+        if self.is_pdf_active() || self.edit.saving {
             return Task::none();
         }
-        let Some(frame) = self.current_displayed_rgba() else {
-            return Task::none();
+        let apply_task = if self.has_pending_tool_changes() {
+            self.apply_active_edit_tool()
+        } else {
+            Task::none()
+        };
+        let Some(frame) = self.current_committed_rgba() else {
+            return apply_task;
         };
         let Some(path) = self.active_path.clone() else {
-            return self.handle_save_as_dialog();
+            return Task::batch([apply_task, self.handle_save_as_dialog()]);
         };
-        match self.active_overwrite_policy() {
+        if !self.has_unsaved_edits() {
+            return apply_task;
+        }
+        let save_task = match self.active_overwrite_policy() {
             Some(SavePolicy::Overwrite(_)) => self.spawn_save_task(frame, path, true, false),
             Some(SavePolicy::RequireSaveAs(reason)) => {
                 self.show_toast(ToastTone::Info, t!(save_as_reason_key(reason)), None);
                 self.handle_save_as_dialog()
             }
             None => self.handle_save_as_dialog(),
-        }
+        };
+        Task::batch([apply_task, save_task])
     }
 
     pub(crate) fn handle_save_as_dialog(&mut self) -> Task<Message> {
-        if self.is_pdf_active() || self.current_displayed_rgba().is_none() {
+        if self.is_pdf_active() || self.edit.saving {
             return Task::none();
+        }
+        let apply_task = if self.has_pending_tool_changes() {
+            self.apply_active_edit_tool()
+        } else {
+            Task::none()
+        };
+        if self.current_committed_rgba().is_none() {
+            return apply_task;
         }
         let start_dir = self
             .active_path
@@ -709,7 +980,7 @@ impl KadrjApp {
             .or_else(|| self.catalog.dir())
             .map(Path::to_path_buf);
         let suggested = suggest_save_as_filename(self.active_path.as_deref());
-        Task::perform(
+        let dialog_task = Task::perform(
             async move {
                 let mut dialog = rfd::AsyncFileDialog::new()
                     .set_file_name(suggested)
@@ -729,7 +1000,8 @@ impl KadrjApp {
                     .map(|handle| handle.path().to_path_buf())
             },
             Message::SaveAsDialogPicked,
-        )
+        );
+        Task::batch([apply_task, dialog_task])
     }
 
     pub(crate) fn handle_save_as_picked(&mut self, picked: Option<PathBuf>) -> Task<Message> {
@@ -740,7 +1012,7 @@ impl KadrjApp {
         if SaveFormat::from_path(&target).is_none() && target.extension().is_none() {
             target.set_extension("png");
         }
-        let Some(frame) = self.current_displayed_rgba() else {
+        let Some(frame) = self.current_committed_rgba() else {
             return Task::none();
         };
         let in_place = self
