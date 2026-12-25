@@ -90,6 +90,7 @@ pub struct PdfDrawData<'a> {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub current_page: usize,
+    pub highlight_current_page: bool,
     pub rendered_pages: &'a HashMap<usize, ImageHandle>,
     pub thumb_pages: &'a HashMap<usize, ImageHandle>,
     pub region_overlays: &'a HashMap<usize, (ImageHandle, [f32; 4])>,
@@ -115,6 +116,14 @@ pub struct ViewerCanvas<'a, Message> {
     pub track_pointer_activity: bool,
     pub track_edge_hover: bool,
     pub on_event: fn(CanvasEvent) -> Message,
+}
+
+fn local_cursor_from_window(cursor: mouse::Cursor, bounds: Rectangle) -> Option<Point> {
+    cursor.position_in(bounds).or_else(|| {
+        cursor
+            .position()
+            .map(|pos| Point::new(pos.x - bounds.x, pos.y - bounds.y))
+    })
 }
 
 #[must_use]
@@ -285,7 +294,10 @@ fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDraw
                 frame.draw_image(ov_rect, CanvasImage::new(ov_handle.clone()));
             }
 
-            if page.page_index == pdf.current_page && total_layout_pages > 1 {
+            if pdf.highlight_current_page
+                && page.page_index == pdf.current_page
+                && total_layout_pages > 1
+            {
                 let outline = CanvasPath::rectangle(
                     Point::new(px - 2.0, py - 2.0),
                     Size::new(pw + 4.0, ph + 4.0),
@@ -371,22 +383,31 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         .and_capture()
     }
 
-    fn handle_cursor_moved(
+    fn handle_active_drag_move(
         &self,
         state: &mut CanvasInteraction,
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
-        let Some(local) = cursor.position_in(bounds) else {
-            if self.track_edge_hover && state.last_edge_hover != EdgeHoverZone::None {
-                state.last_edge_hover = EdgeHoverZone::None;
-                return Some(Action::publish((self.on_event)(CanvasEvent::EdgeHover(
-                    EdgeHoverZone::None,
-                ))));
-            }
+        if state.crop_drag_start.is_some()
+            && !matches!(self.edit_overlay, Some(EditOverlay::Crop { .. }))
+        {
+            state.crop_drag_start = None;
+        }
+        if state.horizon_line_start.is_some()
+            && !matches!(self.edit_overlay, Some(EditOverlay::Horizon { .. }))
+        {
+            state.horizon_line_start = None;
+        }
+        if state.crop_drag_start.is_none()
+            && state.horizon_line_start.is_none()
+            && state.dragging_button.is_none()
+        {
             return None;
-        };
+        }
+        let local = local_cursor_from_window(cursor, bounds)?;
         if let Some(start) = state.crop_drag_start {
+            state.last_cursor = Some(local);
             if let CanvasContent::Image { fit, .. } = self.content {
                 let scale = (fit.scale as f32).max(1e-4);
                 let dx = ((local.x - start.x) / scale).round() as i32;
@@ -399,6 +420,7 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             return Some(Action::capture());
         }
         if let Some(start) = state.horizon_line_start {
+            state.last_cursor = Some(local);
             return Some(
                 Action::publish((self.on_event)(CanvasEvent::HorizonLineUpdate {
                     start,
@@ -429,6 +451,27 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             }
             return Some(Action::capture());
         }
+        None
+    }
+
+    fn handle_cursor_moved(
+        &self,
+        state: &mut CanvasInteraction,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        if let Some(drag_action) = self.handle_active_drag_move(state, bounds, cursor) {
+            return Some(drag_action);
+        }
+        let Some(local) = cursor.position_in(bounds) else {
+            if self.track_edge_hover && state.last_edge_hover != EdgeHoverZone::None {
+                state.last_edge_hover = EdgeHoverZone::None;
+                return Some(Action::publish((self.on_event)(CanvasEvent::EdgeHover(
+                    EdgeHoverZone::None,
+                ))));
+            }
+            return None;
+        };
         state.last_cursor = Some(local);
         if self.track_edge_hover {
             let zone_w = EDGE_HOVER_ZONE_PX.min(bounds.width * 0.25);
@@ -469,19 +512,29 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
         if button == MouseButton::Left && state.crop_drag_start.take().is_some() {
-            return Some(Action::publish((self.on_event)(CanvasEvent::CropDragEnd)).and_capture());
+            if matches!(self.edit_overlay, Some(EditOverlay::Crop { .. })) {
+                return Some(
+                    Action::publish((self.on_event)(CanvasEvent::CropDragEnd)).and_capture(),
+                );
+            }
+            return None;
         }
         if button == MouseButton::Left
             && let Some(start) = state.horizon_line_start.take()
         {
-            let end = cursor.position_in(bounds).unwrap_or(start);
-            return Some(
-                Action::publish((self.on_event)(CanvasEvent::HorizonLineCommit {
-                    start,
-                    end,
-                }))
-                .and_capture(),
-            );
+            if matches!(self.edit_overlay, Some(EditOverlay::Horizon { .. })) {
+                let end = local_cursor_from_window(cursor, bounds)
+                    .or(state.last_cursor)
+                    .unwrap_or(start);
+                return Some(
+                    Action::publish((self.on_event)(CanvasEvent::HorizonLineCommit {
+                        start,
+                        end,
+                    }))
+                    .and_capture(),
+                );
+            }
+            return None;
         }
         if state.dragging_button == Some(button) {
             state.dragging_button = None;
@@ -539,6 +592,17 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             return Some(Action::publish((self.on_event)(
                 CanvasEvent::ViewportResized(size),
             )));
+        }
+
+        if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
+            state.dragging_button = None;
+            state.left_press_origin = None;
+            state.left_dragged = false;
+            state.right_pressed = false;
+            state.right_used_as_chord = false;
+            state.crop_drag_start = None;
+            state.horizon_line_start = None;
+            return None;
         }
 
         let Event::Mouse(mouse_event) = event else {
@@ -650,5 +714,29 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
         } else {
             mouse::Interaction::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::{Point, Rectangle, Size, mouse};
+
+    use super::local_cursor_from_window;
+
+    #[test]
+    fn local_cursor_tracks_pointer_beyond_canvas_bounds() {
+        let bounds = Rectangle::new(Point::new(100.0, 40.0), Size::new(500.0, 400.0));
+        assert_eq!(
+            local_cursor_from_window(mouse::Cursor::Available(Point::new(250.0, 140.0)), bounds),
+            Some(Point::new(150.0, 100.0))
+        );
+        assert_eq!(
+            local_cursor_from_window(mouse::Cursor::Available(Point::new(80.0, 460.0)), bounds),
+            Some(Point::new(-20.0, 420.0))
+        );
+        assert_eq!(
+            local_cursor_from_window(mouse::Cursor::Unavailable, bounds),
+            None
+        );
     }
 }

@@ -560,6 +560,7 @@ pub fn view_top_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
     let bar_height = ui.tokens.scaled(TOP_BAR_HEIGHT);
 
     let bar_row = if keep_center_title_visible(app, ui) {
+        let marker = if app.has_unsaved_edits() { "• " } else { "" };
         let filename = app
             .active_path
             .as_deref()
@@ -569,7 +570,7 @@ pub fn view_top_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
                 |name| name.to_string_lossy().into_owned(),
             );
         let center_title = container(
-            text(filename)
+            text(format!("{marker}{filename}"))
                 .size(ui.tokens.text.body)
                 .font(ui.tokens.fonts.semibold)
                 .color(ui.palette.text_primary.to_iced()),

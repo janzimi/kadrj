@@ -200,34 +200,58 @@ impl ResizeSession {
         }
     }
 
+    fn set_uniform_percent(&mut self, pct: f64) {
+        if !pct.is_finite() || pct <= 0.0 {
+            return;
+        }
+        let max_scale = (f64::from(MAX_RESIZE_DIM) / f64::from(self.source_size.0))
+            .min(f64::from(MAX_RESIZE_DIM) / f64::from(self.source_size.1));
+        let scale = (pct / 100.0).min(max_scale);
+        let width = (f64::from(self.source_size.0) * scale)
+            .round()
+            .clamp(1.0, f64::from(MAX_RESIZE_DIM)) as u32;
+        let height = (f64::from(self.source_size.1) * scale)
+            .round()
+            .clamp(1.0, f64::from(MAX_RESIZE_DIM)) as u32;
+        self.target_px = (width, height);
+    }
+
     pub fn set_width_mm(&mut self, mm: f64) {
         if mm.is_finite() && mm > 0.0 {
-            let px = (mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
+            let px = (mm * self.dpi / MM_PER_INCH)
+                .round()
+                .clamp(1.0, f64::from(MAX_RESIZE_DIM)) as u32;
             self.set_width_px(px);
         }
     }
 
     pub fn set_height_mm(&mut self, mm: f64) {
         if mm.is_finite() && mm > 0.0 {
-            let px = (mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
+            let px = (mm * self.dpi / MM_PER_INCH)
+                .round()
+                .clamp(1.0, f64::from(MAX_RESIZE_DIM)) as u32;
             self.set_height_px(px);
         }
     }
 
     pub fn set_width_percent(&mut self, pct: f64) {
-        if pct.is_finite() && pct > 0.0 {
+        if self.lock_aspect {
+            self.set_uniform_percent(pct);
+        } else if pct.is_finite() && pct > 0.0 {
             let px = (f64::from(self.source_size.0) * pct / 100.0)
                 .round()
-                .max(1.0) as u32;
+                .clamp(1.0, f64::from(MAX_RESIZE_DIM)) as u32;
             self.set_width_px(px);
         }
     }
 
     pub fn set_height_percent(&mut self, pct: f64) {
-        if pct.is_finite() && pct > 0.0 {
+        if self.lock_aspect {
+            self.set_uniform_percent(pct);
+        } else if pct.is_finite() && pct > 0.0 {
             let px = (f64::from(self.source_size.1) * pct / 100.0)
                 .round()
-                .max(1.0) as u32;
+                .clamp(1.0, f64::from(MAX_RESIZE_DIM)) as u32;
             self.set_height_px(px);
         }
     }
@@ -264,7 +288,7 @@ impl ResizeSession {
                 ResizePresetAxis::Height => self.set_height_mm(mm),
             }
         } else if let Some(pct) = preset.percent_value() {
-            self.set_width_percent(pct);
+            self.set_uniform_percent(pct);
         }
     }
 
@@ -283,20 +307,28 @@ impl ResizeSession {
         (raw_w.min(self.source_size.0), raw_h.min(self.source_size.1))
     }
 
-    #[must_use]
-    pub fn display_values(&self) -> (f64, f64) {
-        let (eff_w, eff_h) = self.effective_dimensions();
+    fn dims_in_units(&self, dims: (u32, u32)) -> (f64, f64) {
         match self.units {
-            ResizeUnits::Pixels => (f64::from(eff_w), f64::from(eff_h)),
+            ResizeUnits::Pixels => (f64::from(dims.0), f64::from(dims.1)),
             ResizeUnits::Millimeters => (
-                f64::from(eff_w) * MM_PER_INCH / self.dpi,
-                f64::from(eff_h) * MM_PER_INCH / self.dpi,
+                f64::from(dims.0) * MM_PER_INCH / self.dpi,
+                f64::from(dims.1) * MM_PER_INCH / self.dpi,
             ),
             ResizeUnits::Percent => (
-                f64::from(eff_w) * 100.0 / f64::from(self.source_size.0),
-                f64::from(eff_h) * 100.0 / f64::from(self.source_size.1),
+                f64::from(dims.0) * 100.0 / f64::from(self.source_size.0),
+                f64::from(dims.1) * 100.0 / f64::from(self.source_size.1),
             ),
         }
+    }
+
+    #[must_use]
+    pub fn display_values(&self) -> (f64, f64) {
+        self.dims_in_units(self.effective_dimensions())
+    }
+
+    #[must_use]
+    pub fn target_display_values(&self) -> (f64, f64) {
+        self.dims_in_units(self.target_px)
     }
 
     #[must_use]
@@ -374,5 +406,28 @@ mod tests {
         session.set_units(ResizeUnits::Percent);
         session.set_height_percent(40.0);
         assert_eq!(session.effective_dimensions(), (300, 400));
+    }
+
+    #[test]
+    fn percent_presets_and_extreme_dimensions_stay_accurate_and_bounded() {
+        let mut banner = ResizeSession::new(3, 3000);
+        banner.apply_preset(ResizePreset::Percent50);
+        assert_eq!(banner.effective_dimensions(), (2, 1500));
+
+        let mut tiny = ResizeSession::new(1, 1);
+        assert!(!tiny.is_preset_available(ResizePreset::Px800));
+        assert!(tiny.is_preset_available(ResizePreset::Percent50));
+        tiny.apply_preset(ResizePreset::Percent50);
+        assert_eq!(tiny.effective_dimensions(), (1, 1));
+        assert!(tiny.is_unchanged());
+
+        let mut guarded = ResizeSession::new(800, 600);
+        guarded.set_width_px(1200);
+        assert_eq!(guarded.target_display_values(), (1200.0, 900.0));
+        assert_eq!(guarded.display_values(), (800.0, 600.0));
+
+        guarded.set_width_mm(f64::INFINITY);
+        guarded.set_height_percent(-20.0);
+        assert_eq!(guarded.target_display_values(), (1200.0, 900.0));
     }
 }

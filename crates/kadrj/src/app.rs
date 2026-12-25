@@ -144,6 +144,7 @@ pub enum Message {
     SetPdfViewMode(PdfViewMode),
     SetPdfModeSwitcherStyle(PdfModeSwitcherStyle),
     TogglePdfCoverSeparate,
+    TogglePdfHighlightCurrentPage,
     CycleBackdrop,
     ToggleFilmstrip,
     SetFilmstripTab(FilmstripTab),
@@ -185,6 +186,7 @@ pub enum Message {
     RunToolAction(ToolActionId),
     ToggleSlideshow,
     SetSlideshowInterval(u16),
+    SetSlideshowIntervalLive(u16),
     CopyFilePath,
     OpenContainingFolder,
     WindowDrag,
@@ -943,6 +945,8 @@ impl KadrjApp {
 
     fn is_animation_playing(&self) -> bool {
         !self.anim.paused
+            && self.is_image_unedited()
+            && !self.is_editing_tool_active()
             && self.active_media.as_ref().is_some_and(|media| {
                 matches!(
                     media.as_ref(),
@@ -2580,10 +2584,17 @@ impl KadrjApp {
         self.step_across_file_boundary(delta)
     }
 
-    fn select_page(&mut self, page_index: usize) -> Task<Message> {
+    pub(crate) fn select_page(&mut self, page_index: usize) -> Task<Message> {
         let total = self.total_pages();
         if page_index >= total {
             return Task::none();
+        }
+        if !self.is_pdf_active() && page_index != self.current_page {
+            if self.has_unsaved_edits() {
+                self.edit.pending_unsaved = Some(PendingUnsavedAction::SelectPage(page_index));
+                return Task::none();
+            }
+            self.reset_edit_state();
         }
         self.current_page = page_index;
         self.pending_pdf_scroll_restore = None;
@@ -2681,13 +2692,21 @@ impl KadrjApp {
             for event in watcher.poll_events() {
                 match event {
                     WatchEvent::FolderChanged => {
+                        if self.is_recent_in_place_save() {
+                            continue;
+                        }
                         if let Some(dir) = self.catalog.dir().map(Path::to_path_buf) {
                             let target = self.active_path.clone();
                             self.spawn_folder_scan(dir, target);
                         }
                     }
                     WatchEvent::FileModified(modified_path) => {
-                        if self.is_recent_self_save(&modified_path) {
+                        let active_busy = self.active_path.as_deref()
+                            == Some(modified_path.as_path())
+                            && (self.is_saving()
+                                || self.has_unsaved_edits()
+                                || self.is_editing_tool_active());
+                        if self.is_recent_self_save(&modified_path) || active_busy {
                             continue;
                         }
                         self.preloader.invalidate_path(&modified_path);
@@ -2864,6 +2883,8 @@ impl KadrjApp {
 
     fn advance_timers(&mut self, now: Instant, tasks: &mut Vec<Task<Message>>) {
         if !self.anim.paused
+            && self.is_image_unedited()
+            && !self.is_editing_tool_active()
             && let Some(media) = &self.active_media
             && let DecodedMedia::Animated(anim) = media.as_ref()
             && !anim.frames.is_empty()
@@ -3275,6 +3296,7 @@ impl KadrjApp {
         self.floating_drag = None;
         self.edge_nav_hover = EdgeHoverZone::None;
         self.edge_nav_btn_hover = EdgeHoverZone::None;
+        self.sync_win32_chrome();
 
         let mut tasks = Vec::new();
         if entering {
@@ -3300,6 +3322,12 @@ impl KadrjApp {
                 self.pdf_zoom_debounce =
                     Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
             } else {
+                if !self.is_horizon_preview_downscaled() {
+                    self.fitter
+                        .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
+                }
+                self.fitter
+                    .clamp_pan(self.viewport_size, self.active_image_reserved_space());
                 self.schedule_svg_rerender();
             }
         } else {
@@ -3740,6 +3768,8 @@ impl KadrjApp {
             Event::Window(window::Event::Unfocused) => {
                 self.win_chrome.clear_max_hover();
                 self.win_max_hovered = false;
+                self.space_held = false;
+                self.held_modifiers = kadrj_viewer::Modifiers::NONE;
                 self.close_all_menus_and_popovers();
                 if self.floating_bar_hovered {
                     self.floating_bar_hovered = false;
@@ -3974,6 +4004,7 @@ impl KadrjApp {
             CanvasEvent::MouseAction { input, cursor } => {
                 self.last_canvas_window_cursor = Some(cursor);
                 if self.fullscreen
+                    && !self.is_editing_tool_active()
                     && self.held_modifiers == kadrj_viewer::Modifiers::NONE
                     && let Some(delta) = self.fullscreen_click_delta(input, cursor)
                 {
@@ -4620,6 +4651,11 @@ impl KadrjApp {
                 self.close_pdf_modes_popover();
                 self.persist();
             }
+            Message::TogglePdfHighlightCurrentPage => {
+                self.config.viewer.pdf_highlight_current_page =
+                    !self.config.viewer.pdf_highlight_current_page;
+                self.persist();
+            }
             _ => return false,
         }
         true
@@ -5171,6 +5207,12 @@ impl KadrjApp {
                 self.persist();
                 Task::none()
             }
+            Message::SetSlideshowIntervalLive(secs) => {
+                self.config.viewer.slideshow_interval_secs = secs.clamp(1, 300);
+                self.slideshow_elapsed = 0.0;
+                self.persist();
+                Task::none()
+            }
             Message::CopyFilePath => {
                 if let Some(path) = &self.active_path
                     && copy_text(&path.to_string_lossy()).is_ok()
@@ -5250,6 +5292,7 @@ impl KadrjApp {
                     scroll_x: self.pdf_scroll_x,
                     scroll_y: self.pdf_scroll_y,
                     current_page: self.current_page,
+                    highlight_current_page: self.config.viewer.pdf_highlight_current_page,
                     rendered_pages: &self.pdf_rendered,
                     thumb_pages: &self.pdf_thumbs,
                     region_overlays: &self.pdf_regions,
@@ -5301,6 +5344,7 @@ impl KadrjApp {
                         scroll_x: scroll.0,
                         scroll_y: scroll.1,
                         current_page: *current_page,
+                        highlight_current_page: self.config.viewer.pdf_highlight_current_page,
                         rendered_pages,
                         thumb_pages,
                         region_overlays,

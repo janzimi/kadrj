@@ -12,7 +12,7 @@ use kadrj_platform::{
 };
 use kadrj_ui::{
     ButtonTone, IconName, TooltipPosition, UiTheme, action_button, divider, icon, modal_dialog,
-    ui_tooltip,
+    ui_slider, ui_tooltip,
 };
 use kadrj_viewer::{
     ActionId, QatActionId, ToolActionId, ZoomMode, actions_in_placement, active_qat_actions,
@@ -260,6 +260,18 @@ fn popover_shell<'a>(
     align_y: Vertical,
     pad: Padding,
 ) -> Element<'a, Message> {
+    popover_shell_sized(ui, shadow_level, items, align_x, align_y, pad, 268.0)
+}
+
+fn popover_shell_sized<'a>(
+    ui: &UiTheme,
+    shadow_level: UiShadowLevel,
+    items: Vec<Element<'a, Message>>,
+    align_x: Horizontal,
+    align_y: Vertical,
+    pad: Padding,
+    panel_width: f32,
+) -> Element<'a, Message> {
     let bg = ui.palette.surface_raised.to_iced();
     let border_col = ui.palette.border_strong.to_iced();
     let shadow = ui_panel_shadow(ui, shadow_level, PanelShadowKind::Capsule);
@@ -267,7 +279,7 @@ fn popover_shell<'a>(
     let panel = container(
         Column::with_children(items)
             .spacing(2)
-            .width(Length::Fixed(ui.tokens.scaled(268.0))),
+            .width(Length::Fixed(ui.tokens.scaled(panel_width))),
     )
     .padding(6.0)
     .style(move |_| container::Style {
@@ -857,6 +869,123 @@ fn view_help_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     )
 }
 
+fn slideshow_preset_chip<'a>(
+    ui: &UiTheme,
+    label: String,
+    active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let accent_border = ui.palette.accent_border.to_iced();
+    let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let border_idle = ui.palette.border.to_iced();
+    let fg = if active {
+        ui.palette.accent_fg.to_iced()
+    } else {
+        ui.palette.text_primary.to_iced()
+    };
+    let radius = ui.tokens.radius.sm;
+
+    button(
+        container(
+            text(label)
+                .size(ui.tokens.text.caption)
+                .font(if active {
+                    ui.tokens.fonts.semibold
+                } else {
+                    ui.tokens.fonts.tabular
+                })
+                .color(fg),
+        )
+        .width(Length::Fill)
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([5.0, 6.0]))
+    .on_press(on_press)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                accent_soft
+            } else if hovered {
+                hover_bg
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: fg,
+            border: Border {
+                color: if active { accent_border } else { border_idle },
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
+fn view_slideshow_interval_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let current = app.config.viewer.slideshow_interval_secs;
+    let unit = t!("unit.sec");
+    let mut grid = Column::new().spacing(6);
+    for row_vals in SLIDESHOW_INTERVALS.chunks(3) {
+        let mut line = Row::new().spacing(6);
+        for &secs in row_vals {
+            line = line.push(slideshow_preset_chip(
+                ui,
+                format!("{secs} {unit}"),
+                current == secs,
+                Message::SetSlideshowInterval(secs),
+            ));
+        }
+        grid = grid.push(line);
+    }
+
+    let slider_row = container(
+        row![
+            container(ui_slider(
+                ui,
+                1u16..=60u16,
+                current.clamp(1, 60),
+                1u16,
+                Message::SetSlideshowIntervalLive,
+            ))
+            .width(Length::Fill),
+            text(format!("{current} {unit}"))
+                .size(ui.tokens.text.micro)
+                .font(ui.tokens.fonts.tabular)
+                .color(ui.palette.text_secondary.to_iced())
+                .width(Length::Fixed(ui.tokens.scaled(38.0)))
+                .align_x(Horizontal::Right),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    )
+    .padding(Padding::from([4.0, 4.0]));
+
+    let items = vec![
+        container(grid).padding(Padding::from([2.0, 2.0])).into(),
+        divider(ui),
+        slider_row.into(),
+    ];
+    popover_shell_sized(
+        ui,
+        app.config.ui_layout.panel_shadows,
+        items,
+        Horizontal::Center,
+        Vertical::Bottom,
+        Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 72.0,
+            left: 0.0,
+        },
+        228.0,
+    )
+}
+
 pub fn view_active_popover<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
@@ -893,35 +1022,7 @@ pub fn view_active_popover<'a>(
         PopoverKind::More => view_more_popover(app, ui),
         PopoverKind::Context => view_context_popover(app, ui),
         PopoverKind::Help => view_help_popover(app, ui),
-        PopoverKind::SlideshowInterval => {
-            let current = app.config.viewer.slideshow_interval_secs;
-            let items = SLIDESHOW_INTERVALS
-                .iter()
-                .map(|&secs| {
-                    pop_item(
-                        ui,
-                        None,
-                        format!("{secs} s"),
-                        None,
-                        current == secs,
-                        Some(Message::SetSlideshowInterval(secs)),
-                    )
-                })
-                .collect();
-            popover_shell(
-                ui,
-                app.config.ui_layout.panel_shadows,
-                items,
-                Horizontal::Center,
-                Vertical::Bottom,
-                Padding {
-                    top: 0.0,
-                    right: 0.0,
-                    bottom: 72.0,
-                    left: 0.0,
-                },
-            )
-        }
+        PopoverKind::SlideshowInterval => view_slideshow_interval_popover(app, ui),
     }
 }
 

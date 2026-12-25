@@ -73,7 +73,7 @@ pub const fn map_physical_key(physical: Physical) -> Option<PhysicalKey> {
         Code::ArrowUp => Some(PhysicalKey::ArrowUp),
         Code::ArrowDown => Some(PhysicalKey::ArrowDown),
         Code::Space => Some(PhysicalKey::Space),
-        Code::Enter => Some(PhysicalKey::Enter),
+        Code::Enter | Code::NumpadEnter => Some(PhysicalKey::Enter),
         Code::Escape => Some(PhysicalKey::Escape),
         Code::Tab => Some(PhysicalKey::Tab),
         Code::Backspace => Some(PhysicalKey::Backspace),
@@ -125,6 +125,10 @@ mod tests {
         assert_eq!(
             map_physical_key(Physical::Code(Code::ArrowRight)),
             Some(PhysicalKey::ArrowRight)
+        );
+        assert_eq!(
+            map_physical_key(Physical::Code(Code::NumpadEnter)),
+            Some(PhysicalKey::Enter)
         );
     }
 }

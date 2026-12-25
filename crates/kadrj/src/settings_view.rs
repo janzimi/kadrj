@@ -261,6 +261,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::Viewer,
+        title_key: "settings.pdf_highlight_page",
+        desc_key: Some("settings.pdf_highlight_page_desc"),
+        keywords: "pdf highlight current page border frame outline подсветка текущий лист страница рамка",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
         title_key: "settings.edge_nav_mode",
         desc_key: Some("settings.edge_nav_mode_desc"),
         keywords: "arrows edge overlay chevron triangle backdrop shadow стрелки края значки подложка тень",
@@ -383,6 +389,9 @@ fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.viewer.pdf_view_mode != def.viewer.pdf_view_mode)
         + usize::from(cfg.viewer.pdf_mode_switcher_style != def.viewer.pdf_mode_switcher_style)
         + usize::from(cfg.viewer.pdf_cover_separate != def.viewer.pdf_cover_separate)
+        + usize::from(
+            cfg.viewer.pdf_highlight_current_page != def.viewer.pdf_highlight_current_page,
+        )
         + usize::from(cfg.viewer.edge_nav_mode != def.viewer.edge_nav_mode)
         + usize::from(cfg.viewer.edge_nav_backdrop != def.viewer.edge_nav_backdrop)
         + usize::from(cfg.viewer.edge_nav_shadow != def.viewer.edge_nav_shadow)
@@ -506,6 +515,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.viewer.pdf_view_mode = def.viewer.pdf_view_mode;
             cfg.viewer.pdf_mode_switcher_style = def.viewer.pdf_mode_switcher_style;
             cfg.viewer.pdf_cover_separate = def.viewer.pdf_cover_separate;
+            cfg.viewer.pdf_highlight_current_page = def.viewer.pdf_highlight_current_page;
             cfg.viewer.edge_nav_mode = def.viewer.edge_nav_mode;
             cfg.viewer.edge_nav_backdrop = def.viewer.edge_nav_backdrop;
             cfg.viewer.edge_nav_shadow = def.viewer.edge_nav_shadow;

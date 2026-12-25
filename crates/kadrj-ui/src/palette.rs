@@ -376,6 +376,19 @@ fn adjust_accent_fill(
     }
 }
 
+fn warm_darkened_yellow_hue(source: Oklch, cand_l: f32, variant: ThemeVariant) -> f32 {
+    if variant.is_light()
+        && source.chroma >= LIGHT_CHROMA_MIN_FOR_PURE_FILL
+        && (68.0..=112.0).contains(&source.hue_deg)
+        && cand_l < source.lightness
+    {
+        let drop = (source.lightness - cand_l).clamp(0.0, 0.5);
+        (source.hue_deg - drop * 65.0).max(58.0)
+    } else {
+        source.hue_deg
+    }
+}
+
 fn adjust_accent_border(accent_fill: Srgb, surface: Srgb, variant: ThemeVariant) -> Srgb {
     if contrast_ratio(accent_fill, surface) >= WCAG_UI_COMPONENT {
         return accent_fill;
@@ -386,7 +399,8 @@ fn adjust_accent_border(accent_fill: Srgb, surface: Srgb, variant: ThemeVariant)
 
     for step in 0..=LIGHTNESS_SEARCH_STEPS {
         let cand_l = f32::from(step) / f32::from(LIGHTNESS_SEARCH_STEPS);
-        let candidate = Oklch::new(cand_l, source.chroma, source.hue_deg).to_srgb_gamut_mapped();
+        let hue = warm_darkened_yellow_hue(source, cand_l, variant);
+        let candidate = Oklch::new(cand_l, source.chroma, hue).to_srgb_gamut_mapped();
         if contrast_ratio(candidate, surface) < WCAG_UI_COMPONENT {
             continue;
         }
@@ -425,7 +439,8 @@ fn adjust_accent_fg(user_accent: Srgb, surfaces: &[Srgb], variant: ThemeVariant)
 
     for step in 0..=LIGHTNESS_SEARCH_STEPS {
         let cand_l = f32::from(step) / f32::from(LIGHTNESS_SEARCH_STEPS);
-        let candidate = Oklch::new(cand_l, source.chroma, source.hue_deg).to_srgb_gamut_mapped();
+        let hue = warm_darkened_yellow_hue(source, cand_l, variant);
+        let candidate = Oklch::new(cand_l, source.chroma, hue).to_srgb_gamut_mapped();
         let all_pass = surfaces
             .iter()
             .all(|surf| contrast_ratio(candidate, *surf) >= WCAG_AA_NORMAL);
@@ -800,6 +815,11 @@ mod tests {
         assert!(contrast_ratio(light.accent, light.accent_text) >= WCAG_AA_NORMAL);
         assert!(contrast_ratio(light.accent_border, light.surface) >= WCAG_UI_COMPONENT);
         assert!(contrast_ratio(light.accent_fg, light.surface) >= WCAG_AA_NORMAL);
+        assert!(
+            light.accent_fg.to_oklch().hue_deg < DEFAULT_ACCENT.to_oklch().hue_deg - 8.0,
+            "darkened light-theme gold text should shift toward warm amber, not olive"
+        );
+        assert!(light.accent_border.to_oklch().hue_deg < DEFAULT_ACCENT.to_oklch().hue_deg - 4.0);
 
         let tinted = ThemePalette::build(ThemeVariant::Light, DEFAULT_ACCENT, 100);
         assert_eq!(tinted.accent.to_rgb8(), DEFAULT_ACCENT.to_rgb8());

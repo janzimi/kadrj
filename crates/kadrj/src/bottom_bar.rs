@@ -124,6 +124,7 @@ fn bar_btn<'a>(
 fn mini_chip_button<'a>(
     ui: &UiTheme,
     label: impl Into<String>,
+    trailing_icon: Option<IconName>,
     active: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
@@ -131,40 +132,51 @@ fn mini_chip_button<'a>(
     let accent_soft = ui.palette.accent.to_iced_alpha(0.18);
     let hover_bg = ui.palette.surface_hover.to_iced();
     let normal_fg = ui.palette.text_primary.to_iced();
+    let fg = if active { accent_fg } else { normal_fg };
     let border_col = if active {
         ui.palette.accent_border.to_iced()
     } else {
         ui.palette.border.to_iced()
     };
 
-    button(
+    let mut content = Row::new().spacing(4).align_y(Vertical::Center).push(
         text(label.into())
             .size(ui.tokens.text.caption)
             .font(ui.tokens.fonts.tabular)
-            .color(if active { accent_fg } else { normal_fg }),
-    )
-    .padding(Padding::from([3.0, 8.0]))
-    .on_press(on_press)
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(if active {
-                accent_soft
-            } else if hovered {
-                hover_bg
-            } else {
-                Color::TRANSPARENT
-            })),
-            text_color: if active { accent_fg } else { normal_fg },
-            border: Border {
-                color: border_col,
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..button::Style::default()
-        }
-    })
-    .into()
+            .color(fg),
+    );
+    if let Some(icon_name) = trailing_icon {
+        let icon_col = if active {
+            accent_fg
+        } else {
+            ui.palette.text_secondary.to_iced()
+        };
+        content = content.push(icon(icon_name, ui.tokens.scaled(13.0), icon_col));
+    }
+
+    button(content)
+        .padding(Padding::from([3.0, 8.0]))
+        .on_press(on_press)
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if active {
+                    accent_soft
+                } else if hovered {
+                    hover_bg
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: fg,
+                border: Border {
+                    color: border_col,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
 }
 
 fn backdrop_label(mode: BackdropMode) -> String {
@@ -913,6 +925,49 @@ fn view_fs_progress_overlay<'a>(
         .into()
 }
 
+fn fs_nav_btn<'a>(
+    ui: &UiTheme,
+    icon_name: IconName,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let fg = if on_press.is_some() {
+        ui.palette.overlay_text.to_iced()
+    } else {
+        ui.palette.overlay_text_muted.to_iced()
+    };
+    let side = ui.tokens.scaled(30.0);
+    let icon_sz = ui.tokens.scaled(18.0);
+    let radius = ui.tokens.radius.sm;
+
+    button(
+        container(icon(icon_name, icon_sz, fg))
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .padding(0)
+    .on_press_maybe(on_press)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if hovered {
+                hover_bg
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: fg,
+            border: Border {
+                radius: radius.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
 fn view_fs_controls<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
@@ -926,12 +981,9 @@ fn view_fs_controls<'a>(
         row![
             ui_tooltip(
                 ui,
-                bar_btn(
+                fs_nav_btn(
                     ui,
                     IconName::ChevronLeft,
-                    false,
-                    false,
-                    false,
                     can_prev.then_some(Message::TriggerAction(ActionId::PrevItem)),
                 ),
                 t!("keyact.prev_item"),
@@ -940,12 +992,9 @@ fn view_fs_controls<'a>(
             view_fs_play_button(ui, app.slideshow_playing),
             ui_tooltip(
                 ui,
-                bar_btn(
+                fs_nav_btn(
                     ui,
                     IconName::ChevronRight,
-                    false,
-                    false,
-                    false,
                     can_next.then_some(Message::TriggerAction(ActionId::NextItem)),
                 ),
                 t!("keyact.next_item"),
@@ -955,7 +1004,7 @@ fn view_fs_controls<'a>(
             interval_btn,
             text(counter_text)
                 .size(ui.tokens.text.caption)
-                .font(ui.tokens.fonts.mono)
+                .font(ui.tokens.fonts.tabular)
                 .color(ui.palette.overlay_text_muted.to_iced()),
             toolbar_separator(ui, ui.tokens.scaled(18.0)),
             ui_tooltip(
@@ -994,7 +1043,8 @@ pub fn view_fullscreen_capsule<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
     let interval_open = app.active_popover == Some(PopoverKind::SlideshowInterval);
     let raw_interval_btn = mini_chip_button(
         ui,
-        format!("{interval_secs}s ▾"),
+        format!("{interval_secs} {}", t!("unit.sec")),
+        Some(IconName::ChevronDown),
         interval_open,
         Message::OpenPopover(PopoverKind::SlideshowInterval),
     );

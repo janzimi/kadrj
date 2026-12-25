@@ -114,8 +114,8 @@ mod imp {
 
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Dwm::{
-        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
@@ -286,6 +286,28 @@ mod imp {
                 0,
                 0,
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    pub(super) fn apply_fullscreen_chrome_styles(hwnd: HWND) {
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 0,
+        };
+        // SAFETY: `margins` is a valid stack struct passed to DWM for our own `HWND`.
+        let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &raw const margins) };
+
+        let corner = DWMWCP_DONOTROUND;
+        // SAFETY: `corner` is a valid `DWM_WINDOW_CORNER_PREFERENCE` value; Win10 safely returns an error.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
             )
         };
     }
@@ -522,7 +544,9 @@ impl Win32Chrome {
 
         if let Some(raw) = self.hwnd {
             let hwnd = imp::hwnd_from_raw(raw);
-            if self.last_fullscreen && !metrics.fullscreen {
+            if !self.last_fullscreen && metrics.fullscreen {
+                imp::apply_fullscreen_chrome_styles(hwnd);
+            } else if self.last_fullscreen && !metrics.fullscreen {
                 imp::apply_window_chrome_styles(hwnd);
             } else if !metrics.fullscreen {
                 imp::ensure_window_chrome_styles(hwnd);

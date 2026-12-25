@@ -40,6 +40,7 @@ pub struct EditHistory {
     entries: Vec<HistoryEntry>,
     cursor: usize,
     saved_cursor: Option<usize>,
+    revision: u64,
 }
 
 impl Default for EditHistory {
@@ -48,6 +49,7 @@ impl Default for EditHistory {
             entries: Vec::new(),
             cursor: 0,
             saved_cursor: Some(0),
+            revision: 0,
         }
     }
 }
@@ -62,6 +64,7 @@ impl EditHistory {
         self.entries.clear();
         self.cursor = 0;
         self.saved_cursor = Some(0);
+        self.revision = self.revision.saturating_add(1);
     }
 
     #[must_use]
@@ -93,6 +96,11 @@ impl EditHistory {
     }
 
     #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    #[must_use]
     pub fn active_ops(&self) -> Vec<EditOp> {
         self.entries[..self.cursor]
             .iter()
@@ -109,9 +117,7 @@ impl EditHistory {
         }
         self.entries.push(HistoryEntry { op, auto_persisted });
         self.cursor += 1;
-        if auto_persisted {
-            self.saved_cursor = Some(self.cursor);
-        }
+        self.revision = self.revision.saturating_add(1);
     }
 
     pub fn undo(&mut self) -> Option<HistoryEntry> {
@@ -119,6 +125,7 @@ impl EditHistory {
             return None;
         }
         self.cursor -= 1;
+        self.revision = self.revision.saturating_add(1);
         Some(self.entries[self.cursor])
     }
 
@@ -128,11 +135,21 @@ impl EditHistory {
         }
         let entry = self.entries[self.cursor];
         self.cursor += 1;
+        self.revision = self.revision.saturating_add(1);
         Some(entry)
     }
 
     pub const fn mark_saved(&mut self) {
         self.saved_cursor = Some(self.cursor);
+    }
+
+    pub const fn mark_saved_at(&mut self, revision: u64) -> bool {
+        if self.revision == revision {
+            self.saved_cursor = Some(self.cursor);
+            true
+        } else {
+            false
+        }
     }
 
     #[must_use]
@@ -408,18 +425,23 @@ mod tests {
         assert!(!history.can_undo());
 
         history.push(EditOp::RotateCw, true);
-        assert!(!history.is_dirty());
+        assert!(history.is_dirty());
         assert!(history.can_undo());
+        let rev_after_rot = history.revision();
+        assert!(history.mark_saved_at(rev_after_rot));
+        assert!(!history.is_dirty());
 
         let undone = history.undo().unwrap();
         assert!(history.is_undo_of_auto_persisted(undone));
         assert!(history.is_dirty());
-        history.mark_saved();
+        assert!(!history.mark_saved_at(rev_after_rot));
+        assert!(history.is_dirty());
+        assert!(history.mark_saved_at(history.revision()));
         assert!(!history.is_dirty());
 
         let redone = history.redo().unwrap();
         assert!(history.is_redo_of_auto_persisted(redone));
-        history.mark_saved();
+        assert!(history.mark_saved_at(history.revision()));
 
         history.push(EditOp::FlipHorizontal, false);
         assert!(history.is_dirty());
@@ -436,5 +458,17 @@ mod tests {
         );
         assert!(!history.can_redo());
         assert!(history.is_dirty());
+    }
+
+    #[test]
+    fn failed_auto_persist_stays_dirty_and_undo_does_not_trigger_disk_revert() {
+        let mut history = EditHistory::new();
+        history.push(EditOp::RotateCw, true);
+        assert!(history.is_dirty());
+
+        // Simulated write failure: mark_saved_at is never called.
+        let undone = history.undo().unwrap();
+        assert!(!history.is_undo_of_auto_persisted(undone));
+        assert!(!history.is_dirty());
     }
 }

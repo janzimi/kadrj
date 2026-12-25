@@ -1443,6 +1443,19 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
                     Some(Message::TogglePdfCoverSeparate),
                 ),
             ),
+            setting_row_item(
+                ui,
+                Some(IconName::FilePdf),
+                t!("settings.pdf_highlight_page"),
+                Some(t!("settings.pdf_highlight_page_desc").into_owned()),
+                app.config.viewer.pdf_highlight_current_page
+                    != def.viewer.pdf_highlight_current_page,
+                toggle_switch(
+                    ui,
+                    app.config.viewer.pdf_highlight_current_page,
+                    Some(Message::TogglePdfHighlightCurrentPage),
+                ),
+            ),
         ],
     );
 

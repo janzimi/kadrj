@@ -355,8 +355,12 @@ impl CropSession {
         if !width_mm.is_finite() || !height_mm.is_finite() || width_mm <= 0.0 || height_mm <= 0.0 {
             return;
         }
-        let width_px = (width_mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
-        let height_px = (height_mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
+        let width_px = (width_mm * self.dpi / MM_PER_INCH)
+            .round()
+            .clamp(1.0, f64::from(self.frame_size.0)) as u32;
+        let height_px = (height_mm * self.dpi / MM_PER_INCH)
+            .round()
+            .clamp(1.0, f64::from(self.frame_size.1)) as u32;
         self.set_dimensions_px(width_px, height_px);
     }
 
@@ -382,14 +386,18 @@ impl CropSession {
 
     pub fn set_width_mm(&mut self, width_mm: f64) {
         if width_mm.is_finite() && width_mm > 0.0 {
-            let width_px = (width_mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
+            let width_px = (width_mm * self.dpi / MM_PER_INCH)
+                .round()
+                .clamp(1.0, f64::from(self.frame_size.0)) as u32;
             self.set_width_px(width_px);
         }
     }
 
     pub fn set_height_mm(&mut self, height_mm: f64) {
         if height_mm.is_finite() && height_mm > 0.0 {
-            let height_px = (height_mm * self.dpi / MM_PER_INCH).round().max(1.0) as u32;
+            let height_px = (height_mm * self.dpi / MM_PER_INCH)
+                .round()
+                .clamp(1.0, f64::from(self.frame_size.1)) as u32;
             self.set_height_px(height_px);
         }
     }
@@ -503,5 +511,27 @@ mod tests {
         session.set_preset(CropPreset::Free);
         session.set_width_px(500);
         assert_eq!((session.rect().width, session.rect().height), (500, 300));
+    }
+
+    #[test]
+    fn extreme_frames_and_invalid_mm_inputs_never_break_bounds() {
+        let mut tiny = CropSession::new(1, 1);
+        tiny.set_preset(CropPreset::Ratio16x9);
+        tiny.begin_drag(CropHandle::NorthWest);
+        tiny.update_drag((100, 100));
+        tiny.end_drag();
+        assert_eq!(tiny.rect(), OrientedRect::new(0, 0, 1, 1));
+
+        let mut pano = CropSession::new(10_000, 10);
+        pano.set_preset(CropPreset::Ratio1x1);
+        assert_eq!((pano.rect().width, pano.rect().height), (10, 10));
+
+        let before = pano.rect();
+        pano.set_width_mm(f64::INFINITY);
+        pano.set_height_mm(f64::NAN);
+        pano.set_dimensions_mm(-5.0, 10.0);
+        assert_eq!(pano.rect(), before);
+        pano.set_width_mm(1e9);
+        assert_eq!((pano.rect().width, pano.rect().height), (10, 10));
     }
 }

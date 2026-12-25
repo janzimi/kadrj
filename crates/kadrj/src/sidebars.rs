@@ -410,7 +410,7 @@ fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
         .width(Length::Fixed(ui.tokens.scaled(36.0)))
         .padding(Padding::from([2.0, 4.0]))
         .size(ui.tokens.text.micro)
-        .font(ui.tokens.fonts.mono)
+        .font(ui.tokens.fonts.tabular)
         .align_x(Horizontal::Center)
         .style(move |theme, status| {
             let is_focused = !matches!(

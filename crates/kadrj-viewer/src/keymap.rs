@@ -762,51 +762,12 @@ fn add_edit_mode_bindings(
 ) {
     ctx.insert(
         (edit_mode, ActionId::ZoomIn),
-        vec![
-            Binding::mouse(MouseInput::WheelUp),
-            Binding::key(PhysicalKey::Equal),
-        ],
+        vec![Binding::mouse(MouseInput::WheelUp)],
     );
     ctx.insert(
         (edit_mode, ActionId::ZoomOut),
-        vec![
-            Binding::mouse(MouseInput::WheelDown),
-            Binding::key(PhysicalKey::Minus),
-        ],
+        vec![Binding::mouse(MouseInput::WheelDown)],
     );
-    ctx.insert(
-        (edit_mode, ActionId::ZoomResetFit),
-        vec![
-            Binding::key(PhysicalKey::Digit0),
-            Binding::mouse(MouseInput::Click(MouseButton::Middle)),
-        ],
-    );
-    ctx.insert(
-        (edit_mode, ActionId::ZoomActual100),
-        vec![Binding::key(PhysicalKey::Digit1)],
-    );
-    ctx.insert(
-        (edit_mode, ActionId::CycleBackdrop),
-        vec![Binding::key(PhysicalKey::KeyB)],
-    );
-    ctx.insert(
-        (edit_mode, ActionId::ToggleFullscreen),
-        vec![
-            Binding::key(PhysicalKey::F11),
-            Binding::key_with(Modifiers::ALT, PhysicalKey::Enter),
-        ],
-    );
-    ctx.insert(
-        (edit_mode, ActionId::CopyImage),
-        vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyC)],
-    );
-    ctx.insert(
-        (edit_mode, ActionId::OpenSettings),
-        vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::Comma)],
-    );
-    for (action, bindings) in edit_ordinary_entries() {
-        ctx.insert((edit_mode, action), bindings);
-    }
 }
 
 fn build_contextual_defaults(
@@ -996,6 +957,25 @@ impl Keymap {
         self.set_bindings(scope, action, default_bindings);
     }
 
+    const fn is_edit_safe_action(action: ActionId) -> bool {
+        matches!(
+            action,
+            ActionId::ZoomIn
+                | ActionId::ZoomOut
+                | ActionId::ZoomResetFit
+                | ActionId::ZoomActual100
+                | ActionId::ZoomFitWidth
+                | ActionId::CycleBackdrop
+                | ActionId::ToggleFullscreen
+                | ActionId::CopyImage
+                | ActionId::OpenSettings
+                | ActionId::Undo
+                | ActionId::Redo
+                | ActionId::Save
+                | ActionId::SaveAs
+        )
+    }
+
     #[must_use]
     pub fn resolve(&self, mode: InputMode, binding: Binding) -> Option<ActionId> {
         if let Some((&(_, action), _)) = self
@@ -1007,6 +987,17 @@ impl Keymap {
         }
 
         if mode.is_exclusive_tool() {
+            if matches!(mode, InputMode::Crop | InputMode::Horizon)
+                && matches!(
+                    binding.trigger,
+                    InputTrigger::Key(_)
+                        | InputTrigger::Mouse(MouseInput::Click(MouseButton::Middle))
+                )
+            {
+                return self.ordinary.iter().find_map(|(&action, list)| {
+                    (Self::is_edit_safe_action(action) && list.contains(&binding)).then_some(action)
+                });
+            }
             return None;
         }
 
@@ -1169,6 +1160,14 @@ mod tests {
             assert_eq!(
                 keymap.resolve(mode, Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyC)),
                 Some(ActionId::CopyImage)
+            );
+            assert_eq!(
+                keymap.resolve(mode, Binding::key(PhysicalKey::NumpadAdd)),
+                Some(ActionId::ZoomIn)
+            );
+            assert_eq!(
+                keymap.resolve(mode, Binding::key(PhysicalKey::NumpadSubtract)),
+                Some(ActionId::ZoomOut)
             );
             assert_eq!(
                 keymap.resolve(mode, Binding::key(PhysicalKey::ArrowRight)),

@@ -372,6 +372,7 @@ pub struct ViewerConfig {
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub pdf_mode_switcher_style: PdfModeSwitcherStyle,
     pub pdf_cover_separate: bool,
+    pub pdf_highlight_current_page: bool,
     pub slideshow_interval_secs: u16,
     pub slideshow_loop: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
@@ -423,6 +424,7 @@ impl Default for ViewerConfig {
             pdf_view_mode: PdfViewMode::Single,
             pdf_mode_switcher_style: PdfModeSwitcherStyle::DropdownHover,
             pdf_cover_separate: true,
+            pdf_highlight_current_page: true,
             slideshow_interval_secs: DEFAULT_SLIDESHOW_INTERVAL_SECS,
             slideshow_loop: true,
             wheel_image: WheelAction::Zoom,
@@ -664,6 +666,7 @@ mod tests {
             PdfModeSwitcherStyle::DropdownHover
         );
         assert!(def.pdf_cover_separate);
+        assert!(def.pdf_highlight_current_page);
         assert!(def.taskbar_progress);
 
         let clamped = ViewerConfig {

@@ -553,6 +553,38 @@ fn view_crop_bar<'a>(
     edit_bar_shell(ui, at_top, content)
 }
 
+fn view_horizon_preview_note<'a>(ui: &UiTheme) -> Element<'a, Message> {
+    let bg = ui.palette.surface_sunken.to_iced();
+    let border_col = ui.palette.border.to_iced();
+    let radius = ui.tokens.radius.sm;
+    container(
+        row![
+            icon(
+                IconName::Info,
+                ui.tokens.scaled(14.0),
+                ui.palette.text_secondary.to_iced()
+            ),
+            text(t!("edit.horizon_preview_note").into_owned())
+                .size(ui.tokens.text.micro)
+                .color(ui.palette.text_secondary.to_iced()),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Top),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([6.0, 8.0]))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
 fn view_horizon_sidebar<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
@@ -571,7 +603,7 @@ fn view_horizon_sidebar<'a>(
     let hint_border = ui.palette.border.to_iced();
     let hint_radius = ui.tokens.radius.sm;
 
-    let body = column![
+    let mut body = column![
         row![
             section_label(ui, t!("edit.angle")),
             Space::new().width(Length::Fill),
@@ -631,6 +663,10 @@ fn view_horizon_sidebar<'a>(
         output_dims_block(ui, session.output_dimensions(orig_size), Some(orig_size)),
     ]
     .spacing(10);
+
+    if app.is_horizon_preview_downscaled() {
+        body = body.push(view_horizon_preview_note(ui));
+    }
 
     edit_sidebar_shell(
         app,
@@ -746,19 +782,19 @@ fn view_resize_axis_switcher<'a>(
     let track_border = ui.palette.border.to_iced();
     let radius = ui.tokens.radius.md;
 
-    let tab = |axis: ResizePresetAxis, label: String| -> Element<'a, Message> {
-        let selected = axis == active_axis;
-        let active_bg = ui.palette.surface_raised.to_iced();
-        let hover_bg = ui.palette.surface_hover.to_iced();
-        let fg = if selected {
-            ui.palette.text_primary.to_iced()
-        } else {
-            ui.palette.text_secondary.to_iced()
-        };
-        let tab_radius = ui.tokens.radius.sm;
-
-        button(
-            container(
+    let tab =
+        |axis: ResizePresetAxis, icon_name: IconName, label: String| -> Element<'a, Message> {
+            let selected = axis == active_axis;
+            let active_bg = ui.palette.surface_raised.to_iced();
+            let hover_bg = ui.palette.surface_hover.to_iced();
+            let fg = if selected {
+                ui.palette.text_primary.to_iced()
+            } else {
+                ui.palette.text_secondary.to_iced()
+            };
+            let tab_radius = ui.tokens.radius.sm;
+            let content = row![
+                icon(icon_name, ui.tokens.scaled(13.0), fg),
                 text(label)
                     .size(ui.tokens.text.caption)
                     .font(if selected {
@@ -767,44 +803,51 @@ fn view_resize_axis_switcher<'a>(
                         ui.tokens.fonts.regular
                     })
                     .color(fg),
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center);
+
+            button(
+                container(content)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center),
             )
-            .width(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center),
-        )
-        .width(Length::FillPortion(1))
-        .padding(Padding::from([4.0, 6.0]))
-        .on_press(Message::EditSetResizePresetAxis(axis))
-        .style(move |_, status| {
-            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if selected {
-                    active_bg
-                } else if hovered {
-                    hover_bg
-                } else {
-                    Color::TRANSPARENT
-                })),
-                text_color: fg,
-                border: Border {
-                    radius: tab_radius.into(),
-                    ..Border::default()
-                },
-                ..button::Style::default()
-            }
-        })
-        .into()
-    };
+            .width(Length::FillPortion(1))
+            .padding(Padding::from([4.0, 6.0]))
+            .on_press(Message::EditSetResizePresetAxis(axis))
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: Some(Background::Color(if selected {
+                        active_bg
+                    } else if hovered {
+                        hover_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    text_color: fg,
+                    border: Border {
+                        radius: tab_radius.into(),
+                        ..Border::default()
+                    },
+                    ..button::Style::default()
+                }
+            })
+            .into()
+        };
 
     container(
         row![
             tab(
                 ResizePresetAxis::Width,
-                format!("↔ {}", t!("edit.resize_by_width")),
+                IconName::ArrowsHorizontal,
+                t!("edit.resize_by_width").into_owned(),
             ),
             tab(
                 ResizePresetAxis::Height,
-                format!("↕ {}", t!("edit.resize_by_height")),
+                IconName::ArrowsVertical,
+                t!("edit.resize_by_height").into_owned(),
             ),
         ]
         .spacing(2)
@@ -956,30 +999,38 @@ fn view_resize_sidebar<'a>(
     )
 }
 
-fn view_resize_bar_presets<'a>(ui: &UiTheme, session: &ResizeSession) -> Element<'a, Message> {
-    let (axis_glyph, axis_tip, next_axis) = match session.preset_axis() {
+fn view_resize_bar_presets<'a>(
+    ui: &UiTheme,
+    session: &ResizeSession,
+    at_top: bool,
+) -> Element<'a, Message> {
+    let (axis_icon, axis_tip, next_axis) = match session.preset_axis() {
         ResizePresetAxis::Width => (
-            "↔",
+            IconName::ArrowsHorizontal,
             t!("edit.resize_by_width").into_owned(),
             ResizePresetAxis::Height,
         ),
         ResizePresetAxis::Height => (
-            "↕",
+            IconName::ArrowsVertical,
             t!("edit.resize_by_height").into_owned(),
             ResizePresetAxis::Width,
         ),
     };
+    let tip_pos = if at_top {
+        TooltipPosition::Bottom
+    } else {
+        TooltipPosition::Top
+    };
     let axis_btn = ui_tooltip(
         ui,
-        action_button(
+        icon_button(
             ui,
-            axis_glyph,
-            None,
+            axis_icon,
             ButtonTone::Secondary,
             Some(Message::EditSetResizePresetAxis(next_axis)),
         ),
         axis_tip,
-        TooltipPosition::Top,
+        tip_pos,
     );
     let quick = if session.units() == ResizeUnits::Millimeters {
         ResizePreset::BAR_QUICK_MM
@@ -1021,7 +1072,7 @@ fn view_resize_bar<'a>(
     let (eff_w, eff_h) = session.effective_dimensions();
     let changed = !session.is_unchanged();
 
-    let presets_row = view_resize_bar_presets(ui, session);
+    let presets_row = view_resize_bar_presets(ui, session, at_top);
 
     let size_group = row![
         text_field(
