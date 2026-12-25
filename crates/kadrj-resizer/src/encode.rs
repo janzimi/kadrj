@@ -15,7 +15,80 @@ use crate::jpeg_opt::encode_jpeg_rgb;
 use crate::settings::{MessageLocale, OutputFormat, ResizerSettings};
 
 pub const WEBP_MAX_DIMENSION: u32 = 16_383;
-const AVIF_ENCODE_SPEED: u8 = 6;
+const AVIF_ENCODE_SPEED: u8 = 8;
+
+fn encode_webp_bytes(
+    img: &DynamicImage,
+    quality: u8,
+    locale: MessageLocale,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if img.width() > WEBP_MAX_DIMENSION || img.height() > WEBP_MAX_DIMENSION {
+        return Err(locale
+            .pick(
+                "WebP не поддерживает изображения больше 16383 px по стороне",
+                "WebP does not support dimensions larger than 16383 px",
+            )
+            .into());
+    }
+    let webp_data = if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
+            .encode(f32::from(quality))
+    } else {
+        let rgb = img.to_rgb8();
+        webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height()).encode(f32::from(quality))
+    };
+    let bytes: &[u8] = &webp_data;
+    if bytes.is_empty() {
+        return Err(locale
+            .pick(
+                "Кодировщик WebP вернул пустой результат",
+                "WebP encoder returned empty data",
+            )
+            .into());
+    }
+    Ok(bytes.to_vec())
+}
+
+pub fn encode_image_to_vec(
+    img: &DynamicImage,
+    format: OutputFormat,
+    quality: u8,
+    locale: MessageLocale,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let clamped_q = quality.clamp(1, 100);
+    let has_alpha = img.color().has_alpha();
+    let mut out = Vec::new();
+
+    match format {
+        OutputFormat::Jpg => {
+            let flat = flatten_to_rgb_white(img);
+            encode_jpeg_rgb(&flat, &mut out, clamped_q)?;
+        }
+        OutputFormat::Png => {
+            let encoder = PngEncoder::new(&mut out);
+            if has_alpha {
+                img.to_rgba8().write_with_encoder(encoder)?;
+            } else {
+                img.to_rgb8().write_with_encoder(encoder)?;
+            }
+        }
+        OutputFormat::Webp => {
+            return encode_webp_bytes(img, clamped_q, locale);
+        }
+        OutputFormat::Avif => {
+            let encoder =
+                AvifEncoder::new_with_speed_quality(&mut out, AVIF_ENCODE_SPEED, clamped_q);
+            if has_alpha {
+                img.to_rgba8().write_with_encoder(encoder)?;
+            } else {
+                img.to_rgb8().write_with_encoder(encoder)?;
+            }
+        }
+    }
+
+    Ok(out)
+}
 
 pub fn encode_image_to_path(
     img: &DynamicImage,
@@ -47,33 +120,8 @@ pub fn encode_image_to_path(
             writer.flush()?;
         }
         OutputFormat::Webp => {
-            if img.width() > WEBP_MAX_DIMENSION || img.height() > WEBP_MAX_DIMENSION {
-                return Err(locale
-                    .pick(
-                        "WebP не поддерживает изображения больше 16383 px по стороне",
-                        "WebP does not support dimensions larger than 16383 px",
-                    )
-                    .into());
-            }
-            let webp_data = if has_alpha {
-                let rgba = img.to_rgba8();
-                webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
-                    .encode(f32::from(quality))
-            } else {
-                let rgb = img.to_rgb8();
-                webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height())
-                    .encode(f32::from(quality))
-            };
-            let bytes: &[u8] = &webp_data;
-            if bytes.is_empty() {
-                return Err(locale
-                    .pick(
-                        "Кодировщик WebP вернул пустой результат",
-                        "WebP encoder returned empty data",
-                    )
-                    .into());
-            }
-            fs::write(&fs_path, bytes)?;
+            let bytes = encode_webp_bytes(img, quality, locale)?;
+            fs::write(&fs_path, &bytes)?;
         }
         OutputFormat::Avif => {
             let file = File::create(&fs_path)?;
@@ -139,7 +187,7 @@ mod tests {
 
     use crate::settings::{MessageLocale, OutputFormat, ResizerSettings};
 
-    use super::{WEBP_MAX_DIMENSION, encode_image_to_path, save_image_atomic};
+    use super::{WEBP_MAX_DIMENSION, encode_image_to_path, encode_image_to_vec, save_image_atomic};
 
     static ENCODE_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -241,5 +289,27 @@ mod tests {
         assert!(written > 12);
         let bytes = fs::read(&avif_path).unwrap();
         assert_eq!(&bytes[4..8], b"ftyp");
+    }
+
+    #[test]
+    fn encode_image_to_vec_covers_all_formats_and_webp_limit() {
+        let solid = DynamicImage::ImageRgb8(RgbImage::from_pixel(16, 16, Rgb([40, 140, 220])));
+
+        let jpg = encode_image_to_vec(&solid, OutputFormat::Jpg, 85, MessageLocale::En).unwrap();
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+
+        let png = encode_image_to_vec(&solid, OutputFormat::Png, 100, MessageLocale::En).unwrap();
+        assert_eq!(&png[..4], &[0x89, b'P', b'N', b'G']);
+
+        let webp = encode_image_to_vec(&solid, OutputFormat::Webp, 80, MessageLocale::En).unwrap();
+        assert_eq!(&webp[..4], b"RIFF");
+
+        let avif = encode_image_to_vec(&solid, OutputFormat::Avif, 75, MessageLocale::En).unwrap();
+        assert_eq!(&avif[4..8], b"ftyp");
+
+        let huge = DynamicImage::ImageRgb8(RgbImage::new(WEBP_MAX_DIMENSION + 1, 1));
+        let err =
+            encode_image_to_vec(&huge, OutputFormat::Webp, 80, MessageLocale::En).unwrap_err();
+        assert!(err.to_string().contains("16383"));
     }
 }

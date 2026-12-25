@@ -4,6 +4,8 @@
 
 mod app;
 mod bottom_bar;
+mod compress_flow;
+mod compress_panel;
 mod edit_canvas;
 mod edit_flow;
 mod edit_panels;

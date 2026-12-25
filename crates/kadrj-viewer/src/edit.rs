@@ -1,5 +1,6 @@
 //! Headless image editing geometry and interactive sessions (`OrientedRect`, crop, horizon, resize).
 
+pub mod compress_session;
 pub mod crop_session;
 pub mod history;
 pub mod horizon_session;
@@ -9,6 +10,12 @@ pub mod save;
 use kadrj_resizer::crop::CropRect;
 use kadrj_resizer::transform::{ImageTransform, QuarterTurns};
 
+pub use compress_session::{
+    CompressSession, CompressSourceInfo, MAX_COMPRESS_SIDE, format_bytes_compact,
+    format_delta_label, format_delta_percent, format_quick_badge, output_format_label,
+    output_to_resizer_format, resize_mode_to_resizer_mode, resizer_config_to_settings,
+    resizer_format_to_output, resizer_mode_to_resize_mode,
+};
 pub use crop_session::{
     CropHandle, CropPreset, CropSession, CropUnits, DEFAULT_PRINT_DPI, MM_PER_INCH,
 };

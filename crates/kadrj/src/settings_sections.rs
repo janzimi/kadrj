@@ -9,9 +9,9 @@ use kadrj_platform::{
     EdgeNavIconStyle, EdgeNavMode, EditPanelPosition, FallbackSortField, FileNavBoundaryMode,
     FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KadrjConfig,
     KeymapPreset, LanguageMode, MAX_EDGE_NAV_SIZE_PX, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
-    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, SidebarDefaultTab,
-    SidebarDocAutoOpen, ThemePreference, UiShadowLevel, WheelAction, WindowBehaviorMode,
-    always_on_top_supported,
+    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, ResizerFormat,
+    ResizerResizeMode, SidebarDefaultTab, SidebarDocAutoOpen, ThemePreference, UiShadowLevel,
+    WheelAction, WindowBehaviorMode, always_on_top_supported,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, DropdownOption, IconName, SegmentedOption, Srgb,
@@ -29,7 +29,9 @@ use rust_i18n::t;
 use crate::app::{KadrjApp, Message};
 use crate::bottom_bar::tool_icon;
 use crate::overlays::tool_label;
-use crate::settings_view::{total_changed_count, view_page_header};
+use crate::settings_view::{
+    SettingsTab, changed_count_for_tab, total_changed_count, view_page_header,
+};
 
 const SCALE_PRESETS: &[u16] = &[80, 90, 95, 100, 105, 110, 115, 120, 125, 135, 150];
 const URL_GITHUB: &str = "https://github.com/janzimi/kadrj";
@@ -342,18 +344,28 @@ fn view_general_editing_group<'a>(
     settings_group(
         ui,
         Some(t!("settings.group_editing").into_owned()),
-        vec![setting_row_item(
-            ui,
-            Some(IconName::Trash),
-            t!("settings.backup_original"),
-            Some(t!("settings.backup_original_desc").into_owned()),
-            viewer.backup_original_to_trash != def.viewer.backup_original_to_trash,
-            toggle_switch(
+        vec![
+            setting_row_item(
                 ui,
-                viewer.backup_original_to_trash,
-                Some(Message::ToggleBackupOriginalToTrash),
+                Some(IconName::Trash),
+                t!("settings.backup_original"),
+                Some(t!("settings.backup_original_desc").into_owned()),
+                viewer.backup_original_to_trash != def.viewer.backup_original_to_trash,
+                toggle_switch(
+                    ui,
+                    viewer.backup_original_to_trash,
+                    Some(Message::ToggleBackupOriginalToTrash),
+                ),
             ),
-        )],
+            setting_row_item(
+                ui,
+                Some(IconName::Info),
+                t!("settings.show_hints"),
+                Some(t!("settings.show_hints_desc").into_owned()),
+                app.config.show_hints != def.show_hints,
+                toggle_switch(ui, app.config.show_hints, Some(Message::ToggleShowHints)),
+            ),
+        ],
     )
 }
 
@@ -1526,6 +1538,18 @@ fn view_sidebar_behavior_group<'a>(
     rows.extend([
         setting_row_item(
             ui,
+            Some(IconName::Crop),
+            t!("settings.sidebar_auto_open_on_edit"),
+            Some(t!("settings.sidebar_auto_open_on_edit_desc").into_owned()),
+            layout.sidebar_auto_open_on_edit != def.ui_layout.sidebar_auto_open_on_edit,
+            toggle_switch(
+                ui,
+                layout.sidebar_auto_open_on_edit,
+                Some(Message::ToggleSidebarAutoOpenOnEdit),
+            ),
+        ),
+        setting_row_item(
+            ui,
             None,
             t!("settings.sidebar_multipage_tab"),
             Some(t!("settings.sidebar_multipage_tab_desc").into_owned()),
@@ -1891,19 +1915,33 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
     let edit_panel_group = settings_group(
         ui,
         Some(t!("settings.group_edit_panel").into_owned()),
-        vec![setting_row_item(
-            ui,
-            Some(IconName::Crop),
-            t!("settings.edit_panel_position"),
-            Some(t!("settings.edit_panel_position_desc").into_owned()),
-            layout.edit_panel_position != def.ui_layout.edit_panel_position,
-            segmented_control(
+        vec![
+            setting_row_item(
                 ui,
-                &edit_pos_opts,
-                &layout.edit_panel_position,
-                Message::SetEditPanelPosition,
+                Some(IconName::Crop),
+                t!("settings.edit_panel_position"),
+                Some(t!("settings.edit_panel_position_desc").into_owned()),
+                layout.edit_panel_position != def.ui_layout.edit_panel_position,
+                segmented_control(
+                    ui,
+                    &edit_pos_opts,
+                    &layout.edit_panel_position,
+                    Message::SetEditPanelPosition,
+                ),
             ),
-        )],
+            setting_row_item(
+                ui,
+                Some(IconName::Refresh),
+                t!("settings.keep_edit_mode_on_switch"),
+                Some(t!("settings.keep_edit_mode_on_switch_desc").into_owned()),
+                layout.keep_edit_mode_on_file_switch != def.ui_layout.keep_edit_mode_on_file_switch,
+                toggle_switch(
+                    ui,
+                    layout.keep_edit_mode_on_file_switch,
+                    Some(Message::ToggleKeepEditModeOnFileSwitch),
+                ),
+            ),
+        ],
     );
 
     let rows: Vec<Element<'a, Message>> = ordered_tool_actions(layout)
@@ -1925,6 +1963,159 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
             .size(ui.tokens.text.caption)
             .color(ui.palette.text_muted.to_iced()),
         matrix_group,
+    ]
+    .spacing(ui.tokens.spacing.lg)
+    .width(Length::Fill)
+    .into()
+}
+
+fn view_compression_images_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let resizer = &app.config.resizer;
+    let fmt_opts = [
+        SegmentedOption::new(ResizerFormat::Jpg, "JPG"),
+        SegmentedOption::new(ResizerFormat::Png, "PNG"),
+        SegmentedOption::new(ResizerFormat::Webp, "WebP"),
+        SegmentedOption::new(ResizerFormat::Avif, "AVIF"),
+    ];
+    let mode_opts = [
+        SegmentedOption::new(ResizerResizeMode::Width, t!("compress.size_mode_width")),
+        SegmentedOption::new(ResizerResizeMode::MaxSide, t!("compress.size_mode_max")),
+    ];
+    let size_control = row![
+        text_field(
+            ui,
+            "1024",
+            &app.settings_resizer_width,
+            Length::Fixed(ui.tokens.scaled(88.0)),
+            ui.tokens.fonts.tabular,
+            Message::SetResizerTargetWidth,
+        ),
+        text(t!("edit.unit_px").into_owned())
+            .size(ui.tokens.text.caption)
+            .color(ui.palette.text_muted.to_iced()),
+    ]
+    .spacing(ui.tokens.spacing.xs)
+    .align_y(Vertical::Center);
+
+    let quality = resizer.quality;
+    let quality_control = row![
+        container(ui_slider(
+            ui,
+            1u8..=100u8,
+            quality,
+            1u8,
+            Message::SetResizerQuality,
+        ))
+        .width(Length::Fixed(ui.tokens.scaled(160.0))),
+        text(format!("{quality}%"))
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.tabular)
+            .color(ui.palette.text_secondary.to_iced())
+            .width(Length::Fixed(ui.tokens.scaled(42.0)))
+            .align_x(Horizontal::Right),
+    ]
+    .spacing(ui.tokens.spacing.sm)
+    .align_y(Vertical::Center);
+
+    settings_group(
+        ui,
+        Some(t!("settings.group_compress_images").into_owned()),
+        vec![
+            setting_row_item(
+                ui,
+                Some(IconName::Image),
+                t!("settings.compress_format"),
+                Some(t!("settings.compress_format_desc").into_owned()),
+                resizer.format != def.resizer.format,
+                segmented_control(ui, &fmt_opts, &resizer.format, Message::SetResizerFormat),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Resize),
+                t!("settings.compress_resize_mode"),
+                Some(t!("settings.compress_resize_mode_desc").into_owned()),
+                resizer.resize_mode != def.resizer.resize_mode,
+                segmented_control(
+                    ui,
+                    &mode_opts,
+                    &resizer.resize_mode,
+                    Message::SetResizerResizeMode,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                None,
+                t!("settings.compress_target_size"),
+                Some(t!("settings.compress_target_size_desc").into_owned()),
+                resizer.target_width != def.resizer.target_width,
+                size_control,
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Sliders),
+                t!("settings.compress_quality"),
+                Some(t!("settings.compress_quality_desc").into_owned()),
+                resizer.quality != def.resizer.quality,
+                quality_control,
+            ),
+            setting_row_item(
+                ui,
+                None,
+                t!("edit.resize_no_upscale"),
+                Some(t!("settings.compress_no_upscale_desc").into_owned()),
+                resizer.no_upscale != def.resizer.no_upscale,
+                toggle_switch(
+                    ui,
+                    resizer.no_upscale,
+                    Some(Message::ToggleResizerNoUpscale),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Save),
+                t!("compress.replace_original"),
+                Some(t!("settings.compress_replace_desc").into_owned()),
+                resizer.delete_originals != def.resizer.delete_originals,
+                toggle_switch(
+                    ui,
+                    resizer.delete_originals,
+                    Some(Message::ToggleResizerDeleteOriginals),
+                ),
+            ),
+        ],
+    )
+}
+
+#[must_use]
+pub fn view_compression_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let def = KadrjConfig::default();
+    let changed = changed_count_for_tab(&app.config, SettingsTab::Compression);
+    let reset_group = settings_group(
+        ui,
+        None,
+        vec![setting_row_item(
+            ui,
+            Some(IconName::Refresh),
+            t!("settings.compress_reset"),
+            Some(t!("settings.compress_reset_desc").into_owned()),
+            false,
+            action_button(
+                ui,
+                t!("settings.compress_reset_btn"),
+                Some(IconName::Refresh),
+                ButtonTone::Secondary,
+                (changed > 0).then_some(Message::ResetSettingsTab(SettingsTab::Compression)),
+            ),
+        )],
+    );
+    column![
+        view_page_header(app, ui),
+        view_compression_images_group(app, &def, ui),
+        reset_group,
     ]
     .spacing(ui.tokens.spacing.lg)
     .width(Length::Fill)

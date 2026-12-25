@@ -25,12 +25,11 @@ fn open_standard_image(file_path: &Path) -> Result<DynamicImage, Box<dyn Error>>
     Ok(img)
 }
 
-fn open_heic_image(
-    file_path: &Path,
+pub(crate) fn decode_heif_bytes(
+    bytes: &[u8],
     locale: MessageLocale,
 ) -> Result<DynamicImage, Box<dyn Error>> {
-    let bytes = fs::read(to_fs_path(file_path))?;
-    let ctx = HeifContext::read_from_bytes(&bytes)?;
+    let ctx = HeifContext::read_from_bytes(bytes)?;
     let handle = ctx.primary_image_handle()?;
 
     let has_alpha = handle.has_alpha_channel();
@@ -96,6 +95,14 @@ fn open_heic_image(
                     .into()
             })
     }
+}
+
+fn open_heic_image(
+    file_path: &Path,
+    locale: MessageLocale,
+) -> Result<DynamicImage, Box<dyn Error>> {
+    let bytes = fs::read(to_fs_path(file_path))?;
+    decode_heif_bytes(&bytes, locale)
 }
 
 #[must_use]

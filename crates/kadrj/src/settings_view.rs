@@ -16,8 +16,8 @@ use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message};
 use crate::settings_sections::{
-    view_about_section, view_actions_section, view_appearance_section, view_general_section,
-    view_input_section, view_sidebar_section, view_viewer_section,
+    view_about_section, view_actions_section, view_appearance_section, view_compression_section,
+    view_general_section, view_input_section, view_sidebar_section, view_viewer_section,
 };
 
 const SETTINGS_HEADER_HEIGHT: f32 = 44.0;
@@ -30,6 +30,7 @@ pub enum SettingsTab {
     Viewer,
     Sidebar,
     Actions,
+    Compression,
     Input,
     About,
 }
@@ -41,6 +42,7 @@ impl SettingsTab {
         Self::Viewer,
         Self::Sidebar,
         Self::Actions,
+        Self::Compression,
         Self::Input,
         Self::About,
     ];
@@ -53,6 +55,7 @@ impl SettingsTab {
             Self::Viewer => "nav.viewer",
             Self::Sidebar => "nav.sidebar",
             Self::Actions => "nav.actions",
+            Self::Compression => "nav.compression",
             Self::Input => "nav.input",
             Self::About => "nav.about",
         }
@@ -66,6 +69,7 @@ impl SettingsTab {
             Self::Viewer => IconName::Image,
             Self::Sidebar => IconName::SidebarLeft,
             Self::Actions => IconName::LayoutOrientation,
+            Self::Compression => IconName::Compress,
             Self::Input => IconName::Monitor,
             Self::About => IconName::Info,
         }
@@ -159,6 +163,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::General,
+        title_key: "settings.show_hints",
+        desc_key: Some("settings.show_hints_desc"),
+        keywords: "hints tips replace original toast ctrl z подсказки замена оригинал тост",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
         title_key: "settings.slideshow_interval",
         desc_key: Some("settings.slideshow_interval_desc"),
         keywords: "slideshow interval timer слайд-шоу интервал",
@@ -210,6 +220,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         title_key: "settings.edit_panel_position",
         desc_key: Some("settings.edit_panel_position_desc"),
         keywords: "edit panel position crop horizon resize sidebar right bottom top панель редактирования положение справа снизу сверху",
+    },
+    SearchEntry {
+        tab: SettingsTab::Actions,
+        title_key: "settings.keep_edit_mode_on_switch",
+        desc_key: Some("settings.keep_edit_mode_on_switch_desc"),
+        keywords: "keep edit mode switch photo crop compress сохранять режим редактирования переключение фото",
     },
     SearchEntry {
         tab: SettingsTab::Actions,
@@ -285,6 +301,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::Sidebar,
+        title_key: "settings.sidebar_auto_open_on_edit",
+        desc_key: Some("settings.sidebar_auto_open_on_edit_desc"),
+        keywords: "sidebar edit crop horizon compress auto open боковая панель редактирование автооткрытие",
+    },
+    SearchEntry {
+        tab: SettingsTab::Sidebar,
         title_key: "settings.sidebar_width",
         desc_key: Some("settings.sidebar_width_desc"),
         keywords: "sidebar width thumbnail size labels ширина размер миниатюры подписи",
@@ -300,6 +322,24 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         title_key: "settings.open_matrix",
         desc_key: Some("settings.open_matrix_desc"),
         keywords: "matrix right actions floating матрица действий",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
+        title_key: "settings.compress_format",
+        desc_key: Some("settings.compress_format_desc"),
+        keywords: "compress convert format jpg png webp avif сжатие конвертация формат",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
+        title_key: "settings.compress_target_size",
+        desc_key: Some("settings.compress_target_size_desc"),
+        keywords: "compress resize width max side px no upscale сжатие размер ширина сторона",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
+        title_key: "settings.compress_quality",
+        desc_key: Some("settings.compress_quality_desc"),
+        keywords: "compress quality replace delete original сжатие качество заменить оригинал",
     },
     SearchEntry {
         tab: SettingsTab::Input,
@@ -359,6 +399,7 @@ fn general_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.viewer.nav_boundary_pdf != def.viewer.nav_boundary_pdf)
         + usize::from(cfg.viewer.remember_file_state != def.viewer.remember_file_state)
         + usize::from(cfg.viewer.backup_original_to_trash != def.viewer.backup_original_to_trash)
+        + usize::from(cfg.show_hints != def.show_hints)
         + usize::from(cfg.viewer.slideshow_interval_secs != def.viewer.slideshow_interval_secs)
         + usize::from(cfg.viewer.slideshow_loop != def.viewer.slideshow_loop)
 }
@@ -402,6 +443,9 @@ fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
 fn sidebar_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
     usize::from(cfg.ui_layout.show_left_filmstrip != def.ui_layout.show_left_filmstrip)
         + usize::from(cfg.ui_layout.sidebar_doc_auto_open != def.ui_layout.sidebar_doc_auto_open)
+        + usize::from(
+            cfg.ui_layout.sidebar_auto_open_on_edit != def.ui_layout.sidebar_auto_open_on_edit,
+        )
         + usize::from(cfg.ui_layout.sidebar_width_px != def.ui_layout.sidebar_width_px)
         + usize::from(cfg.ui_layout.sidebar_thumb_size != def.ui_layout.sidebar_thumb_size)
         + usize::from(cfg.ui_layout.sidebar_show_labels != def.ui_layout.sidebar_show_labels)
@@ -412,6 +456,10 @@ fn sidebar_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
 
 fn actions_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
     usize::from(cfg.ui_layout.edit_panel_position != def.ui_layout.edit_panel_position)
+        + usize::from(
+            cfg.ui_layout.keep_edit_mode_on_file_switch
+                != def.ui_layout.keep_edit_mode_on_file_switch,
+        )
         + usize::from(
             cfg.ui_layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled,
         )
@@ -436,6 +484,15 @@ fn actions_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.ui_layout.action_order != def.ui_layout.action_order)
 }
 
+fn compression_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    usize::from(cfg.resizer.format != def.resizer.format)
+        + usize::from(cfg.resizer.target_width != def.resizer.target_width)
+        + usize::from(cfg.resizer.resize_mode != def.resizer.resize_mode)
+        + usize::from(cfg.resizer.no_upscale != def.resizer.no_upscale)
+        + usize::from(cfg.resizer.quality != def.resizer.quality)
+        + usize::from(cfg.resizer.delete_originals != def.resizer.delete_originals)
+}
+
 fn input_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
     usize::from(cfg.viewer.wheel_image != def.viewer.wheel_image)
         + usize::from(cfg.viewer.ctrl_wheel_image != def.viewer.ctrl_wheel_image)
@@ -454,6 +511,7 @@ pub fn changed_count_for_tab(cfg: &KadrjConfig, tab: SettingsTab) -> usize {
         SettingsTab::Viewer => viewer_changed_count(cfg, &def),
         SettingsTab::Sidebar => sidebar_changed_count(cfg, &def),
         SettingsTab::Actions => actions_changed_count(cfg, &def),
+        SettingsTab::Compression => compression_changed_count(cfg, &def),
         SettingsTab::Input => input_changed_count(cfg, &def),
         SettingsTab::About => 0,
     }
@@ -466,6 +524,7 @@ pub fn total_changed_count(cfg: &KadrjConfig) -> usize {
         + changed_count_for_tab(cfg, SettingsTab::Viewer)
         + changed_count_for_tab(cfg, SettingsTab::Sidebar)
         + changed_count_for_tab(cfg, SettingsTab::Actions)
+        + changed_count_for_tab(cfg, SettingsTab::Compression)
         + changed_count_for_tab(cfg, SettingsTab::Input)
 }
 
@@ -481,6 +540,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.viewer.reset_zoom_on_window_shrink = def.viewer.reset_zoom_on_window_shrink;
             cfg.viewer.remember_file_state = def.viewer.remember_file_state;
             cfg.viewer.backup_original_to_trash = def.viewer.backup_original_to_trash;
+            cfg.show_hints = def.show_hints;
             cfg.viewer.nav_boundary_images = def.viewer.nav_boundary_images;
             cfg.viewer.nav_boundary_tiff = def.viewer.nav_boundary_tiff;
             cfg.viewer.nav_boundary_pdf = def.viewer.nav_boundary_pdf;
@@ -526,6 +586,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.ui_layout.show_left_filmstrip = def.ui_layout.show_left_filmstrip;
             cfg.ui_layout.auto_open_multipage_sidebar = def.ui_layout.auto_open_multipage_sidebar;
             cfg.ui_layout.sidebar_doc_auto_open = def.ui_layout.sidebar_doc_auto_open;
+            cfg.ui_layout.sidebar_auto_open_on_edit = def.ui_layout.sidebar_auto_open_on_edit;
             cfg.ui_layout.sidebar_width_px = def.ui_layout.sidebar_width_px;
             cfg.ui_layout.sidebar_thumb_size = def.ui_layout.sidebar_thumb_size;
             cfg.ui_layout.sidebar_show_labels = def.ui_layout.sidebar_show_labels;
@@ -535,6 +596,8 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
         }
         SettingsTab::Actions => {
             cfg.ui_layout.edit_panel_position = def.ui_layout.edit_panel_position;
+            cfg.ui_layout.keep_edit_mode_on_file_switch =
+                def.ui_layout.keep_edit_mode_on_file_switch;
             cfg.ui_layout.floating_toolbar_enabled = def.ui_layout.floating_toolbar_enabled;
             cfg.ui_layout.floating_toolbar_orientation = def.ui_layout.floating_toolbar_orientation;
             cfg.ui_layout.floating_toolbar_position = def.ui_layout.floating_toolbar_position;
@@ -546,6 +609,14 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
                 def.ui_layout.floating_toolbar_autohide_secs;
             cfg.ui_layout.action_placements = def.ui_layout.action_placements;
             cfg.ui_layout.action_order = def.ui_layout.action_order;
+        }
+        SettingsTab::Compression => {
+            cfg.resizer.format = def.resizer.format;
+            cfg.resizer.target_width = def.resizer.target_width;
+            cfg.resizer.resize_mode = def.resizer.resize_mode;
+            cfg.resizer.no_upscale = def.resizer.no_upscale;
+            cfg.resizer.quality = def.resizer.quality;
+            cfg.resizer.delete_originals = def.resizer.delete_originals;
         }
         SettingsTab::Input => {
             cfg.viewer.wheel_image = def.viewer.wheel_image;
@@ -713,6 +784,7 @@ fn view_settings_sidebar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mes
         SettingsTab::Viewer,
         SettingsTab::Sidebar,
         SettingsTab::Actions,
+        SettingsTab::Compression,
         SettingsTab::Input,
     ] {
         nav = nav.push(nav_item(
@@ -896,6 +968,7 @@ pub fn view_settings_overlay<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a,
             SettingsTab::Viewer => view_viewer_section(app, ui),
             SettingsTab::Sidebar => view_sidebar_section(app, ui),
             SettingsTab::Actions => view_actions_section(app, ui),
+            SettingsTab::Compression => view_compression_section(app, ui),
             SettingsTab::Input => view_input_section(app, ui),
             SettingsTab::About => view_about_section(app, ui),
         }
@@ -953,10 +1026,14 @@ mod tests {
         cfg.language = LanguageMode::En;
         cfg.viewer.loop_folder = true;
         cfg.theme = ThemePreference::Light;
+        cfg.resizer.quality = 80;
 
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 2);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 1);
 
+        reset_tab_defaults(&mut cfg, SettingsTab::Compression);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 0);
         reset_tab_defaults(&mut cfg, SettingsTab::General);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 0);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);

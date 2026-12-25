@@ -66,6 +66,7 @@ const SVG_UNDO: &[u8] = include_bytes!("../assets/icons/undo.svg");
 const SVG_REDO: &[u8] = include_bytes!("../assets/icons/redo.svg");
 const SVG_ARROWS_HORIZONTAL: &[u8] = include_bytes!("../assets/icons/arrows-horizontal.svg");
 const SVG_ARROWS_VERTICAL: &[u8] = include_bytes!("../assets/icons/arrows-vertical.svg");
+const SVG_COMPRESS: &[u8] = include_bytes!("../assets/icons/compress.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -130,6 +131,7 @@ pub enum IconName {
     Redo,
     ArrowsHorizontal,
     ArrowsVertical,
+    Compress,
 }
 
 impl IconName {
@@ -194,6 +196,7 @@ impl IconName {
         Self::Redo,
         Self::ArrowsHorizontal,
         Self::ArrowsVertical,
+        Self::Compress,
     ];
 
     #[must_use]
@@ -259,6 +262,7 @@ impl IconName {
             Self::Redo => SVG_REDO,
             Self::ArrowsHorizontal => SVG_ARROWS_HORIZONTAL,
             Self::ArrowsVertical => SVG_ARROWS_VERTICAL,
+            Self::Compress => SVG_COMPRESS,
         }
     }
 

@@ -428,6 +428,52 @@ impl CropSession {
         self.drag_origin = None;
     }
 
+    pub fn resize_frame(&mut self, new_size: (u32, u32)) {
+        let safe = (new_size.0.max(1), new_size.1.max(1));
+        if safe == self.frame_size {
+            return;
+        }
+        let was_full = self.is_full_frame();
+        let old = self.frame_size;
+        self.frame_size = safe;
+        self.drag_origin = None;
+
+        if was_full {
+            if let Some(ratio) = self.preset.aspect_ratio(safe) {
+                let (width, height) = fit_aspect_within(safe, ratio);
+                self.rect = OrientedRect::new(0, 0, safe.0, safe.1);
+                self.set_dimensions_px(width, height);
+            } else {
+                self.rect = OrientedRect::new(0, 0, safe.0, safe.1);
+            }
+            return;
+        }
+
+        let factor_horiz = f64::from(safe.0) / f64::from(old.0.max(1));
+        let factor_vert = f64::from(safe.1) / f64::from(old.1.max(1));
+        let raw_w = (f64::from(self.rect.width) * factor_horiz).max(1.0);
+        let raw_h = (f64::from(self.rect.height) * factor_vert).max(1.0);
+        let (width, height) = if let Some(ratio) = self.preset.aspect_ratio(safe) {
+            clamp_with_aspect((raw_w, raw_h), safe, ratio, true)
+        } else {
+            (
+                (raw_w.round() as u32).clamp(1, safe.0),
+                (raw_h.round() as u32).clamp(1, safe.1),
+            )
+        };
+        let center_horiz =
+            (f64::from(self.rect.x) + f64::from(self.rect.width) * 0.5) * factor_horiz;
+        let center_vert =
+            (f64::from(self.rect.y) + f64::from(self.rect.height) * 0.5) * factor_vert;
+        let left = (center_horiz - f64::from(width) * 0.5)
+            .round()
+            .clamp(0.0, f64::from(safe.0 - width)) as u32;
+        let top = (center_vert - f64::from(height) * 0.5)
+            .round()
+            .clamp(0.0, f64::from(safe.1 - height)) as u32;
+        self.rect = OrientedRect::new(left, top, width, height);
+    }
+
     pub const fn reset(&mut self) {
         self.preset = CropPreset::Free;
         self.drag_origin = None;
@@ -533,5 +579,22 @@ mod tests {
         assert_eq!(pano.rect(), before);
         pano.set_width_mm(1e9);
         assert_eq!((pano.rect().width, pano.rect().height), (10, 10));
+    }
+
+    #[test]
+    fn resize_frame_preserves_full_frame_or_scaled_crop_within_new_bounds() {
+        let mut full = CropSession::new(1000, 800);
+        full.resize_frame((800, 640));
+        assert!(full.is_full_frame());
+        assert_eq!(full.rect(), OrientedRect::new(0, 0, 800, 640));
+
+        let mut square = CropSession::new(1000, 800);
+        square.set_preset(CropPreset::Ratio1x1);
+        square.set_width_px(400);
+        square.resize_frame((500, 400));
+        assert_eq!(square.frame_size(), (500, 400));
+        assert_eq!((square.rect().width, square.rect().height), (200, 200));
+        assert!(square.rect().x + square.rect().width <= 500);
+        assert!(square.rect().y + square.rect().height <= 400);
     }
 }

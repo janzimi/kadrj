@@ -470,6 +470,7 @@ pub struct UiLayoutConfig {
     pub auto_open_multipage_sidebar: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub sidebar_doc_auto_open: SidebarDocAutoOpen,
+    pub sidebar_auto_open_on_edit: bool,
     pub sidebar_width_px: u16,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub sidebar_thumb_size: FilmstripThumbSize,
@@ -499,6 +500,7 @@ pub struct UiLayoutConfig {
     pub floating_toolbar_autohide_secs: u16,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub edit_panel_position: EditPanelPosition,
+    pub keep_edit_mode_on_file_switch: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum_map")]
     pub action_placements: BTreeMap<String, ActionPlacement>,
     pub action_order: Vec<String>,
@@ -512,6 +514,7 @@ impl Default for UiLayoutConfig {
             show_left_filmstrip: false,
             auto_open_multipage_sidebar: true,
             sidebar_doc_auto_open: SidebarDocAutoOpen::MultipageOnly,
+            sidebar_auto_open_on_edit: true,
             sidebar_width_px: DEFAULT_SIDEBAR_WIDTH_PX,
             sidebar_thumb_size: FilmstripThumbSize::Standard,
             sidebar_show_labels: true,
@@ -534,6 +537,7 @@ impl Default for UiLayoutConfig {
             floating_toolbar_show_settings: false,
             floating_toolbar_autohide_secs: 0,
             edit_panel_position: EditPanelPosition::Right,
+            keep_edit_mode_on_file_switch: true,
             action_placements: BTreeMap::new(),
             action_order: Vec::new(),
             other: BTreeMap::new(),
@@ -807,6 +811,8 @@ mod tests {
             UiLayoutConfig::default().edit_panel_position,
             EditPanelPosition::Right
         );
+        assert!(UiLayoutConfig::default().sidebar_auto_open_on_edit);
+        assert!(UiLayoutConfig::default().keep_edit_mode_on_file_switch);
         let top_cfg: UiLayoutConfig =
             serde_json::from_str(r#"{"edit_panel_position": "TOP"}"#).unwrap();
         assert_eq!(top_cfg.edit_panel_position, EditPanelPosition::Top);

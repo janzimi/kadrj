@@ -5,8 +5,8 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Row, Space, button, column, container, mouse_area, row, stack, text};
 use iced::{Background, Border, Color, Element, Length, Padding};
 use kadrj_platform::{
-    ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle, PdfModeSwitcherStyle,
-    PdfViewMode,
+    ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle, EditPanelPosition,
+    PdfModeSwitcherStyle, PdfViewMode,
 };
 use kadrj_ui::{
     ButtonTone, IconName, TooltipPosition, UiTheme, action_button, hairline_h, icon,
@@ -42,8 +42,7 @@ pub const fn tool_icon(tool: ToolActionId) -> IconName {
         ToolActionId::FlipHorizontal => IconName::FlipHorizontal,
         ToolActionId::FlipVertical => IconName::FlipVertical,
         ToolActionId::CropAndHorizon => IconName::Crop,
-        ToolActionId::ExactResize => IconName::Resize,
-        ToolActionId::CompressResize => IconName::Sliders,
+        ToolActionId::CompressResize => IconName::Compress,
         ToolActionId::BatchMode => IconName::FolderOpen,
         ToolActionId::ContactSheet => IconName::Printer,
         ToolActionId::PdfTextOcr => IconName::FilePdf,
@@ -762,7 +761,10 @@ pub fn view_bottom_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
     let surface_bg = ui.palette.surface.to_iced();
     let strong_border = ui.palette.border_strong.to_iced();
 
-    if app.config.ui_layout.bottom_bar_style == BottomBarStyle::Capsule && !app.edit_ui_mode {
+    let force_docked = app.edit_ui_mode
+        || ((app.is_editing_tool_active() || app.is_compress_panel_open())
+            && app.config.ui_layout.edit_panel_position == EditPanelPosition::Bottom);
+    if app.config.ui_layout.bottom_bar_style == BottomBarStyle::Capsule && !force_docked {
         let capsule_bg = ui.palette.overlay_surface.to_iced();
         let bar_shadow = ui_panel_shadow(
             ui,

@@ -14,7 +14,6 @@ pub enum ToolActionId {
     FlipHorizontal,
     FlipVertical,
     CropAndHorizon,
-    ExactResize,
     CompressResize,
     BatchMode,
     ContactSheet,
@@ -31,7 +30,6 @@ impl ToolActionId {
         Self::FlipHorizontal,
         Self::FlipVertical,
         Self::CropAndHorizon,
-        Self::ExactResize,
         Self::CompressResize,
         Self::BatchMode,
         Self::ContactSheet,
@@ -49,7 +47,6 @@ impl ToolActionId {
             Self::FlipHorizontal => "flip_h",
             Self::FlipVertical => "flip_v",
             Self::CropAndHorizon => "crop",
-            Self::ExactResize => "resize",
             Self::CompressResize => "compress",
             Self::BatchMode => "batch",
             Self::ContactSheet => "contact_sheet",
@@ -60,10 +57,14 @@ impl ToolActionId {
 
     #[must_use]
     pub fn parse_id(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("resize") {
+            return Some(Self::CompressResize);
+        }
         Self::ALL
             .iter()
             .copied()
-            .find(|item| item.id().eq_ignore_ascii_case(raw.trim()))
+            .find(|item| item.id().eq_ignore_ascii_case(trimmed))
     }
 
     #[must_use]
@@ -75,13 +76,11 @@ impl ToolActionId {
             | Self::FlipHorizontal
             | Self::FlipVertical
             | Self::CropAndHorizon
-            | Self::ExactResize => ActionPlacement::Floating,
-            // Future v0.3+ tools stay hidden by default until explicitly enabled in settings.
-            Self::CompressResize
-            | Self::BatchMode
-            | Self::ContactSheet
-            | Self::PdfTextOcr
-            | Self::PdfStampSign => ActionPlacement::Hidden,
+            | Self::CompressResize => ActionPlacement::Floating,
+            // Future v0.4+ tools stay hidden by default until explicitly enabled in settings.
+            Self::BatchMode | Self::ContactSheet | Self::PdfTextOcr | Self::PdfStampSign => {
+                ActionPlacement::Hidden
+            }
         }
     }
 
@@ -95,8 +94,7 @@ impl ToolActionId {
             | Self::FlipHorizontal
             | Self::FlipVertical
             | Self::CropAndHorizon
-            | Self::ExactResize => None,
-            Self::CompressResize => Some("v0.3"),
+            | Self::CompressResize => None,
             Self::BatchMode => Some("v0.4"),
             Self::ContactSheet => Some("v0.5"),
             Self::PdfTextOcr => Some("v0.6"),
@@ -158,6 +156,11 @@ impl QatActionId {
 pub fn configured_action_placement(cfg: &UiLayoutConfig, action: ToolActionId) -> ActionPlacement {
     cfg.action_placements
         .get(action.id())
+        .or_else(|| {
+            (action == ToolActionId::CompressResize)
+                .then(|| cfg.action_placements.get("resize"))
+                .flatten()
+        })
         .copied()
         .unwrap_or_else(|| action.default_placement())
 }
@@ -258,6 +261,9 @@ pub fn set_action_placement(
     action: ToolActionId,
     placement: ActionPlacement,
 ) {
+    if action == ToolActionId::CompressResize {
+        cfg.action_placements.remove("resize");
+    }
     if placement == action.default_placement() {
         cfg.action_placements.remove(action.id());
     } else {
@@ -445,11 +451,11 @@ mod tests {
                 ToolActionId::FlipHorizontal,
                 ToolActionId::FlipVertical,
                 ToolActionId::CropAndHorizon,
-                ToolActionId::ExactResize,
+                ToolActionId::CompressResize,
             ]
         );
         assert_eq!(
-            effective_action_placement(&cfg, ToolActionId::CompressResize),
+            effective_action_placement(&cfg, ToolActionId::BatchMode),
             ActionPlacement::Hidden
         );
 
@@ -462,7 +468,7 @@ mod tests {
                 ToolActionId::FlipHorizontal,
                 ToolActionId::FlipVertical,
                 ToolActionId::CropAndHorizon,
-                ToolActionId::ExactResize,
+                ToolActionId::CompressResize,
             ]
         );
 
@@ -487,22 +493,44 @@ mod tests {
             ToolActionId::FlipHorizontal
         );
 
-        set_action_placement(
-            &mut cfg,
-            ToolActionId::CompressResize,
-            ActionPlacement::More,
-        );
+        set_action_placement(&mut cfg, ToolActionId::BatchMode, ActionPlacement::More);
         assert_eq!(
-            effective_action_placement(&cfg, ToolActionId::CompressResize),
+            effective_action_placement(&cfg, ToolActionId::BatchMode),
             ActionPlacement::More
         );
 
         reset_action_matrix(&mut cfg);
         assert_eq!(ordered_tool_actions(&cfg), ToolActionId::ALL);
         assert_eq!(
-            effective_action_placement(&cfg, ToolActionId::CompressResize),
+            effective_action_placement(&cfg, ToolActionId::BatchMode),
             ActionPlacement::Hidden
         );
+        assert_eq!(
+            effective_action_placement(&cfg, ToolActionId::CompressResize),
+            ActionPlacement::Floating
+        );
+    }
+
+    #[test]
+    fn legacy_resize_key_maps_to_unified_compress_resize_without_duplicates() {
+        let mut cfg = UiLayoutConfig::default();
+        cfg.action_placements
+            .insert("resize".to_string(), ActionPlacement::Right);
+        cfg.action_order = vec!["resize".to_string(), "compress".to_string()];
+
+        assert_eq!(
+            effective_action_placement(&cfg, ToolActionId::CompressResize),
+            ActionPlacement::Right
+        );
+        let ordered = ordered_tool_actions(&cfg);
+        assert_eq!(ordered[0], ToolActionId::CompressResize);
+        assert_eq!(ordered.len(), ToolActionId::ALL.len());
+        set_action_placement(
+            &mut cfg,
+            ToolActionId::CompressResize,
+            ActionPlacement::Floating,
+        );
+        assert!(!cfg.action_placements.contains_key("resize"));
     }
 
     #[test]

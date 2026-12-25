@@ -21,11 +21,15 @@ pub use decode::{
     decode_image_path, probe_dimensions, read_properties,
 };
 pub use edit::{
-    CropHandle, CropPreset, CropSession, CropUnits, DEFAULT_EDIT_JPEG_QUALITY, DEFAULT_PRINT_DPI,
-    EditHistory, EditOp, HistoryEntry, HorizonSession, MAX_RESIZE_DIM, MM_PER_INCH, OrientedRect,
-    ResizePreset, ResizePresetAxis, ResizeSession, ResizeUnits, SaveAsReason, SaveError,
-    SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, angle_from_horizon_line, apply_edit_ops,
-    apply_edit_ops_rgba, compose_transform_op, overwrite_policy, rgba_frame_to_dynamic,
+    CompressSession, CompressSourceInfo, CropHandle, CropPreset, CropSession, CropUnits,
+    DEFAULT_EDIT_JPEG_QUALITY, DEFAULT_PRINT_DPI, EditHistory, EditOp, HistoryEntry,
+    HorizonSession, MAX_COMPRESS_SIDE, MAX_RESIZE_DIM, MM_PER_INCH, OrientedRect, ResizePreset,
+    ResizePresetAxis, ResizeSession, ResizeUnits, SaveAsReason, SaveError, SaveFormat,
+    SaveImageOptions, SaveOutcome, SavePolicy, angle_from_horizon_line, apply_edit_ops,
+    apply_edit_ops_rgba, compose_transform_op, format_bytes_compact, format_delta_label,
+    format_delta_percent, format_quick_badge, output_format_label, output_to_resizer_format,
+    overwrite_policy, resize_mode_to_resizer_mode, resizer_config_to_settings,
+    resizer_format_to_output, resizer_mode_to_resize_mode, rgba_frame_to_dynamic,
     save_edited_image, save_rgba_frame, suggest_save_as_filename, transformed_dimensions,
     with_file_save_lock,
 };

@@ -41,6 +41,43 @@ struct ThumbQueueState {
     shutdown: bool,
 }
 
+impl ThumbQueueState {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            in_flight: false,
+            queue: VecDeque::new(),
+            seen: HashSet::new(),
+            ready: VecDeque::new(),
+            tiff_generation: 0,
+            tiff_in_flight: false,
+            tiff_doc: None,
+            tiff_queue: VecDeque::new(),
+            tiff_ready: VecDeque::new(),
+            prefer_tiff_next: false,
+            shutdown: false,
+        }
+    }
+
+    fn enqueue_paths(&mut self, paths: &[PathBuf]) -> bool {
+        let mut added = false;
+        for path in paths {
+            if self.seen.insert(path.clone()) {
+                self.queue.push_back(path.clone());
+                added = true;
+            }
+        }
+        added
+    }
+
+    fn refresh_path(&mut self, path: &Path) {
+        let target = path.to_path_buf();
+        self.seen.insert(target.clone());
+        self.queue.retain(|queued| queued != &target);
+        self.queue.push_front(target);
+    }
+}
+
 struct Shared {
     state: Mutex<ThumbQueueState>,
     wake: Condvar,
@@ -217,20 +254,7 @@ impl FileThumbWorker {
     #[must_use]
     pub fn spawn() -> Self {
         let shared = Arc::new(Shared {
-            state: Mutex::new(ThumbQueueState {
-                generation: 0,
-                in_flight: false,
-                queue: VecDeque::new(),
-                seen: HashSet::new(),
-                ready: VecDeque::new(),
-                tiff_generation: 0,
-                tiff_in_flight: false,
-                tiff_doc: None,
-                tiff_queue: VecDeque::new(),
-                tiff_ready: VecDeque::new(),
-                prefer_tiff_next: false,
-                shutdown: false,
-            }),
+            state: Mutex::new(ThumbQueueState::new()),
             wake: Condvar::new(),
         });
 
@@ -253,16 +277,15 @@ impl FileThumbWorker {
 
     pub fn enqueue(&self, paths: &[PathBuf]) {
         let mut guard = self.shared.lock();
-        let mut added = false;
-        for path in paths {
-            if guard.seen.insert(path.clone()) {
-                guard.queue.push_back(path.clone());
-                added = true;
-            }
-        }
-        if added {
+        if guard.enqueue_paths(paths) {
             self.shared.wake.notify_one();
         }
+    }
+
+    pub fn refresh(&self, path: &Path) {
+        let mut guard = self.shared.lock();
+        guard.refresh_path(path);
+        self.shared.wake.notify_one();
     }
 
     pub fn reset_tiff_pages(&self) {
@@ -331,5 +354,29 @@ impl Drop for FileThumbWorker {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::ThumbQueueState;
+
+    #[test]
+    fn refresh_requeues_seen_path_at_front_without_duplicates() {
+        let mut state = ThumbQueueState::new();
+        let first = PathBuf::from("nonexistent_a.png");
+        let second = PathBuf::from("nonexistent_b.png");
+
+        assert!(state.enqueue_paths(&[second.clone(), first.clone()]));
+        assert!(!state.enqueue_paths(std::slice::from_ref(&first)));
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue.front(), Some(&second));
+
+        state.refresh_path(&first);
+        assert_eq!(state.queue.front(), Some(&first));
+        assert_eq!(state.queue.len(), 2);
+        assert_eq!(state.queue.iter().filter(|p| *p == &first).count(), 1);
     }
 }

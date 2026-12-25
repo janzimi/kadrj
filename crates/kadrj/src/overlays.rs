@@ -107,7 +107,6 @@ pub(crate) const fn is_tool_supported_for_media(
         | ToolActionId::FlipHorizontal
         | ToolActionId::FlipVertical
         | ToolActionId::CropAndHorizon
-        | ToolActionId::ExactResize
         | ToolActionId::CompressResize => matches!(media, ActiveMediaClass::Image { .. }),
         ToolActionId::PdfTextOcr | ToolActionId::PdfStampSign => {
             matches!(media, ActiveMediaClass::Pdf)
@@ -139,7 +138,6 @@ pub(crate) fn tool_label(tool: ToolActionId) -> String {
         ToolActionId::FlipHorizontal => "action.flip_h",
         ToolActionId::FlipVertical => "action.flip_v",
         ToolActionId::CropAndHorizon => "action.crop",
-        ToolActionId::ExactResize => "action.resize",
         ToolActionId::CompressResize => "action.compress",
         ToolActionId::BatchMode => "action.batch",
         ToolActionId::ContactSheet => "action.contact_sheet",
@@ -1813,7 +1811,7 @@ mod tests {
             ActiveMediaClass::Pdf
         ));
         assert!(!is_tool_supported_for_media(
-            ToolActionId::ExactResize,
+            ToolActionId::CompressResize,
             ActiveMediaClass::Empty
         ));
 

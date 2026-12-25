@@ -408,10 +408,15 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         let local = local_cursor_from_window(cursor, bounds)?;
         if let Some(start) = state.crop_drag_start {
             state.last_cursor = Some(local);
-            if let CanvasContent::Image { fit, .. } = self.content {
-                let scale = (fit.scale as f32).max(1e-4);
-                let dx = ((local.x - start.x) / scale).round() as i32;
-                let dy = ((local.y - start.y) / scale).round() as i32;
+            if let CanvasContent::Image { fit, .. } = self.content
+                && let Some(EditOverlay::Crop { frame_size, .. }) = self.edit_overlay
+            {
+                let scale_horiz =
+                    ((fit.display_width as f32) / (frame_size.0.max(1) as f32)).max(1e-4);
+                let scale_vert =
+                    ((fit.display_height as f32) / (frame_size.1.max(1) as f32)).max(1e-4);
+                let dx = ((local.x - start.x) / scale_horiz).round() as i32;
+                let dy = ((local.y - start.y) / scale_vert).round() as i32;
                 return Some(
                     Action::publish((self.on_event)(CanvasEvent::CropDragUpdate { dx, dy }))
                         .and_capture(),
