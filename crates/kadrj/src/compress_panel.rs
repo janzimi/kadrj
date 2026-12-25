@@ -27,8 +27,8 @@ use crate::compress_flow::{CompressPanelState, resizer_locale};
 use crate::overlays::{PanelShadowKind, ui_panel_shadow};
 
 const COMPRESS_SIDEBAR_WIDTH: f32 = 274.0;
-const COMPRESS_BAR_STACK_ACTIONS_WIDTH: f32 = 1220.0;
-const COMPRESS_BAR_STACK_SIZE_WIDTH: f32 = 940.0;
+const COMPRESS_BAR_INFO_WIDTH: f32 = 236.0;
+const COMPRESS_BAR_STACK_WIDTH: f32 = 1080.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SizePresetChoice {
@@ -1146,7 +1146,7 @@ fn view_bar_size_group<'a>(
             ui,
             preset_opts,
             Some(&selected_preset),
-            Length::Fixed(ui.tokens.scaled(136.0)),
+            Length::Fixed(ui.tokens.scaled(124.0)),
             size_preset_message,
         ),
     ]
@@ -1274,30 +1274,28 @@ fn view_bar_estimate_group<'a>(
 ) -> Element<'a, Message> {
     let bg = ui.palette.surface_sunken.to_iced();
     let border_col = ui.palette.border.to_iced();
-    let radius = ui.tokens.radius.sm;
+    let radius = ui.tokens.radius.md;
     let out_dims = panel.session.output_dimensions();
     let dims_changed = panel.session.source_size() != out_dims;
     let (est_label, delta_pct, is_error) = estimate_summary_text(panel, locale);
     let est_color = estimate_value_color(ui, delta_pct, is_error, panel.user_interacted);
+    let status_text = if panel.user_interacted || panel.estimating || is_error {
+        est_label
+    } else {
+        t!("compress.default_badge").into_owned()
+    };
 
-    let content = row![
+    let top_row = row![
         text(format!("{} × {} px", out_dims.0, out_dims.1))
             .size(ui.tokens.text.caption)
             .font(ui.tokens.fonts.tabular)
+            .wrapping(text::Wrapping::None)
             .color(if dims_changed {
                 ui.palette.accent_fg.to_iced()
             } else {
-                ui.palette.text_secondary.to_iced()
+                ui.palette.text_primary.to_iced()
             }),
-        toolbar_separator(ui, ui.tokens.scaled(16.0)),
-        text(est_label)
-            .size(ui.tokens.text.caption)
-            .font(if !is_error && panel.user_interacted {
-                ui.tokens.fonts.semibold
-            } else {
-                ui.tokens.fonts.regular
-            })
-            .color(est_color),
+        Space::new().width(Length::Fill),
         compare_toggle_button(
             ui,
             panel.compare_original,
@@ -1308,8 +1306,37 @@ fn view_bar_estimate_group<'a>(
     .spacing(6)
     .align_y(Vertical::Center);
 
-    container(content)
-        .padding(Padding::from([3.0, 8.0]))
+    let est_widget = text(status_text)
+        .size(ui.tokens.text.caption)
+        .font(if panel.user_interacted && !is_error {
+            ui.tokens.fonts.semibold
+        } else {
+            ui.tokens.fonts.regular
+        })
+        .wrapping(text::Wrapping::None)
+        .color(est_color);
+
+    let bottom_row: Element<'a, Message> = if let Some(orig_bytes) = panel.session.original_bytes()
+    {
+        row![
+            text(format_bytes_compact(orig_bytes, locale))
+                .size(ui.tokens.text.caption)
+                .font(ui.tokens.fonts.tabular)
+                .wrapping(text::Wrapping::None)
+                .color(ui.palette.text_muted.to_iced()),
+            Space::new().width(Length::Fill),
+            est_widget,
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center)
+        .into()
+    } else {
+        est_widget.into()
+    };
+
+    container(column![top_row, hairline_h(ui), bottom_row].spacing(6))
+        .width(Length::Fixed(ui.tokens.scaled(COMPRESS_BAR_INFO_WIDTH)))
+        .padding(Padding::from([7.0, 10.0]))
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {
@@ -1413,35 +1440,32 @@ fn view_compress_bar<'a>(
     } else {
         TooltipPosition::Top
     };
-    let compact_size = app.window_size.width < ui.tokens.scaled(COMPRESS_BAR_STACK_SIZE_WIDTH);
-    let stack_actions = app.window_size.width < ui.tokens.scaled(COMPRESS_BAR_STACK_ACTIONS_WIDTH);
-    let size_card = bar_group_card(ui, view_bar_size_group(ui, panel, at_top, compact_size));
+    let compact = app.window_size.width < ui.tokens.scaled(COMPRESS_BAR_STACK_WIDTH);
+    let size_card = bar_group_card(ui, view_bar_size_group(ui, panel, at_top, compact));
     let compress_card = bar_group_card(ui, view_bar_compress_group(ui, panel));
     let info_card = view_bar_estimate_group(ui, panel, locale);
     let actions = view_compress_bar_actions(app, ui, panel, tip_pos);
 
-    let content: Element<'a, Message> = if stack_actions {
-        column![
-            size_card,
-            row![compress_card, info_card]
-                .spacing(6)
-                .align_y(Vertical::Center),
-            actions,
-        ]
-        .spacing(6)
-        .align_x(Horizontal::Center)
-        .into()
+    let controls_col: Element<'a, Message> = if compact {
+        column![size_card, compress_card, actions]
+            .spacing(6)
+            .align_x(Horizontal::Left)
+            .into()
     } else {
         column![
             size_card,
-            row![compress_card, info_card, actions]
+            row![compress_card, actions]
                 .spacing(6)
                 .align_y(Vertical::Center),
         ]
         .spacing(6)
-        .align_x(Horizontal::Center)
+        .align_x(Horizontal::Left)
         .into()
     };
+    let content: Element<'a, Message> = row![info_card, controls_col]
+        .spacing(8)
+        .align_y(Vertical::Center)
+        .into();
 
     let surface_bg = ui.palette.surface.to_iced();
     let shell = container(content)

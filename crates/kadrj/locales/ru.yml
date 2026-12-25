@@ -560,7 +560,7 @@ compress.explorer_saved: "Параметры для меню Проводник�
 compress.pin_dolphin: "Зафиксировать для меню Dolphin"
 compress.pin_dolphin_tip: "Сохранить формат, ширину, качество и «Не увеличивать» как дефолт для контекстного меню Dolphin"
 compress.dolphin_saved: "Параметры для меню Dolphin сохранены"
-compress.preset_original: "Исходный (100%)"
+compress.preset_original: "100%"
 compress.preset_custom: "Свой"
 compress.not_applied: "Не применено (по умолчанию)"
 compress.default_badge: "По умолчанию"

@@ -18,8 +18,8 @@ use crate::edit_flow::CropHorizonTool;
 use crate::overlays::{PanelShadowKind, ui_panel_shadow};
 
 const EDIT_SIDEBAR_WIDTH: f32 = 274.0;
-const BAR_STACK_ACTIONS_WIDTH: f32 = 1260.0;
-const BAR_STACK_GROUPS_WIDTH: f32 = 940.0;
+const EDIT_BAR_INFO_WIDTH: f32 = 210.0;
+const EDIT_BAR_STACK_WIDTH: f32 = 1060.0;
 
 fn crop_preset_label(preset: CropPreset) -> String {
     match preset {
@@ -969,31 +969,50 @@ fn view_bar_crop_group<'a>(
 fn view_bar_summary_group<'a>(ui: &UiTheme, tool: &CropHorizonTool) -> Element<'a, Message> {
     let bg = ui.palette.surface_sunken.to_iced();
     let border_col = ui.palette.border.to_iced();
-    let radius = ui.tokens.radius.sm;
+    let radius = ui.tokens.radius.md;
     let rect = tool.crop.rect();
-    let dims_changed = (rect.width, rect.height) != tool.orig_size;
-    let mut content = Row::new().spacing(6).align_y(Vertical::Center).push(
-        text(format!("{} × {} px", rect.width, rect.height))
+    let out_dims = (rect.width, rect.height);
+    let dims_changed = out_dims != tool.orig_size;
+    let angle_col = if tool.horizon.is_identity() {
+        ui.palette.text_muted.to_iced()
+    } else {
+        ui.palette.accent_fg.to_iced()
+    };
+    let top_row = row![
+        section_label(ui, t!("edit.crop_original")),
+        Space::new().width(Length::Fill),
+        text(format!("{} × {} px", tool.orig_size.0, tool.orig_size.1))
             .size(ui.tokens.text.caption)
             .font(ui.tokens.fonts.tabular)
+            .wrapping(text::Wrapping::None)
+            .color(ui.palette.text_muted.to_iced()),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center);
+
+    let bottom_row = row![
+        text(format!("{} × {} px", out_dims.0, out_dims.1))
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.tabular)
+            .wrapping(text::Wrapping::None)
             .color(if dims_changed {
                 ui.palette.accent_fg.to_iced()
             } else {
-                ui.palette.text_secondary.to_iced()
+                ui.palette.text_primary.to_iced()
             }),
-    );
-    if !tool.horizon.is_identity() {
-        content = content
-            .push(toolbar_separator(ui, ui.tokens.scaled(14.0)))
-            .push(
-                text(format!("{:+.1}°", tool.horizon.degrees()))
-                    .size(ui.tokens.text.caption)
-                    .font(ui.tokens.fonts.tabular)
-                    .color(ui.palette.accent_fg.to_iced()),
-            );
-    }
-    container(content)
-        .padding(Padding::from([4.0, 8.0]))
+        Space::new().width(Length::Fill),
+        text(format!("{:+.1}°", tool.horizon.degrees()))
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.tabular)
+            .wrapping(text::Wrapping::None)
+            .color(angle_col),
+    ]
+    .spacing(6)
+    .align_y(Vertical::Center);
+
+    container(column![top_row, hairline_h(ui), bottom_row].spacing(6))
+        .width(Length::Fixed(ui.tokens.scaled(EDIT_BAR_INFO_WIDTH)))
+        .padding(Padding::from([7.0, 10.0]))
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {
@@ -1099,36 +1118,27 @@ fn view_crop_horizon_bar<'a>(
     let summary_card = view_bar_summary_group(ui, tool);
     let actions = view_bar_actions(app, ui, tool, tip_pos);
 
-    let content: Element<'a, Message> =
-        if app.window_size.width < ui.tokens.scaled(BAR_STACK_GROUPS_WIDTH) {
-            column![
-                crop_card,
-                horizon_card,
-                row![summary_card, actions]
-                    .spacing(6)
-                    .align_y(Vertical::Center),
-            ]
+    let compact = app.window_size.width < ui.tokens.scaled(EDIT_BAR_STACK_WIDTH);
+    let controls_col: Element<'a, Message> = if compact {
+        column![crop_card, horizon_card, actions]
             .spacing(6)
-            .align_x(Horizontal::Center)
+            .align_x(Horizontal::Left)
             .into()
-        } else if app.window_size.width < ui.tokens.scaled(BAR_STACK_ACTIONS_WIDTH) {
-            column![
-                row![crop_card, horizon_card]
-                    .spacing(6)
-                    .align_y(Vertical::Center),
-                row![summary_card, actions]
-                    .spacing(6)
-                    .align_y(Vertical::Center),
-            ]
-            .spacing(6)
-            .align_x(Horizontal::Center)
-            .into()
-        } else {
-            row![crop_card, horizon_card, summary_card, actions]
+    } else {
+        column![
+            crop_card,
+            row![horizon_card, actions]
                 .spacing(6)
-                .align_y(Vertical::Center)
-                .into()
-        };
+                .align_y(Vertical::Center),
+        ]
+        .spacing(6)
+        .align_x(Horizontal::Left)
+        .into()
+    };
+    let content: Element<'a, Message> = row![summary_card, controls_col]
+        .spacing(8)
+        .align_y(Vertical::Center)
+        .into();
 
     edit_bar_shell(ui, at_top, content)
 }
