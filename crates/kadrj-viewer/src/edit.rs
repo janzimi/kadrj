@@ -4,6 +4,8 @@ pub mod compress_session;
 pub mod crop_session;
 pub mod history;
 pub mod horizon_session;
+pub mod pdf_compress_session;
+pub mod pdf_export_session;
 pub mod resize_session;
 pub mod save;
 
@@ -24,6 +26,16 @@ pub use history::{
     rgba_frame_to_dynamic,
 };
 pub use horizon_session::{HorizonSession, angle_from_horizon_line};
+pub use pdf_compress_session::{
+    MAX_PDF_COMPRESS_DPI, MIN_PDF_COMPRESS_DPI, PDF_DPI_PRESETS, PdfCompressSession,
+    PdfCompressSourceInfo, PdfQualityProfile, PdfSaveMode, TiffPdfExportOutcome,
+    TiffPdfExportPreset, TiffPdfExportSession, export_tiff_to_compressed_pdf,
+};
+pub use pdf_export_session::{
+    DEFAULT_PDF_EXPORT_DPI, DocExportKind, PDF_EXPORT_DPI_PRESETS, PdfExportOutcome,
+    PdfExportRunConfig, PdfExportScope, PdfExportSession, PdfExportSizeMode, PdfExportTarget,
+    consume_pdf_export_stream,
+};
 pub use resize_session::{
     MAX_RESIZE_DIM, ResizePreset, ResizePresetAxis, ResizeSession, ResizeUnits,
 };

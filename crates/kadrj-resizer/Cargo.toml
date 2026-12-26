@@ -18,6 +18,7 @@ lopdf.workspace = true
 pdfium-render.workspace = true
 rayon.workspace = true
 serde.workspace = true
+tiff.workspace = true
 webp.workspace = true
 
 [dev-dependencies]

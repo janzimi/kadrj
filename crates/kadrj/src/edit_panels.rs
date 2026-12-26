@@ -20,6 +20,7 @@ use crate::overlays::{PanelShadowKind, ui_panel_shadow};
 const EDIT_SIDEBAR_WIDTH: f32 = 274.0;
 const EDIT_BAR_INFO_WIDTH: f32 = 210.0;
 const EDIT_BAR_STACK_WIDTH: f32 = 1060.0;
+const EDIT_BAR_NARROW_WIDTH: f32 = 900.0;
 
 fn crop_preset_label(preset: CropPreset) -> String {
     match preset {
@@ -1119,26 +1120,40 @@ fn view_crop_horizon_bar<'a>(
     let actions = view_bar_actions(app, ui, tool, tip_pos);
 
     let compact = app.window_size.width < ui.tokens.scaled(EDIT_BAR_STACK_WIDTH);
-    let controls_col: Element<'a, Message> = if compact {
-        column![crop_card, horizon_card, actions]
-            .spacing(6)
-            .align_x(Horizontal::Left)
-            .into()
-    } else {
+    let narrow = app.window_size.width < ui.tokens.scaled(EDIT_BAR_NARROW_WIDTH);
+    let content: Element<'a, Message> = if narrow {
         column![
             crop_card,
-            row![horizon_card, actions]
-                .spacing(6)
+            horizon_card,
+            row![summary_card, actions]
+                .spacing(8)
                 .align_y(Vertical::Center),
         ]
         .spacing(6)
-        .align_x(Horizontal::Left)
+        .align_x(Horizontal::Center)
         .into()
+    } else {
+        let controls_col: Element<'a, Message> = if compact {
+            column![crop_card, horizon_card, actions]
+                .spacing(6)
+                .align_x(Horizontal::Left)
+                .into()
+        } else {
+            column![
+                crop_card,
+                row![horizon_card, actions]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+            ]
+            .spacing(6)
+            .align_x(Horizontal::Left)
+            .into()
+        };
+        row![summary_card, controls_col]
+            .spacing(8)
+            .align_y(Vertical::Center)
+            .into()
     };
-    let content: Element<'a, Message> = row![summary_card, controls_col]
-        .spacing(8)
-        .align_y(Vertical::Center)
-        .into();
 
     edit_bar_shell(ui, at_top, content)
 }

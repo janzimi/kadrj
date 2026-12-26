@@ -6,8 +6,8 @@ pub mod layout;
 pub mod runtime;
 
 pub use cache::{
-    PdfCacheEvent, PdfMemoryCache, PdfPageCache, PdfRegionKey, PdfRenderKey, WIDTH_BUCKET_STEP,
-    bucket_render_width,
+    PdfCacheEvent, PdfExportPageJob, PdfMemoryCache, PdfPageCache, PdfRegionKey, PdfRenderKey,
+    WIDTH_BUCKET_STEP, bucket_render_width,
 };
 pub use document::{
     DEFAULT_THUMB_WIDTH, MAX_REGION_DIM, MAX_RENDER_DIM, MIN_RENDER_DIM, POINTS_PER_INCH,

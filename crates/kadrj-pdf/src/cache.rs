@@ -4,10 +4,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use pdfium_render::prelude::Pdfium;
+use pdfium_render::prelude::{PdfDocument, Pdfium};
 
 use crate::document::{
     MAX_REGION_DIM, MIN_RENDER_DIM, PdfDocumentInfo, PdfRgbaPage, collect_document_info,
@@ -89,6 +91,12 @@ pub fn bucket_render_width(width: u32) -> u32 {
     clamped.div_ceil(WIDTH_BUCKET_STEP) * WIDTH_BUCKET_STEP
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PdfExportPageJob {
+    pub page_index: usize,
+    pub render_width: u32,
+}
+
 #[derive(Debug, Clone)]
 pub enum PdfCacheEvent {
     DocumentOpened {
@@ -118,6 +126,12 @@ pub enum PdfCacheEvent {
     FileThumbReady {
         thumb_generation: u64,
         path: PathBuf,
+        page: Arc<PdfRgbaPage>,
+    },
+    PreviewPageReady {
+        generation: u64,
+        seq: u64,
+        page_index: usize,
         page: Arc<PdfRgbaPage>,
     },
 }
@@ -235,6 +249,21 @@ impl PdfMemoryCache {
     }
 }
 
+struct PreviewJob {
+    generation: u64,
+    seq: u64,
+    bytes: Arc<Vec<u8>>,
+    page_index: usize,
+    width: u32,
+}
+
+struct ExportPagesTask {
+    generation: u64,
+    pages: Vec<PdfExportPageJob>,
+    cancel: Arc<AtomicBool>,
+    tx: mpsc::SyncSender<Result<PdfRgbaPage, PdfError>>,
+}
+
 struct WorkerState {
     doc_generation: u64,
     doc_opening: bool,
@@ -243,6 +272,10 @@ struct WorkerState {
     in_flight: Option<PdfRenderKey>,
     region_queue: VecDeque<(u64, PdfRegionKey)>,
     region_in_flight: Option<PdfRegionKey>,
+    pending_preview: Option<PreviewJob>,
+    preview_in_flight: bool,
+    pending_export: Option<ExportPagesTask>,
+    export_in_flight: bool,
     thumb_generation: u64,
     file_thumb_in_flight: bool,
     file_thumb_queue: VecDeque<(u64, PathBuf, u32)>,
@@ -271,6 +304,8 @@ enum IdleTask {
 enum SessionTask {
     RenderPage(PdfRenderKey),
     RenderRegion(PdfRegionKey),
+    RenderPreview(PreviewJob),
+    ExportPages(ExportPagesTask),
     FileThumb(u64, PathBuf, u32),
 }
 
@@ -302,6 +337,18 @@ fn next_session_task(shared: &Shared, active_gen: u64) -> Option<SessionTask> {
     loop {
         if guard.shutdown || guard.doc_generation != active_gen || guard.pending_open.is_some() {
             return None;
+        }
+        if let Some(job) = guard.pending_preview.take()
+            && job.generation == active_gen
+        {
+            guard.preview_in_flight = true;
+            return Some(SessionTask::RenderPreview(job));
+        }
+        if let Some(job) = guard.pending_export.take()
+            && job.generation == active_gen
+        {
+            guard.export_in_flight = true;
+            return Some(SessionTask::ExportPages(job));
         }
         while let Some((job_gen, key)) = guard.region_queue.pop_front() {
             if job_gen != active_gen {
@@ -358,6 +405,95 @@ fn render_external_file_thumb(
             path: path.to_path_buf(),
             page: Arc::new(page),
         });
+    }
+}
+
+fn render_preview_page(shared: &Shared, pdfium: &Pdfium, job: &PreviewJob) {
+    let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
+        let preview_doc = pdfium
+            .load_pdf_from_byte_slice(&job.bytes, None)
+            .map_err(|err| map_open_error(&err))?;
+        render_page_rgba(&preview_doc, job.page_index, job.width)
+    }));
+    let mut guard = shared.lock_state();
+    guard.preview_in_flight = false;
+    if guard.doc_generation != job.generation {
+        return;
+    }
+    if let Ok(Ok(page)) = render_res {
+        guard.events.push_back(PdfCacheEvent::PreviewPageReady {
+            generation: job.generation,
+            seq: job.seq,
+            page_index: job.page_index,
+            page: Arc::new(page),
+        });
+    }
+}
+
+fn handle_export_pages(shared: &Shared, document: &PdfDocument<'_>, task: &ExportPagesTask) {
+    for page_job in &task.pages {
+        if task.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
+            render_page_rgba(document, page_job.page_index, page_job.render_width)
+        }));
+        let outcome = match render_res {
+            Ok(res) => res,
+            Err(payload) => Err(PdfError::Panicked(panic_payload_message(payload.as_ref()))),
+        };
+        let is_err = outcome.is_err();
+        if task.tx.send(outcome).is_err() || is_err {
+            break;
+        }
+    }
+    let mut guard = shared.lock_state();
+    guard.export_in_flight = false;
+}
+
+fn handle_render_page(
+    shared: &Shared,
+    document: &PdfDocument<'_>,
+    generation: u64,
+    key: PdfRenderKey,
+) -> bool {
+    let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
+        render_page_rgba(document, key.page_index, key.width_bucket)
+    }));
+
+    let mut guard = shared.lock_state();
+    guard.in_flight = None;
+    if guard.doc_generation != generation {
+        return false;
+    }
+
+    match render_res {
+        Ok(Ok(page)) => {
+            let shared_page = Arc::new(page);
+            guard.cache.insert(key, Arc::clone(&shared_page));
+            guard.events.push_back(PdfCacheEvent::PageReady {
+                generation,
+                key,
+                page: shared_page,
+            });
+            true
+        }
+        Ok(Err(error)) => {
+            guard.events.push_back(PdfCacheEvent::PageFailed {
+                generation,
+                key,
+                error,
+            });
+            true
+        }
+        Err(payload) => {
+            guard.events.push_back(PdfCacheEvent::PageFailed {
+                generation,
+                key,
+                error: PdfError::Panicked(panic_payload_message(payload.as_ref())),
+            });
+            false
+        }
     }
 }
 
@@ -422,41 +558,8 @@ fn run_document_session(shared: &Shared, pdfium: &Pdfium, generation: u64, path:
     while let Some(task) = next_session_task(shared, generation) {
         match task {
             SessionTask::RenderPage(key) => {
-                let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
-                    render_page_rgba(&document, key.page_index, key.width_bucket)
-                }));
-
-                let mut guard = shared.lock_state();
-                guard.in_flight = None;
-                if guard.doc_generation != generation {
+                if !handle_render_page(shared, &document, generation, key) {
                     break;
-                }
-
-                match render_res {
-                    Ok(Ok(page)) => {
-                        let shared_page = Arc::new(page);
-                        guard.cache.insert(key, Arc::clone(&shared_page));
-                        guard.events.push_back(PdfCacheEvent::PageReady {
-                            generation,
-                            key,
-                            page: shared_page,
-                        });
-                    }
-                    Ok(Err(error)) => {
-                        guard.events.push_back(PdfCacheEvent::PageFailed {
-                            generation,
-                            key,
-                            error,
-                        });
-                    }
-                    Err(payload) => {
-                        guard.events.push_back(PdfCacheEvent::PageFailed {
-                            generation,
-                            key,
-                            error: PdfError::Panicked(panic_payload_message(payload.as_ref())),
-                        });
-                        break;
-                    }
                 }
             }
             SessionTask::RenderRegion(key) => {
@@ -482,6 +585,12 @@ fn run_document_session(shared: &Shared, pdfium: &Pdfium, generation: u64, path:
                         page: Arc::new(page),
                     });
                 }
+            }
+            SessionTask::RenderPreview(job) => {
+                render_preview_page(shared, pdfium, &job);
+            }
+            SessionTask::ExportPages(job) => {
+                handle_export_pages(shared, &document, &job);
             }
             SessionTask::FileThumb(thumb_gen, thumb_path, width) => {
                 render_external_file_thumb(shared, pdfium, thumb_gen, &thumb_path, width);
@@ -536,6 +645,10 @@ impl PdfPageCache {
                 in_flight: None,
                 region_queue: VecDeque::new(),
                 region_in_flight: None,
+                pending_preview: None,
+                preview_in_flight: false,
+                pending_export: None,
+                export_in_flight: false,
                 thumb_generation: 0,
                 file_thumb_in_flight: false,
                 file_thumb_queue: VecDeque::new(),
@@ -564,6 +677,8 @@ impl PdfPageCache {
         guard.pending_open = Some((generation, path));
         guard.queue.clear();
         guard.region_queue.clear();
+        guard.pending_preview = None;
+        guard.pending_export = None;
         guard.cache.clear();
         self.shared.wake.notify_one();
         generation
@@ -575,6 +690,8 @@ impl PdfPageCache {
         guard.pending_open = None;
         guard.queue.clear();
         guard.region_queue.clear();
+        guard.pending_preview = None;
+        guard.pending_export = None;
         guard.cache.clear();
         self.shared.wake.notify_one();
     }
@@ -637,6 +754,55 @@ impl PdfPageCache {
         }
     }
 
+    pub fn request_preview_page(
+        &self,
+        generation: u64,
+        seq: u64,
+        pdf_bytes: Arc<Vec<u8>>,
+        page_index: usize,
+        target_width: u32,
+    ) {
+        let mut guard = self.shared.lock_state();
+        if guard.doc_generation != generation {
+            return;
+        }
+        guard.pending_preview = Some(PreviewJob {
+            generation,
+            seq,
+            bytes: pdf_bytes,
+            page_index,
+            width: bucket_render_width(target_width),
+        });
+        self.shared.wake.notify_one();
+    }
+
+    #[must_use]
+    pub fn request_export_pages(
+        &self,
+        generation: u64,
+        pages: Vec<PdfExportPageJob>,
+        cancel: Arc<AtomicBool>,
+        channel_cap: usize,
+    ) -> mpsc::Receiver<Result<PdfRgbaPage, PdfError>> {
+        let (tx, rx) = mpsc::sync_channel(channel_cap.max(1));
+        let mut guard = self.shared.lock_state();
+        if guard.doc_generation != generation {
+            drop(guard);
+            let _ = tx.send(Err(PdfError::InvalidDocument(
+                "PDF document is no longer active".to_string(),
+            )));
+            return rx;
+        }
+        guard.pending_export = Some(ExportPagesTask {
+            generation,
+            pages,
+            cancel,
+            tx,
+        });
+        self.shared.wake.notify_one();
+        rx
+    }
+
     #[must_use]
     pub fn get_cached(&self, key: PdfRenderKey) -> Option<Arc<PdfRgbaPage>> {
         self.shared.lock_state().cache.get(&key)
@@ -655,6 +821,10 @@ impl PdfPageCache {
             || guard.in_flight.is_some()
             || guard.region_in_flight.is_some()
             || guard.file_thumb_in_flight
+            || guard.preview_in_flight
+            || guard.pending_preview.is_some()
+            || guard.export_in_flight
+            || guard.pending_export.is_some()
             || !guard.queue.is_empty()
             || !guard.region_queue.is_empty()
             || !guard.file_thumb_queue.is_empty()
@@ -674,6 +844,8 @@ impl Drop for PdfPageCache {
             guard.shutdown = true;
             guard.queue.clear();
             guard.region_queue.clear();
+            guard.pending_preview = None;
+            guard.pending_export = None;
             guard.file_thumb_queue.clear();
             self.shared.wake.notify_all();
         }
@@ -686,10 +858,15 @@ impl Drop for PdfPageCache {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
     use crate::document::PdfRgbaPage;
+    use crate::runtime::PdfError;
 
-    use super::{PdfMemoryCache, PdfRegionKey, PdfRenderKey, bucket_render_width};
+    use super::{
+        PdfExportPageJob, PdfMemoryCache, PdfPageCache, PdfRegionKey, PdfRenderKey,
+        bucket_render_width,
+    };
 
     fn dummy_page(page_index: usize, bytes: usize) -> Arc<PdfRgbaPage> {
         Arc::new(PdfRgbaPage {
@@ -736,5 +913,20 @@ mod tests {
         assert_eq!(key.out_width, 16);
         assert_eq!(key.out_height, 2048);
         assert_eq!(key.region_uv(), [0.0, 0.25, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn export_pages_rejects_stale_generation_immediately() {
+        let cache = PdfPageCache::spawn(1024);
+        let rx = cache.request_export_pages(
+            999,
+            vec![PdfExportPageJob {
+                page_index: 0,
+                render_width: 640,
+            }],
+            Arc::new(AtomicBool::new(false)),
+            2,
+        );
+        assert!(matches!(rx.recv(), Ok(Err(PdfError::InvalidDocument(_)))));
     }
 }

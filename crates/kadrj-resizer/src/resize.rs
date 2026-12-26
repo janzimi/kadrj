@@ -27,6 +27,13 @@ pub fn compute_target_dimensions(
             let new_h = (((f64::from(target) / f64::from(w)) * f64::from(h)).round() as u32).max(1);
             (target, new_h)
         }
+        ResizeMode::Height => {
+            if h == target || (no_upscale && h < target) {
+                return (w, h);
+            }
+            let new_w = (((f64::from(target) / f64::from(h)) * f64::from(w)).round() as u32).max(1);
+            (new_w, target)
+        }
         ResizeMode::MaxSide => {
             let long_side = w.max(h);
             if long_side == target || (no_upscale && long_side < target) {
@@ -183,6 +190,18 @@ mod tests {
         assert_eq!(
             compute_target_dimensions(400, 200, 1024, ResizeMode::Width, true),
             (400, 200)
+        );
+        assert_eq!(
+            compute_target_dimensions(800, 400, 200, ResizeMode::Height, true),
+            (400, 200)
+        );
+        assert_eq!(
+            compute_target_dimensions(800, 400, 600, ResizeMode::Height, true),
+            (800, 400)
+        );
+        assert_eq!(
+            compute_target_dimensions(800, 400, 600, ResizeMode::Height, false),
+            (1200, 600)
         );
         assert_eq!(
             compute_target_dimensions(400, 800, 500, ResizeMode::MaxSide, true),

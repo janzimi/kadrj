@@ -20,13 +20,16 @@ use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CompressSession, CompressSourceInfo, DecodedMedia, FolderWatcher, ResizePreset,
     ResizePresetAxis, ResizeUnits, RgbaFrame, SaveAsReason, SavePolicy, TargetPage,
-    WatchPauseGuard, format_bytes_compact, format_delta_label, format_quick_badge,
-    overwrite_policy, read_properties, rgba_frame_to_dynamic, with_file_save_lock,
+    TiffPdfExportSession, WatchPauseGuard, format_bytes_compact, format_delta_label,
+    format_quick_badge, overwrite_policy, read_properties, rgba_frame_to_dynamic,
+    with_file_save_lock,
 };
 use rust_i18n::t;
 
 use crate::app::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PendingImageZoom};
 use crate::edit_flow::{ActiveEditModeKind, PendingUnsavedAction, sanitize_numeric_input};
+use crate::pdf_compress_flow::{ActiveProgress, PdfCompressPanelState};
+use crate::pdf_export_flow::PdfExportPanelState;
 
 const ESTIMATE_DEBOUNCE_FAST_MS: u64 = 90;
 const ESTIMATE_DEBOUNCE_AVIF_MS: u64 = 280;
@@ -41,7 +44,7 @@ pub(crate) struct CompressPanelState {
     pub(crate) session: CompressSession,
     pub(crate) width_text: String,
     pub(crate) height_text: String,
-    source_frame: Arc<RgbaFrame>,
+    pub(crate) source_frame: Arc<RgbaFrame>,
     resized_cache: Option<((u32, u32), Arc<DynamicImage>)>,
     pub(crate) cached_encoded: Option<(EncodeKey, LiveEncoded)>,
     pub(crate) preview_handle: Option<ImageHandle>,
@@ -59,14 +62,44 @@ pub(crate) struct CompressPanelState {
     pub(crate) committing: bool,
     save_as_generation: Option<u64>,
     saved_revision: u64,
+    pub(crate) tiff_session: Option<TiffPdfExportSession>,
+    pub(crate) tiff_dpi_text: String,
+    pub(crate) tiff_exporting: bool,
+    pub(crate) tiff_preview_key: Option<(u32, u8)>,
+    pub(crate) tiff_preview_handle: Option<ImageHandle>,
+    pub(crate) tiff_preview_allocation: Option<Allocation>,
+    pub(crate) tiff_preview_page_bytes: Option<u64>,
+    pub(crate) tiff_preview_seq: u64,
+    pub(crate) tiff_preview_in_flight: Option<u64>,
+    pub(crate) tiff_preview_dirty: bool,
+    pub(crate) tiff_preview_progress: Option<ActiveProgress>,
+    pub(crate) tiff_export_progress: Option<ActiveProgress>,
+    pub(crate) tiff_save_as_generation: Option<u64>,
 }
 
 impl CompressPanelState {
+    pub(crate) const fn is_tiff_pdf(&self) -> bool {
+        self.tiff_session.is_some()
+    }
+
     fn clear_preview(&mut self) {
         self.preview_handle = None;
         self.preview_allocation = None;
         self.preview_dims = None;
         self.preview_key = None;
+    }
+
+    pub(crate) fn clear_tiff_preview(&mut self) {
+        self.tiff_preview_handle = None;
+        self.tiff_preview_allocation = None;
+        self.tiff_preview_key = None;
+        self.tiff_preview_page_bytes = None;
+        self.tiff_preview_in_flight = None;
+        self.tiff_preview_dirty = false;
+        if let Some(prog) = self.tiff_preview_progress.take() {
+            prog.cancel();
+        }
+        self.tiff_preview_seq = 0;
     }
 }
 
@@ -79,6 +112,9 @@ pub(crate) struct CompressReopenSpec {
     lock_aspect: bool,
     no_upscale: bool,
     from_edit_flow: bool,
+    tiff_dpi: u32,
+    tiff_quality: u8,
+    tiff_save_next_to: bool,
 }
 
 impl CompressReopenSpec {
@@ -99,41 +135,100 @@ pub(crate) struct DiskReplaceUndo {
 #[derive(Debug, Default)]
 pub(crate) struct CompressState {
     pub(crate) panel: Option<CompressPanelState>,
+    pub(crate) pdf_panel: Option<PdfCompressPanelState>,
+    pub(crate) pdf_export: Option<PdfExportPanelState>,
     disk_undos: Vec<DiskReplaceUndo>,
+    next_seq: u64,
 }
 
 impl CompressState {
+    pub(crate) fn next_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1).max(1);
+        self.next_seq
+    }
+
     pub(crate) const fn is_panel_open(&self) -> bool {
-        self.panel.is_some()
+        self.panel.is_some() || self.pdf_panel.is_some() || self.pdf_export.is_some()
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.panel
+        self.panel.as_ref().is_some_and(|p| {
+            p.committing
+                || p.save_as_generation.is_some()
+                || p.tiff_exporting
+                || p.tiff_save_as_generation.is_some()
+        }) || self
+            .pdf_panel
             .as_ref()
             .is_some_and(|p| p.committing || p.save_as_generation.is_some())
+            || self
+                .pdf_export
+                .as_ref()
+                .is_some_and(|p| p.exporting || p.dialog_generation.is_some())
     }
 
     pub(crate) fn has_pending_work(&self) -> bool {
         self.panel.as_ref().is_some_and(|p| {
-            p.estimate_due.is_some() || p.in_flight_seq.is_some() || p.estimating || p.committing
-        })
+            p.estimate_due.is_some()
+                || p.in_flight_seq.is_some()
+                || p.estimating
+                || p.committing
+                || p.tiff_exporting
+                || p.tiff_preview_in_flight.is_some()
+                || p.tiff_preview_progress.is_some()
+                || p.tiff_export_progress.is_some()
+        }) || self.pdf_panel.as_ref().is_some_and(|p| {
+            p.estimating
+                || p.committing
+                || p.estimate_progress.is_some()
+                || p.commit_progress.is_some()
+        }) || self
+            .pdf_export
+            .as_ref()
+            .is_some_and(|p| p.exporting || p.progress.is_some())
     }
 
     pub(crate) fn close_panel(&mut self) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.clear_tiff_preview();
+            if let Some(prog) = panel.tiff_export_progress.take() {
+                prog.cancel();
+            }
+        }
+        if let Some(pdf_panel) = self.pdf_panel.as_mut() {
+            pdf_panel.cancel_all();
+        }
+        if let Some(pdf_export) = self.pdf_export.as_mut() {
+            pdf_export.cancel();
+        }
         self.panel = None;
+        self.pdf_panel = None;
+        self.pdf_export = None;
     }
 
     pub(crate) fn suspend_panel_for_switch(&mut self) {
+        if let Some(pdf_panel) = self.pdf_panel.as_mut() {
+            pdf_panel.cancel_all();
+        }
+        self.pdf_panel = None;
+        if let Some(pdf_export) = self.pdf_export.as_mut() {
+            pdf_export.cancel();
+        }
+        self.pdf_export = None;
         if let Some(panel) = self.panel.as_mut() {
             panel.user_interacted = false;
             panel.compare_original = false;
-            panel.estimate_seq = panel.estimate_seq.saturating_add(1);
+            panel.estimate_seq = 0;
             panel.in_flight_seq = None;
             panel.estimate_dirty = false;
             panel.estimate_due = None;
             panel.estimating = false;
             panel.estimate_error = None;
             panel.clear_preview();
+            panel.clear_tiff_preview();
+            if let Some(prog) = panel.tiff_export_progress.take() {
+                prog.cancel();
+            }
         }
     }
 
@@ -179,6 +274,11 @@ impl CompressState {
             normalize_file_state_key(&undo.active_path) != key
                 && normalize_file_state_key(&undo.original_path) != key
         });
+    }
+
+    pub(crate) fn prune_missing_files(&mut self) {
+        self.disk_undos
+            .retain(|undo| to_fs_path(&undo.active_path).is_file());
     }
 }
 
@@ -262,7 +362,7 @@ fn is_protected_source(policy: SavePolicy) -> bool {
     )
 }
 
-fn backup_path_to_trash(path: &Path) -> Result<bool, String> {
+pub(crate) fn backup_path_to_trash(path: &Path) -> Result<bool, String> {
     if !to_fs_path(path).is_file() {
         return Ok(false);
     }
@@ -442,7 +542,7 @@ fn estimate_debounce_ms(format: OutputFormat) -> u64 {
     }
 }
 
-fn format_filter_spec(format: OutputFormat) -> (&'static str, &'static [&'static str]) {
+pub(crate) fn format_filter_spec(format: OutputFormat) -> (&'static str, &'static [&'static str]) {
     match format {
         OutputFormat::Jpg => ("JPEG", &["jpg", "jpeg"]),
         OutputFormat::Png => ("PNG", &["png"]),
@@ -482,6 +582,14 @@ impl KadrjApp {
 
     pub(crate) fn active_compress_reopen_spec(&self) -> Option<CompressReopenSpec> {
         let panel = self.compress.panel.as_ref()?;
+        let (tiff_dpi, tiff_quality, tiff_save_next_to) =
+            panel.tiff_session.as_ref().map_or((0, 0, false), |ts| {
+                (
+                    ts.effective_dpi(),
+                    ts.effective_quality(),
+                    ts.save_next_to_source(),
+                )
+            });
         Some(CompressReopenSpec {
             format: panel.session.format(),
             quality: panel.session.quality(),
@@ -490,6 +598,9 @@ impl KadrjApp {
             lock_aspect: panel.session.lock_aspect(),
             no_upscale: panel.session.no_upscale(),
             from_edit_flow: panel.session.from_edit_flow(),
+            tiff_dpi,
+            tiff_quality,
+            tiff_save_next_to,
         })
     }
 
@@ -501,6 +612,34 @@ impl KadrjApp {
         self.open_compress_panel_internal(spec.from_edit_flow, Some(spec))
     }
 
+    fn build_tiff_session_for_panel(
+        &self,
+        reopen: Option<CompressReopenSpec>,
+    ) -> (Option<TiffPdfExportSession>, String) {
+        let mut tiff_session = self.active_media.as_deref().and_then(|media| {
+            if let DecodedMedia::MultiPageTiff(doc) = media {
+                Some(TiffPdfExportSession::new(
+                    doc.page_count(),
+                    &self.config.resizer,
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some(spec) = reopen
+            && spec.tiff_dpi > 0
+            && let Some(ts) = tiff_session.as_mut()
+        {
+            ts.set_custom_dpi(spec.tiff_dpi);
+            ts.set_custom_quality(spec.tiff_quality);
+            let _ = ts.set_save_next_to_source(spec.tiff_save_next_to);
+        }
+        let tiff_dpi_text = tiff_session
+            .as_ref()
+            .map_or_else(String::new, |s| s.effective_dpi().to_string());
+        (tiff_session, tiff_dpi_text)
+    }
+
     fn open_compress_panel_internal(
         &mut self,
         from_edit_flow: bool,
@@ -508,12 +647,7 @@ impl KadrjApp {
     ) -> Task<Message> {
         self.close_all_menus_and_popovers();
         if self.is_pdf_active() {
-            self.show_toast(
-                ToastTone::Info,
-                t!("msg.future_feature"),
-                Some("v0.3.1".to_string()),
-            );
-            return Task::none();
+            return self.open_pdf_compress_panel();
         }
         if self.is_saving() || self.compress.is_busy() {
             return Task::none();
@@ -562,6 +696,9 @@ impl KadrjApp {
         }
         let width_text = format_compress_dim(&session, true);
         let height_text = format_compress_dim(&session, false);
+        let (tiff_session, tiff_dpi_text) = self.build_tiff_session_for_panel(reopen);
+        let is_tiff_pdf = tiff_session.is_some();
+        self.compress.close_panel();
         self.compress.panel = Some(CompressPanelState {
             session,
             width_text,
@@ -584,10 +721,28 @@ impl KadrjApp {
             committing: false,
             save_as_generation: None,
             saved_revision: self.edit.history.revision(),
+            tiff_session,
+            tiff_dpi_text,
+            tiff_exporting: false,
+            tiff_preview_key: None,
+            tiff_preview_handle: None,
+            tiff_preview_allocation: None,
+            tiff_preview_page_bytes: None,
+            tiff_preview_seq: 0,
+            tiff_preview_in_flight: None,
+            tiff_preview_dirty: false,
+            tiff_preview_progress: None,
+            tiff_export_progress: None,
+            tiff_save_as_generation: None,
         });
         self.fit_for_edit_tool();
         let sidebar_task = self.maybe_auto_open_sidebar_for_edit();
-        Task::batch([apply_task, restore_task, sidebar_task])
+        let preview_task = if is_tiff_pdf {
+            self.spawn_tiff_pdf_preview()
+        } else {
+            Task::none()
+        };
+        Task::batch([apply_task, restore_task, sidebar_task, preview_task])
     }
 
     fn schedule_compress_estimate(&mut self, immediate: bool) -> Task<Message> {
@@ -601,7 +756,7 @@ impl KadrjApp {
             .is_some_and(|(cached_key, _)| *cached_key == key)
             && panel.preview_key == Some(key)
         {
-            panel.estimate_seq = panel.estimate_seq.saturating_add(1);
+            panel.estimate_seq = 0;
             panel.estimate_due = None;
             panel.estimate_dirty = false;
             panel.estimating = false;
@@ -633,6 +788,7 @@ impl KadrjApp {
     fn spawn_compress_estimate(&mut self) -> Task<Message> {
         let generation = self.media_generation;
         let locale = resizer_locale(self.config.resolved_language());
+        let seq = self.compress.next_seq();
         let Some(panel) = self.compress.panel.as_mut() else {
             return Task::none();
         };
@@ -642,8 +798,7 @@ impl KadrjApp {
             panel.estimate_error = None;
             return Task::none();
         }
-        panel.estimate_seq = panel.estimate_seq.saturating_add(1);
-        let seq = panel.estimate_seq;
+        panel.estimate_seq = seq;
         panel.in_flight_seq = Some(seq);
         panel.estimate_dirty = false;
         panel.estimating = true;
@@ -719,7 +874,8 @@ impl KadrjApp {
             if let Some(resized) = result.resized {
                 panel.resized_cache = Some(((result.key.0, result.key.1), resized));
             }
-            let respawn = panel.estimate_dirty && panel.in_flight_seq.is_none();
+            let respawn =
+                panel.estimate_dirty && panel.in_flight_seq.is_none() && !panel.committing;
             let current = result.seq == panel.estimate_seq && !respawn;
             if current {
                 panel.estimating = false;
@@ -1010,11 +1166,12 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_compress_reset(&mut self) -> Task<Message> {
+        let mut refresh_tiff = false;
         if let Some(panel) = self.compress.panel.as_mut() {
             let _ = panel.session.reset();
             panel.user_interacted = false;
             panel.compare_original = false;
-            panel.estimate_seq = panel.estimate_seq.saturating_add(1);
+            panel.estimate_seq = 0;
             panel.estimate_dirty = false;
             panel.estimate_due = None;
             panel.estimating = false;
@@ -1023,6 +1180,15 @@ impl KadrjApp {
             panel.clear_preview();
             panel.width_text = format_compress_dim(&panel.session, true);
             panel.height_text = format_compress_dim(&panel.session, false);
+            if let Some(ts) = panel.tiff_session.as_mut() {
+                ts.reset();
+                panel.tiff_dpi_text = ts.effective_dpi().to_string();
+                panel.clear_tiff_preview();
+                refresh_tiff = true;
+            }
+        }
+        if refresh_tiff {
+            return self.spawn_tiff_pdf_preview();
         }
         Task::none()
     }
@@ -1041,6 +1207,16 @@ impl KadrjApp {
         let badge = format_quick_badge(&self.config.resizer);
         self.persist();
         self.show_toast(ToastTone::Success, os_menu_saved_title(), Some(badge));
+    }
+
+    pub(crate) fn open_tiff_pdf_export_panel(&mut self) -> Task<Message> {
+        if !matches!(
+            self.active_media.as_deref(),
+            Some(DecodedMedia::MultiPageTiff(_))
+        ) {
+            return Task::none();
+        }
+        self.open_compress_panel(false)
     }
 
     pub(crate) fn try_update_compress_message(
@@ -1079,6 +1255,13 @@ impl KadrjApp {
                 }
                 Some(Task::none())
             }
+            Message::CompressToggleSaveNextTo => {
+                if let Some(panel) = self.compress.panel.as_mut() {
+                    let next = !panel.session.save_next_to_source();
+                    let _ = panel.session.set_save_next_to_source(next);
+                }
+                Some(Task::none())
+            }
             Message::CompressSaveExplorerDefaults => {
                 self.save_compress_explorer_defaults();
                 Some(Task::none())
@@ -1101,7 +1284,7 @@ impl KadrjApp {
             Message::LiveCompressCompleted(res) => Some(self.handle_live_compress_completed(res)),
             other => {
                 *slot = Some(other);
-                None
+                self.try_update_pdf_and_tiff_message(slot)
             }
         }
     }
@@ -1110,7 +1293,11 @@ impl KadrjApp {
         if self.is_saving() || self.compress.is_busy() {
             return Task::none();
         }
-        if self.active_path.is_none() {
+        let needs_save_as = self.active_path.is_none()
+            || self.compress.panel.as_ref().is_some_and(|panel| {
+                !panel.session.can_replace_original() && !panel.session.save_next_to_source()
+            });
+        if needs_save_as {
             return self.open_compress_save_as_dialog();
         }
         self.spawn_live_compress_commit(None)
@@ -1124,8 +1311,18 @@ impl KadrjApp {
         panel.save_as_generation = Some(generation);
         let format = panel.session.format();
         let (filter_name, filter_exts) = format_filter_spec(format);
-        let suggested = format!("image.{}", format.extension());
-        let start_dir = self.catalog.dir().map(Path::to_path_buf);
+        let stem = self
+            .active_path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map_or_else(|| "image".to_string(), |s| s.to_string_lossy().into_owned());
+        let suggested = format!("{stem}.{}", format.extension());
+        let start_dir = self
+            .active_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| self.catalog.dir())
+            .map(Path::to_path_buf);
         Task::perform(
             async move {
                 let mut dialog = rfd::AsyncFileDialog::new()
@@ -1181,6 +1378,7 @@ impl KadrjApp {
         };
         panel.committing = true;
         panel.estimate_due = None;
+        panel.estimate_dirty = false;
         let key = panel.session.encode_key();
         let cached_encoded = panel
             .cached_encoded
@@ -1300,11 +1498,6 @@ impl KadrjApp {
         }
         let width_text = format_compress_dim(&session, true);
         let height_text = format_compress_dim(&session, false);
-        let next_seq = self
-            .compress
-            .panel
-            .as_ref()
-            .map_or(1, |p| p.estimate_seq.saturating_add(1));
         self.compress.panel = Some(CompressPanelState {
             session,
             width_text,
@@ -1318,7 +1511,7 @@ impl KadrjApp {
             preview_key: None,
             user_interacted: false,
             compare_original: false,
-            estimate_seq: next_seq,
+            estimate_seq: 0,
             in_flight_seq: None,
             estimate_dirty: false,
             estimate_due: None,
@@ -1327,6 +1520,19 @@ impl KadrjApp {
             committing: false,
             save_as_generation: None,
             saved_revision: self.edit.history.revision(),
+            tiff_session: None,
+            tiff_dpi_text: String::new(),
+            tiff_exporting: false,
+            tiff_preview_key: None,
+            tiff_preview_handle: None,
+            tiff_preview_allocation: None,
+            tiff_preview_page_bytes: None,
+            tiff_preview_seq: 0,
+            tiff_preview_in_flight: None,
+            tiff_preview_dirty: false,
+            tiff_preview_progress: None,
+            tiff_export_progress: None,
+            tiff_save_as_generation: None,
         });
 
         let generation = self.media_generation;
@@ -1370,9 +1576,7 @@ impl KadrjApp {
                 if let Some(undo) = disk_undo {
                     self.compress.push_disk_undo(undo);
                 }
-                if outcome.replaced_in_place || outcome.removed_original {
-                    self.edit.last_self_saved = Some((outcome.output_path.clone(), Instant::now()));
-                }
+                self.edit.last_self_saved = Some((outcome.output_path.clone(), Instant::now()));
                 if outcome.removed_original
                     && let Some(src) = &result.source_path
                 {
@@ -1479,6 +1683,10 @@ impl KadrjApp {
 
     pub(crate) fn undo_compress_disk_replace(&mut self) -> Option<Task<Message>> {
         let active = self.active_path.as_deref()?;
+        if !to_fs_path(active).is_file() {
+            self.compress.clear_disk_undo_for_path(active);
+            return None;
+        }
         let undo = self.compress.pop_disk_undo_for(active)?;
         let locale = resizer_locale(self.config.resolved_language());
         let pause_guard = self.watcher.as_ref().map(FolderWatcher::pause);
@@ -1496,10 +1704,14 @@ impl KadrjApp {
             Ok(()) => {
                 self.preloader.invalidate_path(&undo.active_path);
                 self.preloader.invalidate_path(&undo.original_path);
-                if !undo.replaced_in_place {
+                if !undo.replaced_in_place || self.is_pdf_active() {
                     self.file_thumbs.remove(&undo.active_path);
                 }
-                self.file_thumb_worker.refresh(&undo.original_path);
+                if self.is_pdf_active() {
+                    self.file_thumbs.remove(&undo.original_path);
+                } else {
+                    self.file_thumb_worker.refresh(&undo.original_path);
+                }
                 self.show_toast(
                     ToastTone::Info,
                     locale.pick("Оригинал восстановлен", "Original restored"),

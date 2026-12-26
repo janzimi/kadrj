@@ -25,10 +25,16 @@ use rust_i18n::t;
 use crate::app::{KadrjApp, Message};
 use crate::compress_flow::{CompressPanelState, resizer_locale};
 use crate::overlays::{PanelShadowKind, ui_panel_shadow};
+use crate::pdf_compress_panel::{
+    view_pdf_compress_panel, view_tiff_mode_switcher, view_tiff_pdf_bar,
+    view_tiff_pdf_sidebar_body, view_tiff_pdf_sidebar_footer, view_tiff_pdf_summary_card,
+};
+use crate::pdf_export_panel::view_pdf_export_panel;
 
 const COMPRESS_SIDEBAR_WIDTH: f32 = 274.0;
 const COMPRESS_BAR_INFO_WIDTH: f32 = 236.0;
 const COMPRESS_BAR_STACK_WIDTH: f32 = 1080.0;
+const COMPRESS_BAR_NARROW_WIDTH: f32 = 920.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SizePresetChoice {
@@ -94,7 +100,7 @@ fn pin_os_menu_tip() -> String {
     }
 }
 
-fn compress_slider<'a, T, F>(
+pub(crate) fn compress_slider<'a, T, F>(
     ui: &UiTheme,
     range: RangeInclusive<T>,
     value: T,
@@ -303,12 +309,13 @@ fn estimate_value_color(
     }
 }
 
-fn compare_toggle_button<'a>(
+pub(crate) fn compare_toggle_button<'a>(
     ui: &UiTheme,
     active: bool,
-    enabled: bool,
+    on_press: Option<Message>,
     full_width: bool,
 ) -> Element<'a, Message> {
+    let enabled = on_press.is_some();
     let accent_border = ui.palette.accent_border.to_iced();
     let accent_soft = ui.palette.accent.to_iced_alpha(0.18);
     let hover_bg = ui.palette.surface_hover.to_iced();
@@ -356,7 +363,7 @@ fn compare_toggle_button<'a>(
             Length::Shrink
         })
         .padding(Padding::from([5.0, 8.0]))
-        .on_press_maybe(enabled.then_some(Message::CompressToggleCompareOriginal))
+        .on_press_maybe(on_press)
         .style(move |_, status| {
             let hovered =
                 enabled && matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -455,7 +462,12 @@ fn view_estimate_card<'a>(
     let can_compare = panel.user_interacted && panel.preview_handle.is_some();
     column![
         card,
-        compare_toggle_button(ui, panel.compare_original, can_compare, true),
+        compare_toggle_button(
+            ui,
+            panel.compare_original,
+            can_compare.then_some(Message::CompressToggleCompareOriginal),
+            true,
+        ),
     ]
     .spacing(6)
     .into()
@@ -816,24 +828,33 @@ fn view_replace_section<'a>(
     panel: &CompressPanelState,
     show_hints: bool,
 ) -> Element<'a, Message> {
-    let can_replace = panel.session.can_replace_original();
+    if panel.session.can_replace_original() {
+        let mut col = column![labeled_toggle_row(
+            ui,
+            t!("compress.replace_original"),
+            panel.session.replace_original(),
+            Some(Message::CompressToggleReplaceOriginal),
+        )]
+        .spacing(6);
+        if show_hints && panel.session.replace_original() {
+            col = col.push(
+                text(t!("compress.replace_hint").into_owned())
+                    .size(ui.tokens.text.micro)
+                    .color(ui.palette.text_muted.to_iced()),
+            );
+        }
+        return col.into();
+    }
     let mut col = column![labeled_toggle_row(
         ui,
-        t!("compress.replace_original"),
-        panel.session.replace_original(),
-        can_replace.then_some(Message::CompressToggleReplaceOriginal),
+        t!("compress.save_next_to"),
+        panel.session.save_next_to_source(),
+        Some(Message::CompressToggleSaveNextTo),
     )]
     .spacing(6);
-
-    if !can_replace {
+    if show_hints {
         col = col.push(
             text(t!("compress.replace_protected").into_owned())
-                .size(ui.tokens.text.micro)
-                .color(ui.palette.text_muted.to_iced()),
-        );
-    } else if show_hints && panel.session.replace_original() {
-        col = col.push(
-            text(t!("compress.replace_hint").into_owned())
                 .size(ui.tokens.text.micro)
                 .color(ui.palette.text_muted.to_iced()),
         );
@@ -859,8 +880,10 @@ fn save_button_label(panel: &CompressPanelState) -> String {
         t!("compress.saving").into_owned()
     } else if panel.session.replace_original() {
         t!("compress.save_btn").into_owned()
-    } else {
+    } else if panel.session.can_replace_original() || panel.session.save_next_to_source() {
         t!("compress.save_copy_btn").into_owned()
+    } else {
+        t!("file.save_as").into_owned()
     }
 }
 
@@ -964,30 +987,12 @@ fn view_compress_sidebar_footer<'a>(
         .into()
 }
 
-fn view_compress_sidebar<'a>(
+fn view_compress_sidebar_header<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
-    panel: &'a CompressPanelState,
-    overlay: bool,
+    title_key: &'static str,
 ) -> Element<'a, Message> {
-    let locale = resizer_locale(app.config.resolved_language());
-    let panel_bg = ui.palette.surface.to_iced();
-    let drawer_shadow = if overlay {
-        ui_panel_shadow(
-            ui,
-            app.config.ui_layout.panel_shadows,
-            PanelShadowKind::SideDrawer,
-        )
-    } else {
-        Shadow::default()
-    };
-    let title_key = if panel.session.from_edit_flow() {
-        "compress.save_and_compress"
-    } else {
-        "compress.title"
-    };
-
-    let header = container(
+    container(
         row![
             icon(
                 IconName::Compress,
@@ -1039,13 +1044,57 @@ fn view_compress_sidebar<'a>(
         bottom: 0.0,
         left: 10.0,
     })
-    .align_y(Vertical::Center);
+    .align_y(Vertical::Center)
+    .into()
+}
 
-    let body = view_compress_sidebar_body(ui, panel, app.config.show_hints);
-    let summary_dock = container(view_estimate_card(ui, panel, locale))
-        .width(Length::Fill)
-        .padding(Padding::from([8.0, 10.0]));
-    let footer = view_compress_sidebar_footer(ui, panel);
+fn view_compress_sidebar<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    panel: &'a CompressPanelState,
+    overlay: bool,
+) -> Element<'a, Message> {
+    let locale = resizer_locale(app.config.resolved_language());
+    let panel_bg = ui.palette.surface.to_iced();
+    let drawer_shadow = if overlay {
+        ui_panel_shadow(
+            ui,
+            app.config.ui_layout.panel_shadows,
+            PanelShadowKind::SideDrawer,
+        )
+    } else {
+        Shadow::default()
+    };
+    let title_key = if panel.session.from_edit_flow() {
+        "compress.save_and_compress"
+    } else {
+        "compress.title"
+    };
+    let header = view_compress_sidebar_header(app, ui, title_key);
+
+    let is_tiff_pdf = panel.is_tiff_pdf();
+    let body: Element<'a, Message> = if is_tiff_pdf {
+        column![
+            view_tiff_mode_switcher(ui, false),
+            view_tiff_pdf_sidebar_body(ui, panel),
+        ]
+        .spacing(10)
+        .into()
+    } else {
+        view_compress_sidebar_body(ui, panel, app.config.show_hints)
+    };
+    let summary_dock = container(if is_tiff_pdf {
+        view_tiff_pdf_summary_card(ui, panel, locale)
+    } else {
+        view_estimate_card(ui, panel, locale)
+    })
+    .width(Length::Fill)
+    .padding(Padding::from([8.0, 10.0]));
+    let footer = if is_tiff_pdf {
+        view_tiff_pdf_sidebar_footer(ui, panel)
+    } else {
+        view_compress_sidebar_footer(ui, panel)
+    };
     let panel_box = container(
         column![
             header,
@@ -1253,17 +1302,26 @@ fn view_bar_compress_group<'a>(
             );
     }
     let can_replace = panel.session.can_replace_original();
+    let (toggle_label, toggle_checked, toggle_msg) = if can_replace {
+        (
+            t!("compress.replace_original").into_owned(),
+            panel.session.replace_original(),
+            Message::CompressToggleReplaceOriginal,
+        )
+    } else {
+        (
+            t!("compress.save_next_to").into_owned(),
+            panel.session.save_next_to_source(),
+            Message::CompressToggleSaveNextTo,
+        )
+    };
     line.push(toolbar_separator(ui, ui.tokens.scaled(18.0)))
         .push(
-            text(t!("compress.replace_original").into_owned())
+            text(toggle_label)
                 .size(ui.tokens.text.caption)
                 .color(ui.palette.text_secondary.to_iced()),
         )
-        .push(toggle_switch(
-            ui,
-            panel.session.replace_original(),
-            can_replace.then_some(Message::CompressToggleReplaceOriginal),
-        ))
+        .push(toggle_switch(ui, toggle_checked, Some(toggle_msg)))
         .into()
 }
 
@@ -1299,7 +1357,8 @@ fn view_bar_estimate_group<'a>(
         compare_toggle_button(
             ui,
             panel.compare_original,
-            panel.user_interacted && panel.preview_handle.is_some(),
+            (panel.user_interacted && panel.preview_handle.is_some())
+                .then_some(Message::CompressToggleCompareOriginal),
             false,
         ),
     ]
@@ -1313,11 +1372,16 @@ fn view_bar_estimate_group<'a>(
         } else {
             ui.tokens.fonts.regular
         })
-        .wrapping(text::Wrapping::None)
+        .wrapping(if is_error {
+            text::Wrapping::WordOrGlyph
+        } else {
+            text::Wrapping::None
+        })
         .color(est_color);
 
-    let bottom_row: Element<'a, Message> = if let Some(orig_bytes) = panel.session.original_bytes()
-    {
+    let bottom_row: Element<'a, Message> = if is_error {
+        est_widget.into()
+    } else if let Some(orig_bytes) = panel.session.original_bytes() {
         row![
             text(format_bytes_compact(orig_bytes, locale))
                 .size(ui.tokens.text.caption)
@@ -1434,6 +1498,9 @@ fn view_compress_bar<'a>(
     panel: &'a CompressPanelState,
     at_top: bool,
 ) -> Element<'a, Message> {
+    if panel.is_tiff_pdf() {
+        return view_tiff_pdf_bar(app, ui, panel, at_top);
+    }
     let locale = resizer_locale(app.config.resolved_language());
     let tip_pos = if at_top {
         TooltipPosition::Bottom
@@ -1441,31 +1508,45 @@ fn view_compress_bar<'a>(
         TooltipPosition::Top
     };
     let compact = app.window_size.width < ui.tokens.scaled(COMPRESS_BAR_STACK_WIDTH);
+    let narrow = app.window_size.width < ui.tokens.scaled(COMPRESS_BAR_NARROW_WIDTH);
     let size_card = bar_group_card(ui, view_bar_size_group(ui, panel, at_top, compact));
     let compress_card = bar_group_card(ui, view_bar_compress_group(ui, panel));
     let info_card = view_bar_estimate_group(ui, panel, locale);
     let actions = view_compress_bar_actions(app, ui, panel, tip_pos);
 
-    let controls_col: Element<'a, Message> = if compact {
-        column![size_card, compress_card, actions]
-            .spacing(6)
-            .align_x(Horizontal::Left)
-            .into()
-    } else {
+    let content: Element<'a, Message> = if narrow {
         column![
             size_card,
-            row![compress_card, actions]
-                .spacing(6)
+            compress_card,
+            row![info_card, actions]
+                .spacing(8)
                 .align_y(Vertical::Center),
         ]
         .spacing(6)
-        .align_x(Horizontal::Left)
+        .align_x(Horizontal::Center)
         .into()
+    } else {
+        let controls_col: Element<'a, Message> = if compact {
+            column![size_card, compress_card, actions]
+                .spacing(6)
+                .align_x(Horizontal::Left)
+                .into()
+        } else {
+            column![
+                size_card,
+                row![compress_card, actions]
+                    .spacing(6)
+                    .align_y(Vertical::Center),
+            ]
+            .spacing(6)
+            .align_x(Horizontal::Left)
+            .into()
+        };
+        row![info_card, controls_col]
+            .spacing(8)
+            .align_y(Vertical::Center)
+            .into()
     };
-    let content: Element<'a, Message> = row![info_card, controls_col]
-        .spacing(8)
-        .align_y(Vertical::Center)
-        .into();
 
     let surface_bg = ui.palette.surface.to_iced();
     let shell = container(content)
@@ -1490,6 +1571,12 @@ pub fn view_compress_panel<'a>(
     ui: &UiTheme,
     overlay: bool,
 ) -> Option<Element<'a, Message>> {
+    if let Some(pdf_export) = app.compress.pdf_export.as_ref() {
+        return Some(view_pdf_export_panel(app, ui, pdf_export, overlay));
+    }
+    if let Some(pdf_panel) = app.compress.pdf_panel.as_ref() {
+        return Some(view_pdf_compress_panel(app, ui, pdf_panel, overlay));
+    }
     let panel = app.compress.panel.as_ref()?;
     let pos = app.config.ui_layout.edit_panel_position;
     if pos == EditPanelPosition::Right {

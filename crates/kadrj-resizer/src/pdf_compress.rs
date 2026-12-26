@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -1288,11 +1289,19 @@ fn format_lopdf_open_error(err: &lopdf::Error, locale: MessageLocale) -> String 
     format!("{prefix}: {err}")
 }
 
-pub fn compress_pdf_bytes(
+pub fn compress_pdf_bytes_with_progress<F>(
     input: &[u8],
     options: PdfCompressOptions,
     locale: MessageLocale,
-) -> Result<PdfCompressOutcome, String> {
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<Option<PdfCompressOutcome>, String>
+where
+    F: FnMut(u8),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let original_bytes = input.len() as u64;
     let dpi = options.dpi.clamp(36, 600);
     let quality = options.quality.clamp(1, 100);
@@ -1303,13 +1312,23 @@ pub fn compress_pdf_bytes(
             .pick("PDF защищён паролем", "PDF is password-protected")
             .to_string());
     }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    on_progress(10);
 
     let display_sizes = collect_image_display_sizes(&doc);
     let (candidate_ids, smask_counts, _mask_ids) = collect_image_candidates(&doc);
+    on_progress(15);
     let chunk_size = (rayon::current_num_threads() * 2).clamp(4, 16);
+    let total_candidates = candidate_ids.len().max(1);
+    let mut processed = 0usize;
     let mut images_optimized = 0usize;
 
     for chunk in candidate_ids.chunks(chunk_size) {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let updates: Vec<CompressedImage> = {
             let jobs: Vec<ImageJob<'_>> = chunk
                 .iter()
@@ -1324,8 +1343,15 @@ pub fn compress_pdf_bytes(
         for upd in updates {
             apply_compressed_image(&mut doc, upd);
         }
+        processed += chunk.len();
+        let pct = 15 + ((processed * 70) / total_candidates) as u8;
+        on_progress(pct.min(85));
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    on_progress(90);
     // Do not call doc.prune_objects() in lopdf 0.47 when mutating image streams in place.
     doc.compress();
 
@@ -1335,20 +1361,56 @@ pub fn compress_pdf_bytes(
         format!("{prefix}: {e}")
     })?;
 
+    on_progress(100);
     let compressed_bytes = out_bytes.len() as u64;
     if compressed_bytes >= original_bytes {
-        return Ok(PdfCompressOutcome::NotSmaller {
+        return Ok(Some(PdfCompressOutcome::NotSmaller {
             original_bytes,
             candidate_bytes: compressed_bytes,
-        });
+        }));
     }
 
-    Ok(PdfCompressOutcome::Compressed {
+    Ok(Some(PdfCompressOutcome::Compressed {
         bytes: out_bytes,
         original_bytes,
         compressed_bytes,
         images_optimized,
-    })
+    }))
+}
+
+pub fn compress_pdf_bytes(
+    input: &[u8],
+    options: PdfCompressOptions,
+    locale: MessageLocale,
+) -> Result<PdfCompressOutcome, String> {
+    let never_cancel = AtomicBool::new(false);
+    match compress_pdf_bytes_with_progress(input, options, locale, &never_cancel, |_| {})? {
+        Some(outcome) => Ok(outcome),
+        None => Err(locale
+            .pick("Операция отменена", "Operation cancelled")
+            .to_string()),
+    }
+}
+
+pub fn compress_pdf_file_with_progress<F>(
+    file_path: &Path,
+    options: PdfCompressOptions,
+    locale: MessageLocale,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<Option<PdfCompressOutcome>, String>
+where
+    F: FnMut(u8),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    on_progress(2);
+    let bytes = fs::read(to_fs_path(file_path)).map_err(|e| {
+        let prefix = locale.pick("Не удалось прочитать PDF", "Failed to read PDF");
+        format!("{prefix}: {e}")
+    })?;
+    compress_pdf_bytes_with_progress(&bytes, options, locale, cancel, on_progress)
 }
 
 pub fn compress_pdf_file_to_bytes(
@@ -1366,6 +1428,7 @@ pub fn compress_pdf_file_to_bytes(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::io::Write;
+    use std::sync::atomic::AtomicBool;
 
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
@@ -1377,8 +1440,9 @@ pub(crate) mod tests {
 
     use super::{
         FlateParms, MAX_STATE_STACK, PdfCompressOptions, PdfCompressOutcome,
-        collect_image_display_sizes, compress_pdf_bytes, decode_flate_pixels,
-        format_compressed_stem, paeth_predictor, unfilter_png, unfilter_tiff_8,
+        collect_image_display_sizes, compress_pdf_bytes, compress_pdf_bytes_with_progress,
+        decode_flate_pixels, format_compressed_stem, paeth_predictor, unfilter_png,
+        unfilter_tiff_8,
     };
 
     fn flate_compress(data: &[u8]) -> Vec<u8> {
@@ -2042,6 +2106,31 @@ pub(crate) mod tests {
             lab_stream.dict.get(b"Filter").unwrap().as_name().unwrap(),
             b"FlateDecode"
         );
+    }
+
+    #[test]
+    fn compress_pdf_reports_monotonic_progress_and_honors_cancel() {
+        let input = sample_compressible_pdf();
+        let opts = PdfCompressOptions {
+            dpi: 144,
+            quality: 75,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut steps = Vec::new();
+        let res =
+            compress_pdf_bytes_with_progress(&input, opts, MessageLocale::En, &cancel, |pct| {
+                steps.push(pct);
+            })
+            .unwrap();
+        assert!(matches!(res, Some(PdfCompressOutcome::Compressed { .. })));
+        assert_eq!(steps.last().copied(), Some(100));
+        assert!(steps.windows(2).all(|w| w[0] <= w[1]));
+
+        let cancelled = AtomicBool::new(true);
+        let aborted =
+            compress_pdf_bytes_with_progress(&input, opts, MessageLocale::En, &cancelled, |_| {})
+                .unwrap();
+        assert!(aborted.is_none());
     }
 
     pub(crate) fn sample_compressible_pdf() -> Vec<u8> {

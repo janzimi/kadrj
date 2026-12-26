@@ -83,7 +83,8 @@ pub enum ResizerFormat {
 pub enum ResizerResizeMode {
     #[default]
     Width,
-    MaxSide,
+    #[serde(alias = "max_side")]
+    Height,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +105,7 @@ pub struct ResizerConfig {
     pub pdf_compress_replace: bool,
     pub enable_images_to_pdf: bool,
     pub images_to_pdf_use_originals: bool,
+    pub enable_tiff_to_pdf: bool,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -124,6 +126,7 @@ impl Default for ResizerConfig {
             pdf_compress_replace: false,
             enable_images_to_pdf: true,
             images_to_pdf_use_originals: false,
+            enable_tiff_to_pdf: true,
             other: BTreeMap::new(),
         }
     }
@@ -594,6 +597,7 @@ mod tests {
         assert_eq!(report.config.resizer.format, ResizerFormat::Jpg);
         assert_eq!(report.config.resizer.resize_mode, ResizerResizeMode::Width);
         assert_eq!(report.config.resizer.quality, 1);
+        assert!(report.config.resizer.enable_tiff_to_pdf);
 
         report.config.save_to(&cfg_path).unwrap();
         let saved_val: Value =

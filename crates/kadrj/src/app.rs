@@ -39,7 +39,7 @@ use kadrj_platform::{
     detect_preloader_budget_bytes, detect_system_prefs, folder_position_state, move_to_trash,
     open_allowed_url, open_local_path, paste_rgba_image, query_folder_sort_async, query_monitors,
 };
-use kadrj_resizer::OutputFormat;
+use kadrj_resizer::{OutputFormat, ResizeMode};
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, IconName, MAX_UI_SCALE_PERCENT,
     MIN_UI_SCALE_PERCENT, ThemePalette, ThemeVariant, ToastTone, UiTheme, UiTokens, action_button,
@@ -47,13 +47,15 @@ use kadrj_ui::{
 };
 use kadrj_viewer::{
     ActionId, Binding, CatalogSort, CropPreset, CropUnits, DEFAULT_SVG_MAX_RENDER_SIDE,
-    DEFAULT_ZOOM_STEP, DecodedMedia, EditOp, FitResult, FolderCatalog, FolderWatcher, ImageFitter,
-    InputMode, Keymap, MAX_COMPRESS_SIDE, MediaKind, MediaProperties, MouseButton, MouseInput,
-    OrientedRect, PhysicalKey, PreloadOutcome, Preloader, QatActionId, ReservedSpace, ResizePreset,
-    ResizePresetAxis, ResizeUnits, RgbaFrame, SizeUnits, TargetPage, TitleContext, TitleToken,
-    ToolActionId, ViewportSize, WatchEvent, ZoomMode, classify_path, decode_image_path,
-    format_label_from_path, format_title, read_properties, reorder_tool_action,
-    reset_bottom_bar_layout, set_action_placement, toggle_qat_action, toggle_token,
+    DEFAULT_ZOOM_STEP, DecodedMedia, DocExportKind, EditOp, FitResult, FolderCatalog,
+    FolderWatcher, ImageFitter, InputMode, Keymap, MAX_COMPRESS_SIDE, MAX_PDF_COMPRESS_DPI,
+    MIN_PDF_COMPRESS_DPI, MediaKind, MediaProperties, MouseButton, MouseInput, OrientedRect,
+    PdfExportScope, PdfExportSizeMode, PdfQualityProfile, PdfSaveMode, PhysicalKey, PreloadOutcome,
+    Preloader, QatActionId, ReservedSpace, ResizePreset, ResizePresetAxis, ResizeUnits, RgbaFrame,
+    SizeUnits, TargetPage, TitleContext, TitleToken, ToolActionId, ViewportSize, WatchEvent,
+    ZoomMode, classify_path, decode_image_path, format_label_from_path, format_title,
+    read_properties, reorder_tool_action, reset_bottom_bar_layout, set_action_placement,
+    toggle_qat_action, toggle_token,
 };
 use rust_i18n::t;
 
@@ -61,7 +63,10 @@ use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_ca
 use crate::compress_flow::{CompressEstimateResult, CompressState, LiveCompressResult};
 use crate::compress_panel::view_compress_panel;
 use crate::edit_canvas::{EditOverlay, EditOverlayCanvas};
-use crate::edit_flow::{ActiveEditModeKind, EditSaveResult, EditState, PendingUnsavedAction};
+use crate::edit_flow::{
+    ActiveEditModeKind, EditSaveResult, EditState, PendingUnsavedAction,
+    filter_edit_mode_for_file_switch,
+};
 use crate::edit_panels::view_active_edit_panel;
 use crate::input::{map_modifiers, map_physical_key};
 use crate::overlays::{
@@ -69,6 +74,11 @@ use crate::overlays::{
     rel_permille_from_ratio, view_active_popover, view_boundary_nav_confirm_dialog,
     view_edge_nav_buttons, view_floating_toolbar, view_unsaved_edits_dialog,
 };
+use crate::pdf_compress_flow::{
+    PdfCompressCommitResult, PdfCompressEstimateResult, TiffPdfExportResult, TiffPdfPreviewResult,
+};
+use crate::pdf_compress_panel::view_progress_overlay;
+use crate::pdf_export_flow::PdfExportCompletedResult;
 use crate::settings_sections::parse_hex_accent;
 use crate::settings_view::{
     SettingsTab, reset_tab_defaults, view_reset_all_confirm_dialog, view_settings_overlay,
@@ -100,7 +110,7 @@ const SVG_OVERSCAN_PX: f32 = 96.0;
 const TIFF_THUMB_WINDOW_RADIUS: usize = 5;
 const TIFF_THUMB_MAX_BATCH: usize = 14;
 const WHEEL_PAGE_ACCUM_RESET_MS: u64 = 350;
-const PDF_RESERVED: ReservedSpace = ReservedSpace::new(20.0, 20.0, 20.0, 20.0);
+pub(crate) const PDF_RESERVED: ReservedSpace = ReservedSpace::new(20.0, 20.0, 20.0, 20.0);
 const EDIT_RESERVED: ReservedSpace = ReservedSpace::new(24.0, 24.0, 24.0, 24.0);
 const FULLSCREEN_HIDE_SECS: u64 = 2;
 const OSD_VISIBLE_MS: u64 = 1200;
@@ -234,6 +244,14 @@ pub enum Message {
     SetResizerQuality(u8),
     ToggleResizerNoUpscale,
     ToggleResizerDeleteOriginals,
+    SetResizerPdfDpi(String),
+    SetResizerPdfQuality(u8),
+    ToggleResizerPdfReplace,
+    ToggleResizerPdfMultipageFolder,
+    ToggleResizerDeletePdfOriginals,
+    ToggleResizerEnableImagesToPdf,
+    ToggleResizerImagesToPdfUseOriginals,
+    ToggleResizerEnableTiffToPdf,
     OpenResetAllConfirm,
     CancelResetAllConfirm,
     ConfirmResetAllSettings,
@@ -357,6 +375,62 @@ pub enum Message {
     CompressReset,
     CompressCancel,
     CompressCommit,
+    CompressToggleSaveNextTo,
+    PdfCompressDpiChanged(String),
+    PdfCompressApplyProfile(PdfQualityProfile),
+    PdfCompressSetQuality(u8),
+    PdfCompressQualityReleased,
+    PdfCompressSetSaveMode(PdfSaveMode),
+    PdfCompressToggleCompare,
+    PdfCompressEstimateReady(PdfCompressEstimateResult),
+    PdfCompressPreviewAllocated {
+        seq: u64,
+        generation: u64,
+        page_index: usize,
+        handle: ImageHandle,
+        allocation: Option<Allocation>,
+    },
+    PdfCompressSaveDefaults,
+    PdfCompressReset,
+    PdfCompressCommit,
+    PdfCompressSaveAsPicked(Option<PathBuf>),
+    PdfCompressCommitted(PdfCompressCommitResult),
+    OpenTiffPdfExport,
+    OpenTiffExport,
+    TiffPdfApplyProfile(PdfQualityProfile),
+    TiffPdfDpiChanged(String),
+    TiffPdfSetQuality(u8),
+    TiffPdfQualityReleased,
+    TiffPdfToggleSaveNextTo,
+    TiffPdfSaveDefaults,
+    TiffPdfPreviewReady(TiffPdfPreviewResult),
+    TiffPdfPreviewAllocated {
+        seq: u64,
+        generation: u64,
+        handle: ImageHandle,
+        allocation: Option<Allocation>,
+    },
+    TiffPdfExportCommit,
+    TiffPdfSaveAsPicked(Option<PathBuf>),
+    TiffPdfExportCompleted(TiffPdfExportResult),
+    OpenPdfCompress,
+    OpenPdfExport,
+    PdfExportSetFormat(OutputFormat),
+    PdfExportSetQuality(u8),
+    PdfExportSetSizeMode(PdfExportSizeMode),
+    PdfExportApplyDpiPreset(u32),
+    PdfExportDpiChanged(String),
+    PdfExportPxChanged(String),
+    PdfExportApplyPxTarget(Option<u32>),
+    PdfExportSetResizeMode(ResizeMode),
+    PdfExportSetScope(PdfExportScope),
+    PdfExportToggleSaveNextTo,
+    PdfExportToggleSubfolder,
+    PdfExportSaveDefaults,
+    PdfExportReset,
+    PdfExportCommit,
+    PdfExportTargetPicked(Option<PathBuf>),
+    PdfExportCompleted(PdfExportCompletedResult),
 }
 
 struct BgScanResult {
@@ -628,6 +702,7 @@ pub struct KadrjApp {
     pub(crate) settings_fixed_width: String,
     pub(crate) settings_fixed_height: String,
     pub(crate) settings_resizer_width: String,
+    pub(crate) settings_pdf_dpi: String,
     pub(crate) settings_accent_picker_open: bool,
     pub(crate) settings_reset_confirm: bool,
     pub(crate) pending_boundary_nav: Option<PendingBoundaryNav>,
@@ -731,6 +806,7 @@ struct BootInit {
     initial_fixed_width: String,
     initial_fixed_height: String,
     initial_resizer_width: String,
+    initial_pdf_dpi: String,
     floating_bar_hide_due: Option<Instant>,
     system_prefs: SystemPrefs,
     cached_ui_theme: UiTheme,
@@ -774,6 +850,7 @@ impl KadrjApp {
         let initial_fixed_width = boot.config.viewer.fixed_window_width.to_string();
         let initial_fixed_height = boot.config.viewer.fixed_window_height.to_string();
         let initial_resizer_width = boot.config.resizer.target_width.to_string();
+        let initial_pdf_dpi = boot.config.resizer.pdf_compress_dpi.to_string();
         let now = Instant::now();
         let autohide_secs = boot.config.ui_layout.floating_toolbar_autohide_secs;
         let floating_bar_hide_due =
@@ -798,6 +875,7 @@ impl KadrjApp {
             initial_fixed_width,
             initial_fixed_height,
             initial_resizer_width,
+            initial_pdf_dpi,
             floating_bar_hide_due,
             system_prefs,
             cached_ui_theme,
@@ -913,6 +991,7 @@ impl KadrjApp {
             settings_fixed_width: init.initial_fixed_width,
             settings_fixed_height: init.initial_fixed_height,
             settings_resizer_width: init.initial_resizer_width,
+            settings_pdf_dpi: init.initial_pdf_dpi,
             settings_accent_picker_open: false,
             settings_reset_confirm: false,
             pending_boundary_nav: None,
@@ -1515,6 +1594,7 @@ impl KadrjApp {
             self.settings_fixed_width = disk_config.viewer.fixed_window_width.to_string();
             self.settings_fixed_height = disk_config.viewer.fixed_window_height.to_string();
             self.settings_resizer_width = disk_config.resizer.target_width.to_string();
+            self.settings_pdf_dpi = disk_config.resizer.pdf_compress_dpi.to_string();
             self.config = disk_config;
             self.refresh_ui_theme();
             self.reset_floating_bar_autohide();
@@ -1810,9 +1890,8 @@ impl KadrjApp {
         self.capture_stale_visual();
         self.frame_state.pending_image = None;
         let is_pdf_target = classify_path(&path) == Some(MediaKind::Pdf);
-        let preserve_edit_mode = (!is_pdf_target)
-            .then(|| self.take_edit_mode_for_file_switch())
-            .flatten();
+        let preserve_edit_mode =
+            filter_edit_mode_for_file_switch(self.take_edit_mode_for_file_switch(), is_pdf_target);
         self.pending_boundary_nav = None;
         self.pending_tiff_state = None;
         let saved_state = self
@@ -1836,8 +1915,8 @@ impl KadrjApp {
         self.source_rgba = None;
         self.active_rgba = None;
         self.active_properties = None;
-        self.reset_edit_state_for_switch(preserve_edit_mode);
-        if preserve_edit_mode.is_none() && !is_pdf_target {
+        self.reset_edit_state_for_switch(preserve_edit_mode, is_pdf_target);
+        if preserve_edit_mode.is_none() {
             self.maybe_restore_sidebar_after_edit();
         }
         self.pending_target_page = effective_target;
@@ -2321,6 +2400,7 @@ impl KadrjApp {
             self.pdf_region_debounce = None;
             let pages_task = self.sync_pdf_visible_pages(false);
             self.sync_pdf_highres_regions();
+            self.refresh_pdf_compress_preview_for_zoom();
             pages_task
         } else {
             self.pdf_zoom_debounce =
@@ -2329,7 +2409,7 @@ impl KadrjApp {
         }
     }
 
-    fn pdf_page_render_key(metric: PdfPageMetric, zoom: f32) -> PdfRenderKey {
+    pub(crate) fn pdf_page_render_key(metric: PdfPageMetric, zoom: f32) -> PdfRenderKey {
         let raw_w = metric.render_width_for_zoom(zoom, 1.25);
         let aspect = f64::from(metric.height_pt) / f64::from(metric.width_pt.max(1.0));
         let max_w_for_h = (f64::from(PDF_INTERACTIVE_MAX_SIDE) / aspect.max(0.1))
@@ -2719,10 +2799,26 @@ impl KadrjApp {
                 self.edit.pending_unsaved = Some(PendingUnsavedAction::SelectPage(page_index));
                 return Task::none();
             }
-            let preserve_edit_mode = self.take_edit_mode_for_file_switch();
-            self.reset_edit_state_for_switch(preserve_edit_mode);
-            if preserve_edit_mode.is_none() {
-                self.maybe_restore_sidebar_after_edit();
+            let keep_tiff_export = self
+                .compress
+                .pdf_export
+                .as_ref()
+                .is_some_and(|panel| panel.session.kind() == DocExportKind::Tiff);
+            if !keep_tiff_export {
+                let preserve_edit_mode = if self
+                    .compress
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.tiff_session.is_some())
+                {
+                    self.active_edit_mode_kind()
+                } else {
+                    self.take_edit_mode_for_file_switch()
+                };
+                self.reset_edit_state_for_switch(preserve_edit_mode, false);
+                if preserve_edit_mode.is_none() {
+                    self.maybe_restore_sidebar_after_edit();
+                }
             }
         }
         self.current_page = page_index;
@@ -2731,6 +2827,7 @@ impl KadrjApp {
         let scroll_task = self.ensure_filmstrip_item_visible(false);
 
         if self.is_pdf_active() {
+            self.on_pdf_page_changed_for_preview();
             let is_continuous = matches!(
                 self.config.viewer.pdf_view_mode,
                 PdfViewMode::Continuous | PdfViewMode::ContinuousSpread
@@ -2764,10 +2861,21 @@ impl KadrjApp {
         scroll_task
     }
 
-    fn enqueue_folder_thumbs(&mut self) {
-        self.file_thumbs.clear();
-        self.file_thumb_worker.reset_for_folder();
-        self.file_thumb_generation = self.pdf_cache.reset_file_thumbs();
+    fn enqueue_folder_thumbs(&mut self, same_folder: bool) {
+        if same_folder {
+            let valid: HashSet<&Path> = self
+                .catalog
+                .entries()
+                .iter()
+                .map(|entry| entry.path.as_path())
+                .collect();
+            self.file_thumbs
+                .retain(|path, _| valid.contains(path.as_path()));
+        } else {
+            self.file_thumbs.clear();
+            self.file_thumb_worker.reset_for_folder();
+            self.file_thumb_generation = self.pdf_cache.reset_file_thumbs();
+        }
 
         let focus_idx = self.catalog.current_index().unwrap_or(0);
         let mut indices: Vec<usize> = (0..self.catalog.len()).collect();
@@ -2777,6 +2885,9 @@ impl KadrjApp {
         let mut pdf_paths = Vec::new();
         for idx in indices {
             let entry = &self.catalog.entries()[idx];
+            if same_folder && self.file_thumbs.contains_key(&entry.path) {
+                continue;
+            }
             if entry.kind == MediaKind::Pdf {
                 pdf_paths.push(entry.path.clone());
             } else {
@@ -2793,8 +2904,14 @@ impl KadrjApp {
             && let Ok(scan) = rx.try_recv()
         {
             self.catalog_rx = None;
+            let same_folder =
+                self.catalog.dir().is_some() && self.catalog.dir() == scan.catalog.dir();
             self.catalog = scan.catalog;
-            self.enqueue_folder_thumbs();
+            if let Some(active) = self.active_path.as_deref() {
+                let _ = self.catalog.select_path(active);
+            }
+            self.compress.prune_missing_files();
+            self.enqueue_folder_thumbs(same_folder);
             if self.active_path.is_none()
                 && let Some(first) = self.catalog.current()
             {
@@ -2932,6 +3049,9 @@ impl KadrjApp {
         self.clamp_pdf_scroll();
         tasks.push(self.sync_pdf_visible_pages(true));
         tasks.push(self.ensure_filmstrip_item_visible(true));
+        if self.edit.pending_reopen_mode.is_some() {
+            tasks.push(self.reopen_pending_edit_mode());
+        }
     }
 
     fn poll_preload_and_pdf(&mut self, tasks: &mut Vec<Task<Message>>) {
@@ -2968,6 +3088,9 @@ impl KadrjApp {
                     self.is_loading = false;
                     self.load_error = Some(error.to_string());
                     self.frame_state.stale_visual = None;
+                    self.edit.active_tool = None;
+                    self.compress.close_panel();
+                    self.edit.pending_reopen_mode = None;
                     self.maybe_restore_sidebar_after_edit();
                 }
                 PdfCacheEvent::PageReady {
@@ -3007,6 +3130,16 @@ impl KadrjApp {
                         path,
                         ImageHandle::from_rgba(page.width, page.height, page.pixels.clone()),
                     );
+                }
+                PdfCacheEvent::PreviewPageReady {
+                    generation,
+                    seq,
+                    page_index,
+                    page,
+                } if generation == self.pdf_generation => {
+                    if let Some(task) = self.handle_pdf_preview_page_ready(seq, page_index, &page) {
+                        tasks.push(task);
+                    }
                 }
                 PdfCacheEvent::PageFailed {
                     generation, error, ..
@@ -3074,6 +3207,7 @@ impl KadrjApp {
             self.pdf_region_debounce = None;
             tasks.push(self.sync_pdf_visible_pages(false));
             self.sync_pdf_highres_regions();
+            self.refresh_pdf_compress_preview_for_zoom();
         }
         if let Some(due) = self.pdf_region_debounce
             && now >= due
@@ -3435,6 +3569,7 @@ impl KadrjApp {
         {
             self.current_page = active;
             self.sync_page_input();
+            self.on_pdf_page_changed_for_preview();
             tasks.push(self.ensure_filmstrip_item_visible(false));
         }
         tasks.push(self.sync_pdf_visible_pages(false));
@@ -3894,6 +4029,8 @@ impl KadrjApp {
         {
             if let Some(panel) = self.compress.panel.as_mut() {
                 panel.compare_original = !panel.compare_original;
+            } else if let Some(pdf_panel) = self.compress.pdf_panel.as_mut() {
+                pdf_panel.compare_original = !pdf_panel.compare_original;
             }
             return Task::none();
         }
@@ -5042,6 +5179,49 @@ impl KadrjApp {
                 self.config.resizer.delete_originals = !self.config.resizer.delete_originals;
                 self.persist();
             }
+            Message::SetResizerPdfDpi(raw) => {
+                let digits: String = raw.chars().filter(char::is_ascii_digit).take(3).collect();
+                self.settings_pdf_dpi.clone_from(&digits);
+                if let Ok(val) = digits.parse::<u32>()
+                    && (MIN_PDF_COMPRESS_DPI..=MAX_PDF_COMPRESS_DPI).contains(&val)
+                {
+                    self.config.resizer.pdf_compress_dpi = val;
+                    self.persist();
+                }
+            }
+            Message::SetResizerPdfQuality(quality) => {
+                self.config.resizer.pdf_compress_quality = (*quality).clamp(1, 100);
+                self.persist();
+            }
+            Message::ToggleResizerPdfReplace => {
+                self.config.resizer.pdf_compress_replace =
+                    !self.config.resizer.pdf_compress_replace;
+                self.persist();
+            }
+            Message::ToggleResizerPdfMultipageFolder => {
+                self.config.resizer.pdf_multipage_folder =
+                    !self.config.resizer.pdf_multipage_folder;
+                self.persist();
+            }
+            Message::ToggleResizerDeletePdfOriginals => {
+                self.config.resizer.delete_pdf_originals =
+                    !self.config.resizer.delete_pdf_originals;
+                self.persist();
+            }
+            Message::ToggleResizerEnableImagesToPdf => {
+                self.config.resizer.enable_images_to_pdf =
+                    !self.config.resizer.enable_images_to_pdf;
+                self.persist();
+            }
+            Message::ToggleResizerImagesToPdfUseOriginals => {
+                self.config.resizer.images_to_pdf_use_originals =
+                    !self.config.resizer.images_to_pdf_use_originals;
+                self.persist();
+            }
+            Message::ToggleResizerEnableTiffToPdf => {
+                self.config.resizer.enable_tiff_to_pdf = !self.config.resizer.enable_tiff_to_pdf;
+                self.persist();
+            }
             _ => return false,
         }
         true
@@ -5082,6 +5262,7 @@ impl KadrjApp {
                 self.settings_fixed_width = self.config.viewer.fixed_window_width.to_string();
                 self.settings_fixed_height = self.config.viewer.fixed_window_height.to_string();
                 self.settings_resizer_width = self.config.resizer.target_width.to_string();
+                self.settings_pdf_dpi = self.config.resizer.pdf_compress_dpi.to_string();
                 if *tab == SettingsTab::Sidebar {
                     self.filmstrip_last_revealed = None;
                     self.apply_filmstrip_auto_visibility(self.is_multipage_active());
@@ -5110,6 +5291,7 @@ impl KadrjApp {
                 self.settings_fixed_width = self.config.viewer.fixed_window_width.to_string();
                 self.settings_fixed_height = self.config.viewer.fixed_window_height.to_string();
                 self.settings_resizer_width = self.config.resizer.target_width.to_string();
+                self.settings_pdf_dpi = self.config.resizer.pdf_compress_dpi.to_string();
                 self.settings_accent_picker_open = false;
                 self.settings_reset_confirm = false;
                 self.filmstrip_last_revealed = None;
@@ -5475,8 +5657,20 @@ impl KadrjApp {
             ToolActionId::RotateRight => self.apply_edit_op(EditOp::RotateCw),
             ToolActionId::FlipHorizontal => self.apply_edit_op(EditOp::FlipHorizontal),
             ToolActionId::FlipVertical => self.apply_edit_op(EditOp::FlipVertical),
-            ToolActionId::CropAndHorizon => self.open_crop_horizon_tool(),
-            ToolActionId::CompressResize => self.open_compress_panel(false),
+            ToolActionId::CropAndHorizon => {
+                if self.is_editing_tool_active() {
+                    self.request_exit_edit_mode()
+                } else {
+                    self.open_crop_horizon_tool()
+                }
+            }
+            ToolActionId::CompressResize => {
+                if self.is_compress_panel_open() {
+                    self.request_exit_edit_mode()
+                } else {
+                    self.open_compress_panel(false)
+                }
+            }
             other => {
                 let ver = other.planned_version().unwrap_or("v0.2");
                 self.show_toast(
@@ -5551,6 +5745,12 @@ impl KadrjApp {
             && (self.frame_state.stale_visual.is_none()
                 || self.pdf_rendered.contains_key(&self.current_page));
         if pdf_ready && let Some(layout) = &self.pdf_layout {
+            let preview_page = self
+                .compress
+                .pdf_panel
+                .as_ref()
+                .filter(|p| !p.compare_original)
+                .and_then(|p| p.preview_page_index.zip(p.preview_handle.as_ref()));
             return (
                 CanvasContent::Pdf(PdfDrawData {
                     layout,
@@ -5561,6 +5761,7 @@ impl KadrjApp {
                     rendered_pages: &self.pdf_rendered,
                     thumb_pages: &self.pdf_thumbs,
                     region_overlays: &self.pdf_regions,
+                    preview_page,
                 }),
                 BackdropMode::Auto,
             );
@@ -5568,16 +5769,28 @@ impl KadrjApp {
         if let Some(panel) = &self.compress.panel
             && !panel.compare_original
             && self.active_handle.is_some()
-            && let Some(preview_handle) = &panel.preview_handle
         {
-            return (
-                CanvasContent::Image {
-                    handle: preview_handle,
-                    overlay: None,
-                    fit: self.fit_for_compress_preview(fit, panel.preview_dims),
-                },
-                self.config.viewer.backdrop,
-            );
+            if panel.is_tiff_pdf() {
+                if let Some(preview_handle) = &panel.tiff_preview_handle {
+                    return (
+                        CanvasContent::Image {
+                            handle: preview_handle,
+                            overlay: None,
+                            fit,
+                        },
+                        self.config.viewer.backdrop,
+                    );
+                }
+            } else if let Some(preview_handle) = &panel.preview_handle {
+                return (
+                    CanvasContent::Image {
+                        handle: preview_handle,
+                        overlay: None,
+                        fit: self.fit_for_compress_preview(fit, panel.preview_dims),
+                    },
+                    self.config.viewer.backdrop,
+                );
+            }
         }
         if let Some(handle) = &self.active_handle {
             let overlay = self
@@ -5627,12 +5840,25 @@ impl KadrjApp {
                         rendered_pages,
                         thumb_pages,
                         region_overlays,
+                        preview_page: None,
                     }),
                     BackdropMode::Auto,
                 ),
             };
         }
         (CanvasContent::Empty, self.config.viewer.backdrop)
+    }
+
+    fn is_compare_original_active(&self) -> bool {
+        self.compress
+            .panel
+            .as_ref()
+            .is_some_and(|p| p.compare_original)
+            || self
+                .compress
+                .pdf_panel
+                .as_ref()
+                .is_some_and(|p| p.compare_original)
     }
 
     pub(crate) fn view_viewport(&self, ui: &UiTheme) -> Element<'_, Message> {
@@ -5732,13 +5958,17 @@ impl KadrjApp {
 
         if let Some((osd_text, _)) = &self.osd_message {
             layers = layers.push(Self::view_osd_pill(ui, osd_text));
-        } else if self
-            .compress
-            .panel
-            .as_ref()
-            .is_some_and(|p| p.compare_original)
-        {
+        } else if self.is_compare_original_active() {
             layers = layers.push(Self::view_osd_pill(ui, &t!("compress.compare_badge")));
+        }
+
+        if let Some((pct, is_saving)) = self.active_progress_overlay() {
+            layers = layers.push(view_progress_overlay(
+                ui,
+                self.config.ui_layout.panel_shadows,
+                pct,
+                is_saving,
+            ));
         }
 
         if self.drop_hovered {
@@ -5895,15 +6125,15 @@ impl KadrjApp {
         } else {
             None
         };
-        let body_area: Element<'_, Message> = if let Some(drawer) = right_drawer {
+        let mut body_layers = stack![body_row];
+        if let Some(drawer) = right_drawer {
             let right_overlay = container(drawer)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Horizontal::Right);
-            stack![body_row, right_overlay].into()
-        } else {
-            body_row.into()
-        };
+            body_layers = body_layers.push(right_overlay);
+        }
+        let body_area: Element<'_, Message> = body_layers.into();
 
         let mut root_col = column![view_top_bar(self, ui)]
             .width(Length::Fill)

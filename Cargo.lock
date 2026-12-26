@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "kadrj"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "iced",
  "kadrj-pdf",
@@ -2582,7 +2582,7 @@ dependencies = [
 
 [[package]]
 name = "kadrj-pdf"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "kadrj-platform",
  "pdfium-render",
@@ -2590,7 +2590,7 @@ dependencies = [
 
 [[package]]
 name = "kadrj-platform"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arboard",
  "directories",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "kadrj-resizer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fast_image_resize",
  "flate2",
@@ -2615,19 +2615,20 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tiff",
  "webp",
 ]
 
 [[package]]
 name = "kadrj-ui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "iced",
 ]
 
 [[package]]
 name = "kadrj-viewer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "flate2",
  "image",
@@ -2643,11 +2644,11 @@ dependencies = [
 
 [[package]]
 name = "kadrj-win-shell"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "kadrj-worker"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "kadrj-platform",
  "kadrj-resizer",

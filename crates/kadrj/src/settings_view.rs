@@ -333,13 +333,43 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         tab: SettingsTab::Compression,
         title_key: "settings.compress_target_size",
         desc_key: Some("settings.compress_target_size_desc"),
-        keywords: "compress resize width max side px no upscale сжатие размер ширина сторона",
+        keywords: "compress resize width height px no upscale сжатие размер ширина высота",
     },
     SearchEntry {
         tab: SettingsTab::Compression,
         title_key: "settings.compress_quality",
         desc_key: Some("settings.compress_quality_desc"),
         keywords: "compress quality replace delete original сжатие качество заменить оригинал",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
+        title_key: "settings.pdf_multipage_folder",
+        desc_key: Some("settings.pdf_multipage_folder_desc"),
+        keywords: "pdf tiff img images folder subfolder delete original pdf tiff фото папка подпапка удалять",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
+        title_key: "settings.compress_pdf_dpi",
+        desc_key: Some("settings.compress_pdf_dpi_desc"),
+        keywords: "pdf compress dpi quality replace tiff сжатие pdf качество заменить",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
+        title_key: "settings.enable_tiff_to_pdf",
+        desc_key: Some("settings.enable_tiff_to_pdf_desc"),
+        keywords: "tiff to pdf context menu export ос меню экспорт tiff pdf",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
+        title_key: "settings.images_to_pdf_enable",
+        desc_key: Some("settings.images_to_pdf_enable_desc"),
+        keywords: "images to pdf merge originals из фото в pdf сборка оригиналы",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
+        title_key: "settings.docs_to_pdf_planned",
+        desc_key: Some("settings.docs_to_pdf_planned_desc"),
+        keywords: "office documents docx odt xlsx ods pptx odp pdf офис документы",
     },
     SearchEntry {
         tab: SettingsTab::Input,
@@ -491,6 +521,16 @@ fn compression_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.resizer.no_upscale != def.resizer.no_upscale)
         + usize::from(cfg.resizer.quality != def.resizer.quality)
         + usize::from(cfg.resizer.delete_originals != def.resizer.delete_originals)
+        + usize::from(cfg.resizer.pdf_compress_dpi != def.resizer.pdf_compress_dpi)
+        + usize::from(cfg.resizer.pdf_compress_quality != def.resizer.pdf_compress_quality)
+        + usize::from(cfg.resizer.pdf_compress_replace != def.resizer.pdf_compress_replace)
+        + usize::from(cfg.resizer.pdf_multipage_folder != def.resizer.pdf_multipage_folder)
+        + usize::from(cfg.resizer.delete_pdf_originals != def.resizer.delete_pdf_originals)
+        + usize::from(cfg.resizer.enable_images_to_pdf != def.resizer.enable_images_to_pdf)
+        + usize::from(
+            cfg.resizer.images_to_pdf_use_originals != def.resizer.images_to_pdf_use_originals,
+        )
+        + usize::from(cfg.resizer.enable_tiff_to_pdf != def.resizer.enable_tiff_to_pdf)
 }
 
 fn input_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
@@ -617,6 +657,14 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.resizer.no_upscale = def.resizer.no_upscale;
             cfg.resizer.quality = def.resizer.quality;
             cfg.resizer.delete_originals = def.resizer.delete_originals;
+            cfg.resizer.pdf_compress_dpi = def.resizer.pdf_compress_dpi;
+            cfg.resizer.pdf_compress_quality = def.resizer.pdf_compress_quality;
+            cfg.resizer.pdf_compress_replace = def.resizer.pdf_compress_replace;
+            cfg.resizer.pdf_multipage_folder = def.resizer.pdf_multipage_folder;
+            cfg.resizer.delete_pdf_originals = def.resizer.delete_pdf_originals;
+            cfg.resizer.enable_images_to_pdf = def.resizer.enable_images_to_pdf;
+            cfg.resizer.images_to_pdf_use_originals = def.resizer.images_to_pdf_use_originals;
+            cfg.resizer.enable_tiff_to_pdf = def.resizer.enable_tiff_to_pdf;
         }
         SettingsTab::Input => {
             cfg.viewer.wheel_image = def.viewer.wheel_image;
@@ -1027,10 +1075,15 @@ mod tests {
         cfg.viewer.loop_folder = true;
         cfg.theme = ThemePreference::Light;
         cfg.resizer.quality = 80;
+        cfg.resizer.pdf_compress_dpi = 200;
+        cfg.resizer.images_to_pdf_use_originals = true;
+        cfg.resizer.enable_tiff_to_pdf = false;
+        cfg.resizer.pdf_multipage_folder = false;
+        cfg.resizer.delete_pdf_originals = true;
 
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 2);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
-        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 1);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 6);
 
         reset_tab_defaults(&mut cfg, SettingsTab::Compression);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 0);
@@ -1048,6 +1101,12 @@ mod tests {
         apply_locale(LanguageMode::En);
         let pdf_hits = filter_search_entries("pdf");
         assert!(pdf_hits.iter().any(|e| e.tab == SettingsTab::Viewer));
+        let folder_hits = filter_search_entries("subfolder");
+        assert!(
+            folder_hits
+                .iter()
+                .any(|e| e.tab == SettingsTab::Compression)
+        );
         assert!(filter_search_entries("   ").is_empty());
     }
 }

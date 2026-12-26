@@ -34,7 +34,7 @@ pub const fn output_to_resizer_format(format: OutputFormat) -> ResizerFormat {
 pub const fn resizer_mode_to_resize_mode(mode: ResizerResizeMode) -> ResizeMode {
     match mode {
         ResizerResizeMode::Width => ResizeMode::Width,
-        ResizerResizeMode::MaxSide => ResizeMode::MaxSide,
+        ResizerResizeMode::Height => ResizeMode::Height,
     }
 }
 
@@ -42,7 +42,7 @@ pub const fn resizer_mode_to_resize_mode(mode: ResizerResizeMode) -> ResizeMode 
 pub const fn resize_mode_to_resizer_mode(mode: ResizeMode) -> ResizerResizeMode {
     match mode {
         ResizeMode::Width => ResizerResizeMode::Width,
-        ResizeMode::MaxSide => ResizerResizeMode::MaxSide,
+        ResizeMode::Height | ResizeMode::MaxSide => ResizerResizeMode::Height,
     }
 }
 
@@ -143,6 +143,7 @@ pub struct CompressSession {
     format: OutputFormat,
     quality: u8,
     replace_original: bool,
+    save_next_to_source: bool,
 }
 
 impl CompressSession {
@@ -158,6 +159,7 @@ impl CompressSession {
             quality: defaults.quality,
             // Inside KadrJ, replace original by default for editable formats (with Ctrl+Z undo).
             replace_original: source.can_replace_original,
+            save_next_to_source: false,
             defaults,
         }
     }
@@ -218,6 +220,11 @@ impl CompressSession {
     }
 
     #[must_use]
+    pub const fn save_next_to_source(&self) -> bool {
+        self.save_next_to_source
+    }
+
+    #[must_use]
     pub const fn from_edit_flow(&self) -> bool {
         self.source.from_edit_flow
     }
@@ -271,6 +278,7 @@ impl CompressSession {
             && self.format == self.defaults.format
             && self.quality == self.defaults.quality
             && self.replace_original == self.source.can_replace_original
+            && !self.save_next_to_source
     }
 
     pub fn set_format(&mut self, format: OutputFormat) -> bool {
@@ -364,6 +372,14 @@ impl CompressSession {
         true
     }
 
+    pub const fn set_save_next_to_source(&mut self, enabled: bool) -> bool {
+        if self.save_next_to_source == enabled {
+            return false;
+        }
+        self.save_next_to_source = enabled;
+        true
+    }
+
     pub fn reset(&mut self) -> bool {
         if self.is_default() {
             return false;
@@ -373,14 +389,19 @@ impl CompressSession {
         self.format = self.defaults.format;
         self.quality = self.defaults.quality;
         self.replace_original = self.source.can_replace_original;
+        self.save_next_to_source = false;
         true
     }
 
     pub fn apply_to_explorer_config(&self, cfg: &mut ResizerConfig) {
-        let (out_w, _) = self.output_dimensions();
+        let (out_w, out_h) = self.output_dimensions();
+        let (target_px, mode) = match self.resize.preset_axis() {
+            ResizePresetAxis::Width => (out_w, ResizerResizeMode::Width),
+            ResizePresetAxis::Height => (out_h, ResizerResizeMode::Height),
+        };
         cfg.format = output_to_resizer_format(self.format);
-        cfg.target_width = out_w.clamp(1, MAX_COMPRESS_SIDE);
-        cfg.resize_mode = ResizerResizeMode::Width;
+        cfg.target_width = target_px.clamp(1, MAX_COMPRESS_SIDE);
+        cfg.resize_mode = mode;
         cfg.quality = self.quality.clamp(1, 100);
         cfg.no_upscale = self.resize.no_upscale();
     }
@@ -411,12 +432,12 @@ mod tests {
         assert_eq!(format_quick_badge(&cfg), "PNG · 1600px");
 
         cfg.format = ResizerFormat::Webp;
-        cfg.resize_mode = ResizerResizeMode::MaxSide;
+        cfg.resize_mode = ResizerResizeMode::Height;
         cfg.quality = 82;
         assert_eq!(format_quick_badge(&cfg), "WebP · 1600px · 82%");
         let settings = resizer_config_to_settings(&cfg);
         assert_eq!(settings.format, OutputFormat::Webp);
-        assert_eq!(settings.resize_mode, ResizeMode::MaxSide);
+        assert_eq!(settings.resize_mode, ResizeMode::Height);
         assert_eq!(settings.quality, 82);
     }
 
@@ -440,6 +461,11 @@ mod tests {
         let mut session = CompressSession::new(source, &cfg);
         assert!(!session.replace_original());
         assert!(!session.set_replace_original(true));
+        assert!(!session.save_next_to_source());
+        assert!(session.set_save_next_to_source(true));
+        assert!(!session.is_default());
+        assert!(session.reset());
+        assert!(!session.save_next_to_source());
         assert_eq!(session.output_dimensions(), (1200, 2400));
         assert!(!session.has_size_change());
         assert!(session.is_default());
@@ -474,13 +500,13 @@ mod tests {
 
         let mut explorer_cfg = ResizerConfig {
             delete_originals: false,
-            resize_mode: ResizerResizeMode::MaxSide,
+            resize_mode: ResizerResizeMode::Width,
             ..ResizerConfig::default()
         };
         session.apply_to_explorer_config(&mut explorer_cfg);
         assert_eq!(explorer_cfg.format, ResizerFormat::Png);
-        assert_eq!(explorer_cfg.target_width, 960);
-        assert_eq!(explorer_cfg.resize_mode, ResizerResizeMode::Width);
+        assert_eq!(explorer_cfg.target_width, 1920);
+        assert_eq!(explorer_cfg.resize_mode, ResizerResizeMode::Height);
         assert_eq!(explorer_cfg.quality, 60);
         assert!(!explorer_cfg.delete_originals);
 

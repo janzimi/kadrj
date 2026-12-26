@@ -95,6 +95,7 @@ pub fn parse_legacy_json(raw_text: &str) -> Result<KadrjConfig, String> {
             pdf_compress_replace: legacy.pdf_compress_replace,
             enable_images_to_pdf: legacy.enable_images_to_pdf,
             images_to_pdf_use_originals: legacy.images_to_pdf_use_originals,
+            enable_tiff_to_pdf: true,
             other: BTreeMap::new(),
         },
         ..KadrjConfig::default()
@@ -187,7 +188,7 @@ mod tests {
         let cfg = report.config;
         assert_eq!(cfg.resizer.format, ResizerFormat::Webp);
         assert_eq!(cfg.resizer.target_width, 1600);
-        assert_eq!(cfg.resizer.resize_mode, ResizerResizeMode::MaxSide);
+        assert_eq!(cfg.resizer.resize_mode, ResizerResizeMode::Height);
         assert!(!cfg.resizer.no_upscale);
         assert_eq!(cfg.resizer.quality, 82);
         assert!(!cfg.resizer.delete_originals);

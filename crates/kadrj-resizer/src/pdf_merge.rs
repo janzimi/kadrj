@@ -1,17 +1,18 @@
 //! Pure-Rust image-to-PDF assembly with natural sorting and streaming output.
 
 use std::cmp::Ordering;
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
+use image::DynamicImage;
 use lopdf::{Dictionary, Document, Object, Stream};
 
-use crate::fs_ops::to_fs_path;
+use crate::fs_ops::{commit_temp_file, next_temp_path, to_fs_path};
 use crate::image_io::{flatten_to_rgb_white, open_any_image};
 use crate::jpeg_opt::encode_jpeg_rgb;
 use crate::pdf_render::is_pdf_path;
-use crate::resize::resize_to_target;
+use crate::resize::{resize_rgb_fast, resize_to_target};
 use crate::settings::{MessageLocale, ResizerSettings};
 
 const A4_SHORT_SIDE_PT: f64 = 595.28;
@@ -102,6 +103,58 @@ pub fn compute_page_size_pt(width: u32, height: u32) -> (f64, f64) {
     }
 
     (page_w.max(1.0), page_h.max(1.0))
+}
+
+#[must_use]
+pub fn compute_dpi_target_dimensions(width: u32, height: u32, dpi: u32) -> (u32, u32) {
+    let safe_w = width.max(1);
+    let safe_h = height.max(1);
+    let safe_dpi = dpi.clamp(36, 600);
+    let (page_width, page_height) = compute_page_size_pt(safe_w, safe_h);
+    let max_w = ((page_width / 72.0) * f64::from(safe_dpi)).round().max(1.0) as u32;
+    let max_h = ((page_height / 72.0) * f64::from(safe_dpi))
+        .round()
+        .max(1.0) as u32;
+    if safe_w <= max_w && safe_h <= max_h {
+        return (safe_w, safe_h);
+    }
+    let scale = (f64::from(max_w) / f64::from(safe_w)).min(f64::from(max_h) / f64::from(safe_h));
+    if !scale.is_finite() || scale >= 1.0 {
+        return (safe_w, safe_h);
+    }
+    let dst_w = ((f64::from(safe_w) * scale).round() as u32).clamp(1, safe_w);
+    let dst_h = ((f64::from(safe_h) * scale).round() as u32).clamp(1, safe_h);
+    (dst_w, dst_h)
+}
+
+pub fn prepare_dynamic_page_for_dpi(
+    img: &DynamicImage,
+    dpi: u32,
+    quality: u8,
+    locale: MessageLocale,
+) -> Result<PreparedPage, String> {
+    if img.width() == 0 || img.height() == 0 {
+        return Err(locale
+            .pick(
+                "Изображение имеет нулевой размер",
+                "Image has zero dimensions",
+            )
+            .to_string());
+    }
+    let rgb_full = flatten_to_rgb_white(img);
+    let (dst_w, dst_h) = compute_dpi_target_dimensions(rgb_full.width(), rgb_full.height(), dpi);
+    let rgb = if dst_w == rgb_full.width() && dst_h == rgb_full.height() {
+        rgb_full
+    } else {
+        resize_rgb_fast(&rgb_full, dst_w, dst_h)
+    };
+    let mut jpeg_bytes = Vec::new();
+    encode_jpeg_rgb(&rgb, &mut jpeg_bytes, quality.clamp(1, 100)).map_err(|err| err.to_string())?;
+    Ok(PreparedPage {
+        width: rgb.width(),
+        height: rgb.height(),
+        jpeg_bytes,
+    })
 }
 
 pub fn prepare_image_page(
@@ -263,21 +316,62 @@ pub fn build_pdf_bytes(pages: Vec<PreparedPage>, locale: MessageLocale) -> Resul
     Ok(out_bytes)
 }
 
+pub fn save_pdf_pages_atomic(
+    pages: Vec<PreparedPage>,
+    target_path: &Path,
+    locale: MessageLocale,
+) -> Result<u64, String> {
+    let parent = target_path.parent().unwrap_or_else(|| Path::new(""));
+    let tmp_path = next_temp_path(parent);
+    let fs_tmp = to_fs_path(&tmp_path);
+
+    let write_res = (|| -> Result<(), String> {
+        let file = File::create(&fs_tmp).map_err(|err| {
+            let prefix = locale.pick("Не удалось сохранить PDF", "Failed to save PDF");
+            format!("{prefix}: {err}")
+        })?;
+        let mut writer = BufWriter::new(file);
+        write_pdf(pages, &mut writer, locale)
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&fs_tmp);
+        return Err(err);
+    }
+
+    let out_bytes = match fs::metadata(&fs_tmp) {
+        Ok(meta) => meta.len(),
+        Err(err) => {
+            let _ = fs::remove_file(&fs_tmp);
+            let prefix = locale.pick("Не удалось сохранить PDF", "Failed to save PDF");
+            return Err(format!("{prefix}: {err}"));
+        }
+    };
+
+    commit_temp_file(&tmp_path, target_path).map_err(|err| {
+        let prefix = locale.pick("Не удалось сохранить PDF", "Failed to save PDF");
+        format!("{prefix}: {err}")
+    })?;
+
+    Ok(out_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    use image::{Rgb, RgbImage, Rgba, RgbaImage};
+    use image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
     use lopdf::Document;
 
     use crate::jpeg_opt::encode_jpeg_rgb;
     use crate::settings::{MessageLocale, ResizeMode, ResizerSettings};
 
     use super::{
-        A4_SHORT_SIDE_PT, MAX_PDF_PAGE_PT, PreparedPage, build_pdf_bytes, compute_page_size_pt,
-        natural_cmp, prepare_image_page,
+        A4_SHORT_SIDE_PT, MAX_PDF_PAGE_PT, PreparedPage, build_pdf_bytes,
+        compute_dpi_target_dimensions, compute_page_size_pt, natural_cmp,
+        prepare_dynamic_page_for_dpi, prepare_image_page, save_pdf_pages_atomic,
     };
 
     static MERGE_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -451,5 +545,37 @@ mod tests {
         assert_eq!((page.width, page.height), (400, 800));
         assert!(orig_bytes > 0);
         assert!(page.jpeg_bytes.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn dpi_target_dimensions_downscale_scans_without_upscaling_small_pages() {
+        let (w200, h200) = compute_dpi_target_dimensions(2480, 3508, 200);
+        assert!((1650..=1660).contains(&w200));
+        assert!((2335..=2345).contains(&h200));
+
+        assert_eq!(compute_dpi_target_dimensions(800, 1200, 300), (800, 1200));
+    }
+
+    #[test]
+    fn prepare_dynamic_page_for_dpi_and_atomic_save_write_clean_pdf() {
+        let dir = TempDir::new("dpi_atomic");
+        let mut rgba = RgbaImage::new(2480, 3508);
+        for px in rgba.pixels_mut() {
+            *px = Rgba([20, 60, 180, 128]);
+        }
+        let page = prepare_dynamic_page_for_dpi(
+            &DynamicImage::ImageRgba8(rgba),
+            144,
+            75,
+            MessageLocale::En,
+        )
+        .unwrap();
+        assert!(page.width <= 1200 && page.height <= 1700);
+
+        let out_pdf = dir.path.join("scan.pdf");
+        let written = save_pdf_pages_atomic(vec![page], &out_pdf, MessageLocale::En).unwrap();
+        assert!(written > 0 && out_pdf.is_file());
+        let doc = Document::load(&out_pdf).unwrap();
+        assert_eq!(doc.get_pages().len(), 1);
     }
 }

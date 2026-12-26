@@ -22,7 +22,7 @@ pub use hue_strip::{custom_accent_swatch, hue_strip};
 pub use overlays::{ToastTone, TooltipPosition, modal_dialog, toast_card, ui_tooltip};
 pub use segmented::{SegmentedOption, segmented_control};
 pub use slider::ui_slider;
-pub use split_button::split_button;
+pub use split_button::{SplitMenuItem, split_button, split_dropdown_button};
 pub use stepper::numeric_stepper;
 pub use surface::{
     card, divider, hairline_h, hairline_v, nav_item, section_card, setting_row, setting_row_item,

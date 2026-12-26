@@ -3,9 +3,10 @@ param(
     [Parameter(Mandatory = $true, Position = 0, ValueFromRemainingArguments = $true)]
     [string[]]$Paths,
     [string]$OutFile = "_context_bundle.txt",
-    [int]$MaxLines = 4000,
-    [int]$MaxKB = 150,
+    [int]$MaxLines = 5000,
+    [int]$MaxKB = 250,
     [int]$Parts = 0,
+    [switch]$NoLineNumbers,
     [switch]$Copy
 )
 
@@ -27,8 +28,13 @@ $baseName = [System.IO.Path]::GetFileNameWithoutExtension($outFullPath)
 $ext = [System.IO.Path]::GetExtension($outFullPath)
 $partFileRegex = "^$([regex]::Escape($baseName))_part\d+$([regex]::Escape($ext))$"
 
-$excludedDirs = @('.git', 'target')
-$excludedExts = @('.svg', '.png', '.ico', '.webp', '.dll', '.exe', '.rej')
+$excludedDirs = @('.git', 'target', '_local')
+$excludedExts = @(
+    '.svg', '.png', '.jpg', '.jpeg', '.webp', '.avif', '.heic',
+    '.tif', '.tiff', '.ico', '.pdf', '.dll', '.so', '.exe',
+    '.zip', '.xz', '.rej'
+)
+$excludedSuffixes = @('.tar.xz')
 
 function Test-IsOutputBundle {
     param([System.IO.FileInfo]$File)
@@ -59,6 +65,11 @@ function Test-ShouldIncludeFile {
     }
     if ($excludedExts -contains $File.Extension.ToLowerInvariant()) {
         return $false
+    }
+    foreach ($suffix in $excludedSuffixes) {
+        if ($File.Name.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
     }
     if ($File.Name.Equals('Cargo.lock', [System.StringComparison]::OrdinalIgnoreCase)) {
         return $false
@@ -131,7 +142,29 @@ foreach ($f in $unique) {
         $rel = $f.FullName -replace '\\', '/'
     }
     $text = ([System.IO.File]::ReadAllText($f.FullName, $utf8NoBom) -replace "`r`n", "`n" -replace "`r", "`n").TrimEnd("`n")
-    $block = "===== FILE: $rel =====`n$text`n`n"
+    if ($text.Length -eq 0) {
+        $fileLineCount = 0
+        $block = "===== FILE: $rel (0 lines) =====`n`n"
+    } else {
+        $fileLines = $text -split "`n"
+        $fileLineCount = $fileLines.Length
+        if ($NoLineNumbers) {
+            $body = $text
+        } else {
+            $padWidth = [math]::Max(3, $fileLineCount.ToString().Length)
+            $lineSb = [System.Text.StringBuilder]::new($text.Length + ($fileLineCount * ($padWidth + 3)))
+            for ($ln = 0; $ln -lt $fileLineCount; $ln++) {
+                if ($ln -gt 0) {
+                    [void]$lineSb.Append("`n")
+                }
+                [void]$lineSb.Append(($ln + 1).ToString().PadLeft($padWidth))
+                [void]$lineSb.Append("| ")
+                [void]$lineSb.Append($fileLines[$ln])
+            }
+            $body = $lineSb.ToString()
+        }
+        $block = "===== FILE: $rel ($fileLineCount lines) =====`n$body`n`n"
+    }
     $lineCount = ($block -split "`n").Length - 1
     $byteCount = $utf8NoBom.GetByteCount($block)
     $totalLines += $lineCount

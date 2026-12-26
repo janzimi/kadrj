@@ -32,6 +32,7 @@ impl OutputFormat {
 pub enum ResizeMode {
     #[default]
     Width,
+    Height,
     MaxSide,
 }
 
@@ -211,6 +212,14 @@ mod tests {
         let json = serde_json::to_string(&cfg).unwrap();
         let loaded: ResizerSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.resize_mode, ResizeMode::MaxSide);
+
+        let by_height = ResizerSettings {
+            resize_mode: ResizeMode::Height,
+            ..ResizerSettings::default()
+        };
+        let height_json = serde_json::to_string(&by_height).unwrap();
+        let height_loaded: ResizerSettings = serde_json::from_str(&height_json).unwrap();
+        assert_eq!(height_loaded.resize_mode, ResizeMode::Height);
     }
 
     #[test]

@@ -94,6 +94,7 @@ pub struct PdfDrawData<'a> {
     pub rendered_pages: &'a HashMap<usize, ImageHandle>,
     pub thumb_pages: &'a HashMap<usize, ImageHandle>,
     pub region_overlays: &'a HashMap<usize, (ImageHandle, [f32; 4])>,
+    pub preview_page: Option<(usize, &'a ImageHandle)>,
 }
 
 pub enum CanvasContent<'a> {
@@ -273,9 +274,13 @@ fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDraw
                 shadow_color,
             );
 
-            if let Some(handle) = pdf
-                .rendered_pages
-                .get(&page.page_index)
+            let preview_override = pdf
+                .preview_page
+                .filter(|(idx, _)| *idx == page.page_index)
+                .map(|(_, handle)| handle);
+
+            if let Some(handle) = preview_override
+                .or_else(|| pdf.rendered_pages.get(&page.page_index))
                 .or_else(|| pdf.thumb_pages.get(&page.page_index))
             {
                 frame.draw_image(rect, CanvasImage::new(handle.clone()));
@@ -283,8 +288,9 @@ fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDraw
                 frame.fill_rectangle(rect.position(), rect.size(), placeholder_bg);
             }
 
-            if let Some((ov_handle, [uv_left, uv_top, uv_right, uv_bottom])) =
-                pdf.region_overlays.get(&page.page_index)
+            if preview_override.is_none()
+                && let Some((ov_handle, [uv_left, uv_top, uv_right, uv_bottom])) =
+                    pdf.region_overlays.get(&page.page_index)
             {
                 let ov_x = px + uv_left * pw;
                 let ov_y = py + uv_top * ph;

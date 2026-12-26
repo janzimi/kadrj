@@ -15,7 +15,8 @@ use kadrj_ui::{
     ui_slider, ui_tooltip,
 };
 use kadrj_viewer::{
-    ActionId, QatActionId, ToolActionId, ZoomMode, actions_in_placement, active_qat_actions,
+    ActionId, DecodedMedia, QatActionId, ToolActionId, ZoomMode, actions_in_placement,
+    active_qat_actions,
 };
 use rust_i18n::t;
 
@@ -106,8 +107,13 @@ pub(crate) const fn is_tool_supported_for_media(
         | ToolActionId::RotateRight
         | ToolActionId::FlipHorizontal
         | ToolActionId::FlipVertical
-        | ToolActionId::CropAndHorizon
-        | ToolActionId::CompressResize => matches!(media, ActiveMediaClass::Image { .. }),
+        | ToolActionId::CropAndHorizon => matches!(media, ActiveMediaClass::Image { .. }),
+        ToolActionId::CompressResize => {
+            matches!(
+                media,
+                ActiveMediaClass::Image { .. } | ActiveMediaClass::Pdf
+            )
+        }
         ToolActionId::PdfTextOcr | ToolActionId::PdfStampSign => {
             matches!(media, ActiveMediaClass::Pdf)
         }
@@ -589,10 +595,49 @@ fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
     )
 }
 
+fn push_file_export_items<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    items: &mut Vec<Element<'a, Message>>,
+) {
+    let is_multipage_tiff = matches!(
+        app.active_media.as_deref(),
+        Some(DecodedMedia::MultiPageTiff(_))
+    );
+    if is_multipage_tiff {
+        items.push(pop_item(
+            ui,
+            Some(IconName::FilePdf),
+            t!("file.export_tiff_pdf"),
+            None,
+            false,
+            Some(Message::OpenTiffPdfExport),
+        ));
+        items.push(pop_item(
+            ui,
+            Some(IconName::Image),
+            t!("file.export_tiff_images"),
+            None,
+            false,
+            Some(Message::OpenTiffExport),
+        ));
+    }
+    if app.is_pdf_active() && app.active_path.is_some() {
+        items.push(pop_item(
+            ui,
+            Some(IconName::Image),
+            t!("file.export_pdf_images"),
+            None,
+            false,
+            Some(Message::OpenPdfExport),
+        ));
+    }
+}
+
 fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Message>> {
     let has_file = app.active_path.is_some();
     let can_save_img = !app.is_pdf_active() && app.active_rgba.is_some();
-    vec![
+    let mut items = vec![
         pop_item(
             ui,
             Some(IconName::FolderOpen),
@@ -618,6 +663,9 @@ fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Me
             false,
             can_save_img.then_some(Message::TriggerAction(ActionId::SaveAs)),
         ),
+    ];
+    push_file_export_items(app, ui, &mut items);
+    items.extend([
         divider(ui),
         pop_item(
             ui,
@@ -687,7 +735,8 @@ fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Me
             false,
             Some(Message::WindowClose),
         ),
-    ]
+    ]);
+    items
 }
 
 fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {

@@ -36,14 +36,15 @@ pub fn compute_render_width(
         && page_width_pt > 0.0
         && page_height_pt > 0.0;
 
-    let mut render_w =
-        if resize_mode == ResizeMode::MaxSide && has_valid_dims && page_height_pt > page_width_pt {
-            (f64::from(supersampled) * (f64::from(page_width_pt) / f64::from(page_height_pt)))
-                .ceil()
-                .clamp(1.0, f64::from(MAX_RENDER_DIM)) as u32
-        } else {
-            supersampled
-        };
+    let scale_by_height = resize_mode == ResizeMode::Height
+        || (resize_mode == ResizeMode::MaxSide && page_height_pt > page_width_pt);
+    let mut render_w = if has_valid_dims && scale_by_height {
+        (f64::from(supersampled) * (f64::from(page_width_pt) / f64::from(page_height_pt)))
+            .ceil()
+            .clamp(1.0, f64::from(MAX_RENDER_DIM)) as u32
+    } else {
+        supersampled
+    };
 
     if has_valid_dims {
         let ratio = f64::from(page_height_pt) / f64::from(page_width_pt);
@@ -319,6 +320,14 @@ mod tests {
         assert_eq!(
             compute_render_width(1024, ResizeMode::MaxSide, 100.0, 1000.0),
             205
+        );
+        assert_eq!(
+            compute_render_width(1024, ResizeMode::Height, 595.0, 842.0),
+            1448
+        );
+        assert_eq!(
+            compute_render_width(1024, ResizeMode::Height, 842.0, 595.0),
+            2899
         );
     }
 

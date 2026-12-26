@@ -59,6 +59,66 @@ pub(crate) struct CropHorizonTool {
 pub(crate) enum ActiveEditModeKind {
     CropHorizon,
     Compress(Option<CompressReopenSpec>),
+    DocExport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchMediaTarget {
+    SingleImage,
+    MultiPageTiff,
+    Pdf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedReopenAction {
+    None,
+    CropHorizon,
+    CompressImageOrTiff(Option<CompressReopenSpec>),
+    CompressPdf,
+    ExportPdfImages,
+    ExportTiffImages,
+}
+
+pub(crate) const fn filter_edit_mode_for_file_switch(
+    mode: Option<ActiveEditModeKind>,
+    target_is_pdf: bool,
+) -> Option<ActiveEditModeKind> {
+    match (mode, target_is_pdf) {
+        (Some(ActiveEditModeKind::CropHorizon), true) => None,
+        (Some(ActiveEditModeKind::Compress(_)), true) => Some(ActiveEditModeKind::Compress(None)),
+        (other, _) => other,
+    }
+}
+
+pub(crate) const fn resolve_reopen_action(
+    mode: Option<ActiveEditModeKind>,
+    target: SwitchMediaTarget,
+) -> ResolvedReopenAction {
+    match (mode, target) {
+        (None, _) | (Some(ActiveEditModeKind::CropHorizon), SwitchMediaTarget::Pdf) => {
+            ResolvedReopenAction::None
+        }
+        (
+            Some(ActiveEditModeKind::CropHorizon),
+            SwitchMediaTarget::SingleImage | SwitchMediaTarget::MultiPageTiff,
+        ) => ResolvedReopenAction::CropHorizon,
+        (Some(ActiveEditModeKind::Compress(_)), SwitchMediaTarget::Pdf) => {
+            ResolvedReopenAction::CompressPdf
+        }
+        (
+            Some(ActiveEditModeKind::Compress(spec)),
+            SwitchMediaTarget::SingleImage | SwitchMediaTarget::MultiPageTiff,
+        ) => ResolvedReopenAction::CompressImageOrTiff(spec),
+        (Some(ActiveEditModeKind::DocExport), SwitchMediaTarget::Pdf) => {
+            ResolvedReopenAction::ExportPdfImages
+        }
+        (Some(ActiveEditModeKind::DocExport), SwitchMediaTarget::MultiPageTiff) => {
+            ResolvedReopenAction::ExportTiffImages
+        }
+        (Some(ActiveEditModeKind::DocExport), SwitchMediaTarget::SingleImage) => {
+            ResolvedReopenAction::CompressImageOrTiff(None)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -245,10 +305,14 @@ pub(crate) fn sanitize_numeric_input(raw: &str, allow_decimal: bool, max_len: us
 
 impl KadrjApp {
     pub(crate) fn reset_edit_state(&mut self) {
-        self.reset_edit_state_for_switch(None);
+        self.reset_edit_state_for_switch(None, false);
     }
 
-    pub(crate) fn reset_edit_state_for_switch(&mut self, preserve: Option<ActiveEditModeKind>) {
+    pub(crate) fn reset_edit_state_for_switch(
+        &mut self,
+        preserve: Option<ActiveEditModeKind>,
+        target_is_pdf: bool,
+    ) {
         self.edit.history.clear();
         self.edit.active_save = None;
         self.edit.save_dialog_generation = None;
@@ -267,11 +331,11 @@ impl KadrjApp {
                     tool.apply_blink_since = None;
                 }
             }
-            Some(ActiveEditModeKind::Compress(_)) => {
+            Some(ActiveEditModeKind::Compress(_)) if !target_is_pdf => {
                 self.edit.active_tool = None;
                 self.compress.suspend_panel_for_switch();
             }
-            None => {
+            Some(ActiveEditModeKind::Compress(_) | ActiveEditModeKind::DocExport) | None => {
                 self.edit.active_tool = None;
                 self.compress.close_panel();
             }
@@ -328,6 +392,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn active_edit_mode_kind(&self) -> Option<ActiveEditModeKind> {
+        if self.compress.pdf_export.is_some() {
+            return Some(ActiveEditModeKind::DocExport);
+        }
         if self.is_compress_panel_open() {
             let spec = self
                 .active_compress_reopen_spec()
@@ -357,14 +424,29 @@ impl KadrjApp {
     }
 
     pub(crate) fn reopen_pending_edit_mode(&mut self) -> Task<Message> {
-        match self.edit.pending_reopen_mode.take() {
-            Some(ActiveEditModeKind::CropHorizon) => {
+        let target = if self.is_pdf_active() {
+            SwitchMediaTarget::Pdf
+        } else if matches!(
+            self.active_media.as_deref(),
+            Some(DecodedMedia::MultiPageTiff(_))
+        ) {
+            SwitchMediaTarget::MultiPageTiff
+        } else {
+            SwitchMediaTarget::SingleImage
+        };
+        match resolve_reopen_action(self.edit.pending_reopen_mode.take(), target) {
+            ResolvedReopenAction::None => Task::none(),
+            ResolvedReopenAction::CropHorizon => {
                 self.edit.active_tool = None;
                 self.open_crop_horizon_tool()
             }
-            Some(ActiveEditModeKind::Compress(Some(spec))) => self.reopen_compress_panel(spec),
-            Some(ActiveEditModeKind::Compress(None)) => self.open_compress_panel(false),
-            None => Task::none(),
+            ResolvedReopenAction::CompressImageOrTiff(Some(spec)) => {
+                self.reopen_compress_panel(spec)
+            }
+            ResolvedReopenAction::CompressImageOrTiff(None) => self.open_compress_panel(false),
+            ResolvedReopenAction::CompressPdf => self.open_pdf_compress_panel(),
+            ResolvedReopenAction::ExportPdfImages => self.open_pdf_export_panel(),
+            ResolvedReopenAction::ExportTiffImages => self.open_tiff_export_panel(),
         }
     }
 
@@ -1441,8 +1523,10 @@ mod tests {
     use kadrj_viewer::{HorizonSession, RgbaFrame};
 
     use super::{
-        HORIZON_PREVIEW_MAX_PIXELS, HORIZON_PREVIEW_MAX_SIDE, bounded_horizon_preview_input,
-        make_horizon_proxy, sanitize_numeric_input, should_mark_saved_after_save,
+        ActiveEditModeKind, HORIZON_PREVIEW_MAX_PIXELS, HORIZON_PREVIEW_MAX_SIDE,
+        ResolvedReopenAction, SwitchMediaTarget, bounded_horizon_preview_input,
+        filter_edit_mode_for_file_switch, make_horizon_proxy, resolve_reopen_action,
+        sanitize_numeric_input, should_mark_saved_after_save,
     };
 
     #[test]
@@ -1489,5 +1573,53 @@ mod tests {
         assert_eq!(sanitize_numeric_input("inf", true, 8), "");
         assert_eq!(sanitize_numeric_input("-45.2", true, 8), "45.2");
         assert_eq!(sanitize_numeric_input("123456789", false, 6), "123456");
+    }
+
+    #[test]
+    fn media_switch_mode_transitions_match_compatibility_matrix() {
+        assert_eq!(
+            filter_edit_mode_for_file_switch(Some(ActiveEditModeKind::CropHorizon), true),
+            None
+        );
+        assert_eq!(
+            filter_edit_mode_for_file_switch(Some(ActiveEditModeKind::CropHorizon), false),
+            Some(ActiveEditModeKind::CropHorizon)
+        );
+        assert_eq!(
+            filter_edit_mode_for_file_switch(Some(ActiveEditModeKind::Compress(None)), true),
+            Some(ActiveEditModeKind::Compress(None))
+        );
+        assert_eq!(
+            resolve_reopen_action(
+                Some(ActiveEditModeKind::Compress(None)),
+                SwitchMediaTarget::Pdf
+            ),
+            ResolvedReopenAction::CompressPdf
+        );
+        assert_eq!(
+            resolve_reopen_action(
+                Some(ActiveEditModeKind::Compress(None)),
+                SwitchMediaTarget::SingleImage
+            ),
+            ResolvedReopenAction::CompressImageOrTiff(None)
+        );
+        assert_eq!(
+            resolve_reopen_action(Some(ActiveEditModeKind::DocExport), SwitchMediaTarget::Pdf),
+            ResolvedReopenAction::ExportPdfImages
+        );
+        assert_eq!(
+            resolve_reopen_action(
+                Some(ActiveEditModeKind::DocExport),
+                SwitchMediaTarget::MultiPageTiff
+            ),
+            ResolvedReopenAction::ExportTiffImages
+        );
+        assert_eq!(
+            resolve_reopen_action(
+                Some(ActiveEditModeKind::DocExport),
+                SwitchMediaTarget::SingleImage
+            ),
+            ResolvedReopenAction::CompressImageOrTiff(None)
+        );
     }
 }

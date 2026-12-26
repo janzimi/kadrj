@@ -2,8 +2,7 @@
 
 use std::collections::HashSet;
 use std::error::Error;
-use std::fs::{self, File};
-use std::io::BufWriter;
+use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,8 +15,8 @@ use rayon::prelude::*;
 
 use crate::encode::{encode_to_temp_file, save_image_atomic};
 use crate::fs_ops::{
-    append_log_entry, commit_temp_file, is_jpeg_path, is_same_extension, next_temp_path,
-    normalize_key, panic_message, remove_file_force, reserve_named_output_path, reserve_output_dir,
+    append_log_entry, commit_temp_file, is_jpeg_path, is_same_extension, normalize_key,
+    panic_message, remove_file_force, reserve_named_output_path, reserve_output_dir,
     reserve_output_path, save_bytes_atomic, to_fs_path,
 };
 use crate::image_io::{flatten_to_rgb_white, open_any_image};
@@ -25,7 +24,7 @@ use crate::jpeg_opt::{encode_jpeg_rgb_to_vec, estimate_jpeg_quality, fit_downsca
 use crate::pdf_compress::{
     PdfCompressOptions, PdfCompressOutcome, compress_pdf_file_to_bytes, format_compressed_stem,
 };
-use crate::pdf_merge::{PreparedPage, compare_paths_naturally, prepare_image_page, write_pdf};
+use crate::pdf_merge::{compare_paths_naturally, prepare_image_page, save_pdf_pages_atomic};
 use crate::pdf_render::{
     format_page_filename, format_page_stem, is_pdf_path, load_pdfium, render_pdf_pages,
 };
@@ -473,46 +472,6 @@ fn merged_pdf_stem(first_path: &Path, count: usize) -> String {
         .unwrap_or_else(|| "document".to_string())
 }
 
-fn save_pdf_atomic(
-    pages: Vec<PreparedPage>,
-    target_path: &Path,
-    locale: MessageLocale,
-) -> Result<u64, String> {
-    let parent = target_path.parent().unwrap_or_else(|| Path::new(""));
-    let tmp_path = next_temp_path(parent);
-    let fs_tmp = to_fs_path(&tmp_path);
-
-    let write_res = (|| -> Result<(), String> {
-        let file = File::create(&fs_tmp).map_err(|e| {
-            let prefix = locale.pick("Не удалось сохранить PDF", "Failed to save PDF");
-            format!("{prefix}: {e}")
-        })?;
-        let mut writer = BufWriter::new(file);
-        write_pdf(pages, &mut writer, locale)
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&fs_tmp);
-        return Err(err);
-    }
-
-    let out_bytes = match fs::metadata(&fs_tmp) {
-        Ok(meta) => meta.len(),
-        Err(err) => {
-            let _ = fs::remove_file(&fs_tmp);
-            let prefix = locale.pick("Не удалось сохранить PDF", "Failed to save PDF");
-            return Err(format!("{prefix}: {err}"));
-        }
-    };
-
-    commit_temp_file(&tmp_path, target_path).map_err(|e| {
-        let prefix = locale.pick("Не удалось сохранить PDF", "Failed to save PDF");
-        format!("{prefix}: {e}")
-    })?;
-
-    Ok(out_bytes)
-}
-
 #[must_use]
 pub fn images_to_pdf_batch(paths: &[PathBuf], options: &BatchOptions) -> BatchSummary {
     let start = Instant::now();
@@ -583,7 +542,7 @@ pub fn images_to_pdf_batch(paths: &[PathBuf], options: &BatchOptions) -> BatchSu
     let reserved = Mutex::new(HashSet::new());
     let target_path = reserve_named_output_path(parent, &stem, "pdf", &reserved);
 
-    match save_pdf_atomic(pages, &target_path, locale) {
+    match save_pdf_pages_atomic(pages, &target_path, locale) {
         Ok(bytes_after) => BatchSummary {
             total: unique_paths.len(),
             succeeded: page_count,
