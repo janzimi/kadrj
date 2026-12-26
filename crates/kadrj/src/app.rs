@@ -3258,6 +3258,7 @@ impl KadrjApp {
         {
             self.window_placement_save_due = None;
             self.record_window_placement();
+            tasks.push(sync_linux_maximized_task(self.window_id));
         }
         if let Some(due) = self.floating_bar_hide_due
             && now >= due
@@ -4094,7 +4095,7 @@ impl KadrjApp {
                 }
                 self.sync_win32_chrome();
                 self.schedule_window_placement_save();
-                sync_linux_maximized_task(self.window_id)
+                Task::none()
             }
             Event::Window(window::Event::Moved(point)) => {
                 self.window_pos = (point.x.round() as i32, point.y.round() as i32);
