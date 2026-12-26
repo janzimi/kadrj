@@ -6,7 +6,7 @@ use std::path::Path;
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Row, Space, button, column, container, mouse_area, row, stack, text};
-use iced::{Background, Border, Color, Element, Length, Padding};
+use iced::{Background, Border, Color, Element, Length, Padding, mouse, window};
 use kadrj_platform::{Win32ChromeMetrics, always_on_top_supported};
 use kadrj_ui::{
     IconName, TooltipPosition, UiTheme, hairline_h, icon, toolbar_separator, ui_tooltip,
@@ -24,6 +24,9 @@ const QAT_DROP_WIDTH: f32 = 18.0;
 const PIN_BTN_WIDTH: f32 = 30.0;
 const WIN_CTRL_WIDTH: f32 = 46.0;
 const WIDE_CENTER_TITLE_MIN_W: f32 = 980.0;
+const LINUX_RESIZE_EDGE_PX: f32 = 6.0;
+const LINUX_RESIZE_TOP_EDGE_PX: f32 = 5.0;
+const LINUX_RESIZE_CORNER_PX: f32 = 10.0;
 
 fn show_custom_window_controls(app: &KadrjApp) -> bool {
     #[cfg(windows)]
@@ -614,4 +617,109 @@ pub fn view_top_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
     column![bar_surface, hairline_h(ui)]
         .width(Length::Fill)
         .into()
+}
+
+fn show_linux_resize_border(app: &KadrjApp) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = app;
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        !app.startup_linux_decorations && !app.fullscreen && !app.window_maximized
+    }
+}
+
+fn resize_zone<'a>(
+    width: Length,
+    height: Length,
+    direction: window::Direction,
+    cursor: mouse::Interaction,
+) -> Element<'a, Message> {
+    mouse_area(Space::new().width(width).height(height))
+        .interaction(cursor)
+        .on_press(Message::WindowDragResize(direction))
+        .into()
+}
+
+#[must_use]
+pub fn view_window_resize_border<'a>(app: &KadrjApp) -> Option<Element<'a, Message>> {
+    if !show_linux_resize_border(app) {
+        return None;
+    }
+    let corner = Length::Fixed(LINUX_RESIZE_CORNER_PX);
+    let side = Length::Fixed(LINUX_RESIZE_EDGE_PX);
+    let top = Length::Fixed(LINUX_RESIZE_TOP_EDGE_PX);
+
+    let top_row = row![
+        resize_zone(
+            corner,
+            top,
+            window::Direction::NorthWest,
+            mouse::Interaction::ResizingDiagonallyDown,
+        ),
+        resize_zone(
+            Length::Fill,
+            top,
+            window::Direction::North,
+            mouse::Interaction::ResizingVertically,
+        ),
+        resize_zone(
+            corner,
+            top,
+            window::Direction::NorthEast,
+            mouse::Interaction::ResizingDiagonallyUp,
+        ),
+    ]
+    .width(Length::Fill)
+    .height(top);
+
+    let mid_row = row![
+        resize_zone(
+            side,
+            Length::Fill,
+            window::Direction::West,
+            mouse::Interaction::ResizingHorizontally,
+        ),
+        Space::new().width(Length::Fill).height(Length::Fill),
+        resize_zone(
+            side,
+            Length::Fill,
+            window::Direction::East,
+            mouse::Interaction::ResizingHorizontally,
+        ),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let bot_row = row![
+        resize_zone(
+            corner,
+            side,
+            window::Direction::SouthWest,
+            mouse::Interaction::ResizingDiagonallyUp,
+        ),
+        resize_zone(
+            Length::Fill,
+            side,
+            window::Direction::South,
+            mouse::Interaction::ResizingVertically,
+        ),
+        resize_zone(
+            corner,
+            side,
+            window::Direction::SouthEast,
+            mouse::Interaction::ResizingDiagonallyDown,
+        ),
+    ]
+    .width(Length::Fill)
+    .height(side);
+
+    Some(
+        column![top_row, mid_row, bot_row]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    )
 }

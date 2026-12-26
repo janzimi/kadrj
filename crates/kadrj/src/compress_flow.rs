@@ -224,6 +224,10 @@ impl CompressState {
             panel.estimate_due = None;
             panel.estimating = false;
             panel.estimate_error = None;
+            panel.committing = false;
+            panel.save_as_generation = None;
+            panel.tiff_exporting = false;
+            panel.tiff_save_as_generation = None;
             panel.clear_preview();
             panel.clear_tiff_preview();
             if let Some(prog) = panel.tiff_export_progress.take() {
@@ -1210,10 +1214,21 @@ impl KadrjApp {
     }
 
     pub(crate) fn open_tiff_pdf_export_panel(&mut self) -> Task<Message> {
+        self.close_all_menus_and_popovers();
         if !matches!(
             self.active_media.as_deref(),
             Some(DecodedMedia::MultiPageTiff(_))
         ) {
+            return Task::none();
+        }
+        if self.edit.active_tool.is_none()
+            && self.compress.pdf_export.is_none()
+            && self
+                .compress
+                .panel
+                .as_ref()
+                .is_some_and(CompressPanelState::is_tiff_pdf)
+        {
             return Task::none();
         }
         self.open_compress_panel(false)

@@ -343,6 +343,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::Compression,
+        title_key: "settings.export_pdf_dpi",
+        desc_key: Some("settings.export_pdf_dpi_desc"),
+        keywords: "pdf img export dpi resolution разрешение экспорт pdf dpi",
+    },
+    SearchEntry {
+        tab: SettingsTab::Compression,
         title_key: "settings.pdf_multipage_folder",
         desc_key: Some("settings.pdf_multipage_folder_desc"),
         keywords: "pdf tiff img images folder subfolder delete original pdf tiff фото папка подпапка удалять",
@@ -522,6 +528,7 @@ fn compression_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.resizer.quality != def.resizer.quality)
         + usize::from(cfg.resizer.delete_originals != def.resizer.delete_originals)
         + usize::from(cfg.resizer.pdf_compress_dpi != def.resizer.pdf_compress_dpi)
+        + usize::from(cfg.resizer.pdf_export_dpi != def.resizer.pdf_export_dpi)
         + usize::from(cfg.resizer.pdf_compress_quality != def.resizer.pdf_compress_quality)
         + usize::from(cfg.resizer.pdf_compress_replace != def.resizer.pdf_compress_replace)
         + usize::from(cfg.resizer.pdf_multipage_folder != def.resizer.pdf_multipage_folder)
@@ -658,6 +665,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.resizer.quality = def.resizer.quality;
             cfg.resizer.delete_originals = def.resizer.delete_originals;
             cfg.resizer.pdf_compress_dpi = def.resizer.pdf_compress_dpi;
+            cfg.resizer.pdf_export_dpi = def.resizer.pdf_export_dpi;
             cfg.resizer.pdf_compress_quality = def.resizer.pdf_compress_quality;
             cfg.resizer.pdf_compress_replace = def.resizer.pdf_compress_replace;
             cfg.resizer.pdf_multipage_folder = def.resizer.pdf_multipage_folder;
@@ -1076,6 +1084,7 @@ mod tests {
         cfg.theme = ThemePreference::Light;
         cfg.resizer.quality = 80;
         cfg.resizer.pdf_compress_dpi = 200;
+        cfg.resizer.pdf_export_dpi = 300;
         cfg.resizer.images_to_pdf_use_originals = true;
         cfg.resizer.enable_tiff_to_pdf = false;
         cfg.resizer.pdf_multipage_folder = false;
@@ -1083,7 +1092,7 @@ mod tests {
 
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 2);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
-        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 6);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 7);
 
         reset_tab_defaults(&mut cfg, SettingsTab::Compression);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 0);

@@ -246,7 +246,11 @@ fn execute_pdf_commit(
 
 impl KadrjApp {
     pub(crate) fn open_pdf_compress_panel(&mut self) -> Task<Message> {
+        self.close_all_menus_and_popovers();
         if !self.is_pdf_active() || self.compress.is_busy() {
+            return Task::none();
+        }
+        if self.compress.pdf_panel.is_some() && self.compress.pdf_export.is_none() {
             return Task::none();
         }
         let Some(path) = self.active_path.as_deref() else {
@@ -532,7 +536,7 @@ impl KadrjApp {
             async move {
                 let outcome =
                     compress_pdf_file_with_progress(&path, options, locale, &cancel, |pct| {
-                        percent.store(pct, Ordering::Relaxed)
+                        percent.store(pct, Ordering::Relaxed);
                     });
                 PdfCompressEstimateResult {
                     seq,

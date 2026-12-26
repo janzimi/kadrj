@@ -276,6 +276,7 @@ struct WorkerState {
     preview_in_flight: bool,
     pending_export: Option<ExportPagesTask>,
     export_in_flight: bool,
+    export_cancel: Option<Arc<AtomicBool>>,
     thumb_generation: u64,
     file_thumb_in_flight: bool,
     file_thumb_queue: VecDeque<(u64, PathBuf, u32)>,
@@ -348,6 +349,7 @@ fn next_session_task(shared: &Shared, active_gen: u64) -> Option<SessionTask> {
             && job.generation == active_gen
         {
             guard.export_in_flight = true;
+            guard.export_cancel = Some(Arc::clone(&job.cancel));
             return Some(SessionTask::ExportPages(job));
         }
         while let Some((job_gen, key)) = guard.region_queue.pop_front() {
@@ -435,6 +437,12 @@ fn handle_export_pages(shared: &Shared, document: &PdfDocument<'_>, task: &Expor
         if task.cancel.load(Ordering::Relaxed) {
             break;
         }
+        {
+            let guard = shared.lock_state();
+            if guard.shutdown || guard.doc_generation != task.generation {
+                break;
+            }
+        }
         let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
             render_page_rgba(document, page_job.page_index, page_job.render_width)
         }));
@@ -449,6 +457,16 @@ fn handle_export_pages(shared: &Shared, document: &PdfDocument<'_>, task: &Expor
     }
     let mut guard = shared.lock_state();
     guard.export_in_flight = false;
+    guard.export_cancel = None;
+}
+
+fn cancel_active_exports(guard: &mut WorkerState) {
+    if let Some(pending) = guard.pending_export.take() {
+        pending.cancel.store(true, Ordering::Relaxed);
+    }
+    if let Some(cancel) = &guard.export_cancel {
+        cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 fn handle_render_page(
@@ -649,6 +667,7 @@ impl PdfPageCache {
                 preview_in_flight: false,
                 pending_export: None,
                 export_in_flight: false,
+                export_cancel: None,
                 thumb_generation: 0,
                 file_thumb_in_flight: false,
                 file_thumb_queue: VecDeque::new(),
@@ -678,7 +697,7 @@ impl PdfPageCache {
         guard.queue.clear();
         guard.region_queue.clear();
         guard.pending_preview = None;
-        guard.pending_export = None;
+        cancel_active_exports(&mut guard);
         guard.cache.clear();
         self.shared.wake.notify_one();
         generation
@@ -691,7 +710,7 @@ impl PdfPageCache {
         guard.queue.clear();
         guard.region_queue.clear();
         guard.pending_preview = None;
-        guard.pending_export = None;
+        cancel_active_exports(&mut guard);
         guard.cache.clear();
         self.shared.wake.notify_one();
     }
@@ -845,7 +864,7 @@ impl Drop for PdfPageCache {
             guard.queue.clear();
             guard.region_queue.clear();
             guard.pending_preview = None;
-            guard.pending_export = None;
+            cancel_active_exports(&mut guard);
             guard.file_thumb_queue.clear();
             self.shared.wake.notify_all();
         }

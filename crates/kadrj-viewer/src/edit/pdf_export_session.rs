@@ -104,6 +104,7 @@ pub struct PdfExportSession {
     page_count: usize,
     default_format: OutputFormat,
     default_quality: u8,
+    default_dpi: u32,
     default_target_size: u32,
     default_resize_mode: ResizeMode,
     default_use_subfolder: bool,
@@ -129,6 +130,9 @@ impl PdfExportSession {
         let pages = page_count.max(1);
         let default_format = resizer_format_to_output(config.format);
         let default_quality = config.quality.clamp(1, 100);
+        let default_dpi = config
+            .pdf_export_dpi
+            .clamp(MIN_PDF_COMPRESS_DPI, MAX_PDF_COMPRESS_DPI);
         let default_target_size = config.target_width.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
         let default_resize_mode = resizer_mode_to_resize_mode(config.resize_mode);
         let default_use_subfolder = config.pdf_multipage_folder;
@@ -137,13 +141,14 @@ impl PdfExportSession {
             page_count: pages,
             default_format,
             default_quality,
+            default_dpi,
             default_target_size,
             default_resize_mode,
             default_use_subfolder,
             format: default_format,
             quality: default_quality,
             size_mode: default_size_mode(kind),
-            dpi: DEFAULT_PDF_EXPORT_DPI,
+            dpi: default_dpi,
             target_size: default_target_size,
             resize_mode: default_resize_mode,
             scope: default_scope(pages),
@@ -222,7 +227,7 @@ impl PdfExportSession {
         self.format == self.default_format
             && self.quality == self.default_quality
             && self.size_mode == default_size_mode(self.kind)
-            && self.dpi == DEFAULT_PDF_EXPORT_DPI
+            && self.dpi == self.default_dpi
             && self.target_size == self.default_target_size
             && self.resize_mode == self.default_resize_mode
             && self.scope == default_scope(self.page_count)
@@ -274,7 +279,7 @@ impl PdfExportSession {
         self.format = self.default_format;
         self.quality = self.default_quality;
         self.size_mode = default_size_mode(self.kind);
-        self.dpi = DEFAULT_PDF_EXPORT_DPI;
+        self.dpi = self.default_dpi;
         self.target_size = self.default_target_size;
         self.resize_mode = self.default_resize_mode;
         self.scope = default_scope(self.page_count);
@@ -286,15 +291,24 @@ impl PdfExportSession {
         cfg.format = output_to_resizer_format(self.format);
         cfg.quality = self.quality.clamp(1, 100);
         cfg.pdf_multipage_folder = self.use_subfolder;
-        if self.size_mode == PdfExportSizeMode::Pixels {
-            cfg.target_width = self.target_size.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
-            cfg.resize_mode = resize_mode_to_resizer_mode(self.resize_mode);
+        match self.size_mode {
+            PdfExportSizeMode::Dpi => {
+                cfg.pdf_export_dpi = self.dpi.clamp(MIN_PDF_COMPRESS_DPI, MAX_PDF_COMPRESS_DPI);
+            }
+            PdfExportSizeMode::Pixels => {
+                cfg.target_width = self.target_size.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
+                cfg.resize_mode = resize_mode_to_resizer_mode(self.resize_mode);
+            }
+            PdfExportSizeMode::Original => {}
         }
     }
 
     pub fn sync_defaults_from_config(&mut self, cfg: &ResizerConfig) {
         self.default_format = resizer_format_to_output(cfg.format);
         self.default_quality = cfg.quality.clamp(1, 100);
+        self.default_dpi = cfg
+            .pdf_export_dpi
+            .clamp(MIN_PDF_COMPRESS_DPI, MAX_PDF_COMPRESS_DPI);
         self.default_target_size = cfg.target_width.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
         self.default_resize_mode = resizer_mode_to_resize_mode(cfg.resize_mode);
         self.default_use_subfolder = cfg.pdf_multipage_folder;
@@ -518,6 +532,9 @@ fn run_export_worker(shared: &ExportWorkerShared<'_>, done_tx: &mpsc::Sender<Res
         let Ok(page_res) = next_item else {
             break;
         };
+        if shared.cancel.load(Ordering::Relaxed) || shared.failed.load(Ordering::Relaxed) {
+            break;
+        }
         let result = match page_res {
             Ok(page) => {
                 match panic::catch_unwind(AssertUnwindSafe(|| encode_and_save_page(shared, &page)))
@@ -537,6 +554,7 @@ fn run_export_worker(shared: &ExportWorkerShared<'_>, done_tx: &mpsc::Sender<Res
         };
         if result.is_err() {
             shared.failed.store(true, Ordering::Relaxed);
+            shared.cancel.store(true, Ordering::Relaxed);
         }
         let _ = done_tx.send(result);
     }
@@ -652,13 +670,13 @@ where
         }
     });
 
-    if cancel.load(Ordering::Relaxed) {
-        cleanup_empty_dir(created_dir.as_deref());
-        return Ok(None);
-    }
     if let Some(err) = first_error {
         cleanup_empty_dir(created_dir.as_deref());
         return Err(err);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        cleanup_empty_dir(created_dir.as_deref());
+        return Ok(None);
     }
     if pages_exported == 0 {
         cleanup_empty_dir(created_dir.as_deref());
@@ -786,6 +804,12 @@ mod tests {
         session.sync_defaults_from_config(&cfg);
         session.reset();
         assert!(session.is_default());
+        session.set_dpi(300);
+        assert!(!session.is_default());
+        session.apply_to_config(&mut cfg);
+        assert_eq!(cfg.pdf_export_dpi, 300);
+        session.sync_defaults_from_config(&cfg);
+        assert!(session.is_default());
 
         let mut tiff_session = PdfExportSession::new_for_kind(DocExportKind::Tiff, 4, &cfg);
         assert_eq!(tiff_session.kind(), DocExportKind::Tiff);
@@ -869,5 +893,15 @@ mod tests {
         let cancel_res =
             consume_pdf_export_stream(cancel_rx, &multi_cfg, &aborted, |_| {}).unwrap();
         assert!(cancel_res.is_none());
+
+        let (err_tx, err_rx) = mpsc::sync_channel::<Result<PdfRgbaPage, PdfError>>(2);
+        err_tx
+            .send(Err(PdfError::InvalidDocument("broken page".to_string())))
+            .unwrap();
+        drop(err_tx);
+        let err_cancel = AtomicBool::new(false);
+        let err_res = consume_pdf_export_stream(err_rx, &multi_cfg, &err_cancel, |_| {});
+        assert!(err_res.is_err());
+        assert!(err_cancel.load(Ordering::Relaxed));
     }
 }

@@ -46,6 +46,13 @@ pub const fn resize_mode_to_resizer_mode(mode: ResizeMode) -> ResizerResizeMode 
     }
 }
 
+const fn preset_axis_from_resize_mode(mode: ResizeMode) -> ResizePresetAxis {
+    match mode {
+        ResizeMode::Width => ResizePresetAxis::Width,
+        ResizeMode::Height | ResizeMode::MaxSide => ResizePresetAxis::Height,
+    }
+}
+
 #[must_use]
 pub const fn output_format_label(format: OutputFormat) -> &'static str {
     match format {
@@ -152,6 +159,7 @@ impl CompressSession {
         let defaults = resizer_config_to_settings(config);
         let mut resize = ResizeSession::new(source.dimensions.0, source.dimensions.1);
         resize.set_no_upscale(defaults.no_upscale);
+        resize.set_preset_axis(preset_axis_from_resize_mode(defaults.resize_mode));
         Self {
             source,
             resize,
@@ -275,6 +283,7 @@ impl CompressSession {
         self.resize.is_unchanged()
             && self.resize.lock_aspect()
             && self.resize.no_upscale() == self.defaults.no_upscale
+            && self.resize.preset_axis() == preset_axis_from_resize_mode(self.defaults.resize_mode)
             && self.format == self.defaults.format
             && self.quality == self.defaults.quality
             && self.replace_original == self.source.can_replace_original
@@ -386,6 +395,8 @@ impl CompressSession {
         }
         self.resize.reset();
         self.resize.set_no_upscale(self.defaults.no_upscale);
+        self.resize
+            .set_preset_axis(preset_axis_from_resize_mode(self.defaults.resize_mode));
         self.format = self.defaults.format;
         self.quality = self.defaults.quality;
         self.replace_original = self.source.can_replace_original;
@@ -528,5 +539,27 @@ mod tests {
             format_bytes_compact(1_572_864, MessageLocale::Ru),
             "1.50 МБ"
         );
+    }
+
+    #[test]
+    fn session_initializes_and_resets_preset_axis_from_config() {
+        let cfg = ResizerConfig {
+            resize_mode: ResizerResizeMode::Height,
+            ..ResizerConfig::default()
+        };
+        let source = CompressSourceInfo {
+            dimensions: (1600, 1200),
+            original_bytes: Some(500_000),
+            can_replace_original: true,
+            from_edit_flow: false,
+        };
+        let mut session = CompressSession::new(source, &cfg);
+        assert_eq!(session.preset_axis(), ResizePresetAxis::Height);
+        assert!(session.is_default());
+        session.set_preset_axis(ResizePresetAxis::Width);
+        assert!(!session.is_default());
+        assert!(session.reset());
+        assert_eq!(session.preset_axis(), ResizePresetAxis::Height);
+        assert!(session.is_default());
     }
 }

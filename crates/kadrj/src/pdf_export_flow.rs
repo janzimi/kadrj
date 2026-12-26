@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 
 use iced::Task;
 use kadrj_pdf::{MAX_RENDER_DIM, MIN_RENDER_DIM};
-use kadrj_resizer::{TiffToImagesRequest, TiffToImagesTarget, export_tiff_to_images_with_progress};
+use kadrj_resizer::{
+    OutputFormat, TiffToImagesRequest, TiffToImagesTarget, export_tiff_to_images_with_progress,
+};
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     DecodedMedia, DocExportKind, FolderWatcher, MAX_PDF_COMPRESS_DPI, MIN_PDF_COMPRESS_DPI,
@@ -56,6 +58,14 @@ impl KadrjApp {
         if !self.is_pdf_active() || self.compress.is_busy() || self.active_path.is_none() {
             return Task::none();
         }
+        if self
+            .compress
+            .pdf_export
+            .as_ref()
+            .is_some_and(|panel| panel.session.kind() == DocExportKind::Pdf)
+        {
+            return Task::none();
+        }
         let session = PdfExportSession::new(self.total_pages(), &self.config.resizer);
         let dpi_text = session.dpi().to_string();
         let px_text = session.target_size().to_string();
@@ -76,11 +86,22 @@ impl KadrjApp {
         if !matches!(
             self.active_media.as_deref(),
             Some(DecodedMedia::MultiPageTiff(_))
-        ) || self.compress.is_busy()
+        ) || self.is_saving()
+            || self.compress.is_busy()
             || self.active_path.is_none()
         {
             return Task::none();
         }
+        if self.edit.active_tool.is_none()
+            && self
+                .compress
+                .pdf_export
+                .as_ref()
+                .is_some_and(|panel| panel.session.kind() == DocExportKind::Tiff)
+        {
+            return Task::none();
+        }
+        let restore_task = self.discard_active_edit_tool_for_switch();
         let session = PdfExportSession::new_for_kind(
             DocExportKind::Tiff,
             self.total_pages(),
@@ -98,7 +119,8 @@ impl KadrjApp {
             dialog_generation: None,
         });
         self.fit_for_edit_tool();
-        self.maybe_auto_open_sidebar_for_edit()
+        let sidebar_task = self.maybe_auto_open_sidebar_for_edit();
+        Task::batch([restore_task, sidebar_task])
     }
 
     fn pdf_export_dpi_changed(&mut self, raw: &str) {
@@ -137,8 +159,24 @@ impl KadrjApp {
             .session
             .sync_defaults_from_config(&self.config.resizer);
         self.settings_resizer_width = self.config.resizer.target_width.to_string();
+        self.settings_pdf_export_dpi = self.config.resizer.pdf_export_dpi.to_string();
         let locale = resizer_locale(self.config.resolved_language());
-        let badge = format_quick_badge(&self.config.resizer);
+        let badge = if panel.session.size_mode() == PdfExportSizeMode::Dpi {
+            let fmt_name = match panel.session.format() {
+                OutputFormat::Jpg => "JPG",
+                OutputFormat::Png => "PNG",
+                OutputFormat::Webp => "WebP",
+                OutputFormat::Avif => "AVIF",
+            };
+            let dpi = self.config.resizer.pdf_export_dpi;
+            if panel.session.supports_quality() {
+                format!("{fmt_name} · {dpi} DPI · {}%", self.config.resizer.quality)
+            } else {
+                format!("{fmt_name} · {dpi} DPI")
+            }
+        } else {
+            format_quick_badge(&self.config.resizer)
+        };
         self.persist();
         self.show_toast(
             ToastTone::Success,
@@ -158,7 +196,7 @@ impl KadrjApp {
         }
     }
 
-    fn pdf_export_commit(&mut self) -> Task<Message> {
+    pub(crate) fn pdf_export_commit(&mut self) -> Task<Message> {
         if self.compress.is_busy() {
             return Task::none();
         }

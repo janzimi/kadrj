@@ -548,14 +548,20 @@ fn gray_to_rgba(samples: &[u8], dims: (u32, u32), bits: u8, fill_lsb: bool) -> V
     let (raw_w, raw_h) = dims;
     let pixel_count = (raw_w as usize).saturating_mul(raw_h as usize);
     let mut rgba = Vec::with_capacity(pixel_count * 4);
-    if matches!(bits, 1 | 2 | 4) && samples.len() < pixel_count {
-        let unpacked = unpack_subbyte_rows(samples, raw_w, raw_h, u16::from(bits), fill_lsb);
-        let max_val = u16::from((1u8 << bits) - 1);
-        for val in unpacked.into_iter().take(pixel_count) {
-            let gray = ((u16::from(val) * 255) / max_val) as u8;
-            rgba.extend_from_slice(&[gray, gray, gray, 255]);
+    if matches!(bits, 1 | 2 | 4) {
+        let packed_len = (raw_w as usize)
+            .saturating_mul(usize::from(bits))
+            .div_ceil(8)
+            .saturating_mul(raw_h as usize);
+        if samples.len() < pixel_count || samples.len() == packed_len {
+            let unpacked = unpack_subbyte_rows(samples, raw_w, raw_h, u16::from(bits), fill_lsb);
+            let max_val = u16::from((1u8 << bits) - 1);
+            for val in unpacked.into_iter().take(pixel_count) {
+                let gray = ((u16::from(val) * 255) / max_val) as u8;
+                rgba.extend_from_slice(&[gray, gray, gray, 255]);
+            }
+            return rgba;
         }
-        return rgba;
     }
     for &gray in samples.iter().take(pixel_count) {
         rgba.extend_from_slice(&[gray, gray, gray, 255]);
@@ -613,7 +619,13 @@ fn decode_palette_rgba(
         ),
         other => {
             let bytes = result_to_u8_samples(other)?;
-            if matches!(bits_per_sample, 1 | 2 | 4) && bytes.len() < pixel_count {
+            let packed_len = (raw_w as usize)
+                .saturating_mul(usize::from(bits_per_sample))
+                .div_ceil(8)
+                .saturating_mul(raw_h as usize);
+            if matches!(bits_per_sample, 1 | 2 | 4)
+                && (bytes.len() < pixel_count || bytes.len() == packed_len)
+            {
                 let unpacked = unpack_subbyte_rows(&bytes, raw_w, raw_h, bits_per_sample, fill_lsb);
                 palette_indices_to_rgba(
                     unpacked.into_iter().map(usize::from),
@@ -784,6 +796,20 @@ pub fn decode_tiff_page(path: &Path, page_index: usize) -> Result<TiffRgbaPage, 
     decode_current_ifd_frame(&mut decoder, path, page_index)
 }
 
+fn catch_tiff_panic<T, F>(locale: MessageLocale, work: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    match panic::catch_unwind(AssertUnwindSafe(work)) {
+        Ok(res) => res,
+        Err(payload) => Err(format!(
+            "{}: {}",
+            locale.pick("Внутренняя ошибка", "Internal error"),
+            panic_message(payload.as_ref())
+        )),
+    }
+}
+
 fn encode_tiff_rgba_page(
     frame: TiffRgbaPage,
     dpi: u32,
@@ -834,7 +860,9 @@ where
                 if cancel.load(Ordering::Relaxed) || failed_ref.load(Ordering::Relaxed) {
                     break;
                 }
-                let page_res = decode_current_ifd_frame(&mut decoder, source_path, page_idx);
+                let page_res = catch_tiff_panic(locale, || {
+                    decode_current_ifd_frame(&mut decoder, source_path, page_idx)
+                });
                 let is_err = page_res.is_err();
                 if raw_tx
                     .send(page_res.map(|frame| (page_idx, frame)))
@@ -843,7 +871,13 @@ where
                 {
                     break;
                 }
-                if page_idx + 1 < total_pages && decoder.next_image().is_err() {
+                if page_idx + 1 < total_pages
+                    && let Err(err) = decoder.next_image()
+                {
+                    let _ = raw_tx.send(Err(format!(
+                        "TIFF seek to page {} failed: {err}",
+                        page_idx + 1
+                    )));
                     break;
                 }
             }
@@ -859,7 +893,9 @@ where
                     }
                     match item {
                         Ok((idx, frame)) => {
-                            let encoded = encode_tiff_rgba_page(frame, dpi, quality, locale);
+                            let encoded = catch_tiff_panic(locale, || {
+                                encode_tiff_rgba_page(frame, dpi, quality, locale)
+                            });
                             if encoded.is_err() {
                                 failed_ref.store(true, Ordering::Relaxed);
                             }
@@ -1080,7 +1116,9 @@ where
         let failed_ref = &failed_flag;
         scope.spawn(move || {
             if let Some(target_idx) = ctx.req.single_page_index {
-                let page_res = decode_tiff_page(ctx.req.source_path, target_idx);
+                let page_res = catch_tiff_panic(ctx.req.locale, || {
+                    decode_tiff_page(ctx.req.source_path, target_idx)
+                });
                 let _ = raw_tx.send(page_res.map(|frame| (target_idx, frame)));
                 return;
             }
@@ -1095,8 +1133,9 @@ where
                 if cancel.load(Ordering::Relaxed) || failed_ref.load(Ordering::Relaxed) {
                     break;
                 }
-                let page_res =
-                    decode_current_ifd_frame(&mut decoder, ctx.req.source_path, page_idx);
+                let page_res = catch_tiff_panic(ctx.req.locale, || {
+                    decode_current_ifd_frame(&mut decoder, ctx.req.source_path, page_idx)
+                });
                 let is_err = page_res.is_err();
                 if raw_tx
                     .send(page_res.map(|frame| (page_idx, frame)))
@@ -1105,7 +1144,13 @@ where
                 {
                     break;
                 }
-                if page_idx + 1 < ctx.total_pages && decoder.next_image().is_err() {
+                if page_idx + 1 < ctx.total_pages
+                    && let Err(err) = decoder.next_image()
+                {
+                    let _ = raw_tx.send(Err(format!(
+                        "TIFF seek to page {} failed: {err}",
+                        page_idx + 1
+                    )));
                     break;
                 }
             }
@@ -1120,16 +1165,9 @@ where
                         return;
                     }
                     let res = match item {
-                        Ok((idx, frame)) => match panic::catch_unwind(AssertUnwindSafe(|| {
+                        Ok((idx, frame)) => catch_tiff_panic(ctx.req.locale, || {
                             save_tiff_frame_as_image(ctx, idx, frame)
-                        })) {
-                            Ok(inner) => inner,
-                            Err(payload) => Err(format!(
-                                "{}: {}",
-                                ctx.req.locale.pick("Внутренняя ошибка", "Internal error"),
-                                panic_message(payload.as_ref())
-                            )),
-                        },
+                        }),
                         Err(err) => Err(err),
                     };
                     if res.is_err() {

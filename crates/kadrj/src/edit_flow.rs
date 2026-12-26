@@ -17,7 +17,9 @@ use kadrj_viewer::{
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PendingImageZoom};
-use crate::compress_flow::{CompressReopenSpec, DiskReplaceUndo, snapshot_original_for_undo};
+use crate::compress_flow::{
+    CompressPanelState, CompressReopenSpec, DiskReplaceUndo, snapshot_original_for_undo,
+};
 use crate::edit_canvas::EditOverlay;
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
 
@@ -1219,12 +1221,36 @@ impl KadrjApp {
         Task::batch(tasks)
     }
 
+    fn commit_active_compress_or_export(&mut self) -> Task<Message> {
+        if self.compress.pdf_export.is_some() {
+            return self.pdf_export_commit();
+        }
+        if let Some(pdf_panel) = self.compress.pdf_panel.as_ref() {
+            if pdf_panel.estimate_error.is_some() {
+                return Task::none();
+            }
+            return self.pdf_compress_commit();
+        }
+        if self
+            .compress
+            .panel
+            .as_ref()
+            .is_some_and(CompressPanelState::is_tiff_pdf)
+        {
+            return self.start_tiff_pdf_export();
+        }
+        self.commit_compress_panel()
+    }
+
     pub(crate) fn handle_save_overwrite(&mut self) -> Task<Message> {
-        if self.is_pdf_active() || self.is_save_busy() {
+        if self.is_save_busy() {
             return Task::none();
         }
         if self.is_compress_panel_open() && self.edit.after_save_action.is_none() {
-            return self.commit_compress_panel();
+            return self.commit_active_compress_or_export();
+        }
+        if self.is_pdf_active() {
+            return Task::none();
         }
         let keep_open = self.config.ui_layout.keep_edit_mode_on_file_switch
             && self.edit.after_save_action.is_none();

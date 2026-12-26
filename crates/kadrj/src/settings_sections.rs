@@ -1995,10 +1995,33 @@ fn view_compression_doc_to_images_group<'a>(
     ui: &UiTheme,
 ) -> Element<'a, Message> {
     let resizer = &app.config.resizer;
+    let export_dpi_input = row![
+        text_field(
+            ui,
+            "200",
+            &app.settings_pdf_export_dpi,
+            Length::Fixed(ui.tokens.scaled(74.0)),
+            ui.tokens.fonts.tabular,
+            Message::SetResizerPdfExportDpi,
+        ),
+        text("DPI")
+            .size(ui.tokens.text.caption)
+            .color(ui.palette.text_muted.to_iced()),
+    ]
+    .spacing(ui.tokens.spacing.xs)
+    .align_y(Vertical::Center);
     settings_group(
         ui,
         Some(t!("settings.group_doc_to_images").into_owned()),
         vec![
+            setting_row_item(
+                ui,
+                Some(IconName::Sliders),
+                t!("settings.export_pdf_dpi"),
+                Some(t!("settings.export_pdf_dpi_desc").into_owned()),
+                resizer.pdf_export_dpi != def.resizer.pdf_export_dpi,
+                export_dpi_input,
+            ),
             setting_row_item(
                 ui,
                 Some(IconName::FolderOpen),

@@ -101,6 +101,7 @@ pub struct ResizerConfig {
     pub pdf_multipage_folder: bool,
     pub delete_pdf_originals: bool,
     pub pdf_compress_dpi: u32,
+    pub pdf_export_dpi: u32,
     pub pdf_compress_quality: u8,
     pub pdf_compress_replace: bool,
     pub enable_images_to_pdf: bool,
@@ -122,6 +123,7 @@ impl Default for ResizerConfig {
             pdf_multipage_folder: true,
             delete_pdf_originals: false,
             pdf_compress_dpi: 144,
+            pdf_export_dpi: 200,
             pdf_compress_quality: 75,
             pdf_compress_replace: false,
             enable_images_to_pdf: true,
@@ -138,6 +140,7 @@ impl ResizerConfig {
         self.target_width = self.target_width.max(1);
         self.quality = self.quality.clamp(1, 100);
         self.pdf_compress_dpi = self.pdf_compress_dpi.clamp(36, 600);
+        self.pdf_export_dpi = self.pdf_export_dpi.clamp(36, 600);
         self.pdf_compress_quality = self.pdf_compress_quality.clamp(1, 100);
         self
     }
@@ -597,6 +600,7 @@ mod tests {
         assert_eq!(report.config.resizer.format, ResizerFormat::Jpg);
         assert_eq!(report.config.resizer.resize_mode, ResizerResizeMode::Width);
         assert_eq!(report.config.resizer.quality, 1);
+        assert_eq!(report.config.resizer.pdf_export_dpi, 200);
         assert!(report.config.resizer.enable_tiff_to_pdf);
 
         report.config.save_to(&cfg_path).unwrap();

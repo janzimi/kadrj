@@ -395,7 +395,8 @@ fn pdf_save_split_button<'a>(
     panel: &PdfCompressPanelState,
     width: Length,
 ) -> Element<'a, Message> {
-    let busy = panel.committing || panel.save_as_generation.is_some();
+    let can_commit =
+        !panel.committing && panel.save_as_generation.is_none() && panel.estimate_error.is_none();
     let save_mode = panel.session.save_mode();
     let items = vec![
         SplitMenuItem::new(
@@ -420,7 +421,7 @@ fn pdf_save_split_button<'a>(
         Some(IconName::Save),
         ButtonTone::Primary,
         width,
-        (!busy).then_some(Message::PdfCompressCommit),
+        can_commit.then_some(Message::PdfCompressCommit),
         items,
     )
 }

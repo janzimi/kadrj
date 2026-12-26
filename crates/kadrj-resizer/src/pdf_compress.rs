@@ -1335,7 +1335,12 @@ where
                 .filter_map(|&id| build_image_job(&doc, id, &display_sizes, &smask_counts))
                 .collect();
             jobs.par_iter()
-                .filter_map(|job| process_image_job(job, dpi, quality))
+                .filter_map(|job| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    process_image_job(job, dpi, quality)
+                })
                 .collect()
         };
 
@@ -1354,6 +1359,9 @@ where
     on_progress(90);
     // Do not call doc.prune_objects() in lopdf 0.47 when mutating image streams in place.
     doc.compress();
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
 
     let mut out_bytes = Vec::new();
     doc.save_to(&mut out_bytes).map_err(|e| {

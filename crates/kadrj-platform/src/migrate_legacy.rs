@@ -91,6 +91,7 @@ pub fn parse_legacy_json(raw_text: &str) -> Result<KadrjConfig, String> {
             pdf_multipage_folder: legacy.pdf_multipage_folder,
             delete_pdf_originals: legacy.delete_pdf_originals,
             pdf_compress_dpi: legacy.pdf_compress_dpi,
+            pdf_export_dpi: 200,
             pdf_compress_quality: legacy.pdf_compress_quality,
             pdf_compress_replace: legacy.pdf_compress_replace,
             enable_images_to_pdf: legacy.enable_images_to_pdf,

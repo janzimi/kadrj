@@ -189,10 +189,10 @@ pub fn split_dropdown_button<'a, Message: Clone + 'a>(
             .wrapping(text::Wrapping::None),
     );
 
-    let fill_len = if width == Length::Fill {
-        Length::Fill
-    } else {
+    let fill_len = if width == Length::Shrink {
         Length::Shrink
+    } else {
+        Length::Fill
     };
     let primary_btn = button(
         container(primary_content)
@@ -237,6 +237,31 @@ pub fn split_dropdown_button<'a, Message: Clone + 'a>(
         chevron_icon,
         menu: build_split_menu_panel(ui, items),
     })
+}
+
+fn split_primary_width_bounds(
+    width: Length,
+    height: f32,
+    limits: layout::Limits,
+    extra_w: f32,
+) -> (f32, f32) {
+    match width {
+        Length::Shrink => {
+            let min_w = (limits.min().width - extra_w).max(0.0);
+            let max_w = (limits.max().width - extra_w).max(min_w);
+            (min_w, max_w)
+        }
+        Length::Fixed(px) => {
+            let target_w = px.clamp(limits.min().width, limits.max().width);
+            let inner_w = (target_w - extra_w).max(0.0);
+            (inner_w, inner_w)
+        }
+        Length::Fill | Length::FillPortion(_) => {
+            let resolved = limits.resolve(width, Length::Fixed(height), Size::ZERO);
+            let inner_w = (resolved.width - extra_w).max(0.0);
+            (inner_w, inner_w)
+        }
+    }
 }
 
 #[derive(Default)]
@@ -289,13 +314,8 @@ impl<Message> Widget<Message, Theme, Renderer> for SplitDropdown<'_, Message> {
     ) -> layout::Node {
         let sep_w = self.ui.tokens.control.border_width;
         let chevron_w = self.ui.tokens.control.height_sm;
-        let resolved = limits.resolve(self.width, Length::Fixed(self.height), Size::ZERO);
-        let primary_max_w = (resolved.width - sep_w - chevron_w).max(0.0);
-        let primary_min_w = if self.width == Length::Fill {
-            primary_max_w
-        } else {
-            0.0
-        };
+        let (primary_min_w, primary_max_w) =
+            split_primary_width_bounds(self.width, self.height, *limits, sep_w + chevron_w);
         let primary_limits = layout::Limits::new(
             Size::new(primary_min_w, self.height),
             Size::new(primary_max_w, self.height),
@@ -498,5 +518,32 @@ impl<Message> Widget<Message, Theme, Renderer> for SplitDropdown<'_, Message> {
             min_width: self.ui.tokens.scaled(196.0).max(anchor.width),
             gap: self.ui.tokens.spacing.xs,
         })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::advanced::layout;
+    use iced::{Length, Size};
+
+    use super::split_primary_width_bounds;
+
+    #[test]
+    fn split_primary_width_bounds_handles_shrink_fixed_and_fill() {
+        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 40.0));
+
+        let (shrink_min, shrink_max) =
+            split_primary_width_bounds(Length::Shrink, 32.0, limits, 25.0);
+        assert!((shrink_min - 0.0).abs() < 1e-3);
+        assert!((shrink_max - 375.0).abs() < 1e-3);
+
+        let (fixed_min, fixed_max) =
+            split_primary_width_bounds(Length::Fixed(180.0), 32.0, limits, 25.0);
+        assert!((fixed_min - 155.0).abs() < 1e-3);
+        assert!((fixed_max - 155.0).abs() < 1e-3);
+
+        let (fill_min, fill_max) = split_primary_width_bounds(Length::Fill, 32.0, limits, 25.0);
+        assert!((fill_min - 375.0).abs() < 1e-3);
+        assert!((fill_max - 375.0).abs() < 1e-3);
     }
 }

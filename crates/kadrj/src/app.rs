@@ -87,7 +87,7 @@ use crate::sidebars::{
     filmstrip_item_span, filmstrip_scroll_id, view_left_filmstrip, view_properties_panel,
 };
 use crate::thumb_worker::{FileThumbWorker, MAX_FILE_THUMB_SIDE, downscale_rgba};
-use crate::top_bar::{top_bar_chrome_metrics, view_top_bar};
+use crate::top_bar::{top_bar_chrome_metrics, view_top_bar, view_window_resize_border};
 use crate::viewer_canvas::{
     CanvasContent, CanvasEvent, EdgeHoverZone, PDF_VIEWPORT_PADDING, PdfDrawData, ViewerCanvas,
     pdf_layout_origin,
@@ -204,6 +204,8 @@ pub enum Message {
     CopyFilePath,
     OpenContainingFolder,
     WindowDrag,
+    WindowDragResize(window::Direction),
+    WindowMaximizedSynced(bool),
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
@@ -245,6 +247,7 @@ pub enum Message {
     ToggleResizerNoUpscale,
     ToggleResizerDeleteOriginals,
     SetResizerPdfDpi(String),
+    SetResizerPdfExportDpi(String),
     SetResizerPdfQuality(u8),
     ToggleResizerPdfReplace,
     ToggleResizerPdfMultipageFolder,
@@ -703,6 +706,7 @@ pub struct KadrjApp {
     pub(crate) settings_fixed_height: String,
     pub(crate) settings_resizer_width: String,
     pub(crate) settings_pdf_dpi: String,
+    pub(crate) settings_pdf_export_dpi: String,
     pub(crate) settings_accent_picker_open: bool,
     pub(crate) settings_reset_confirm: bool,
     pub(crate) pending_boundary_nav: Option<PendingBoundaryNav>,
@@ -726,6 +730,16 @@ pub struct KadrjApp {
 
 pub fn apply_locale(mode: LanguageMode) {
     rust_i18n::set_locale(mode.resolve().code());
+}
+
+fn sync_linux_maximized_task(window_id: Option<window::Id>) -> Task<Message> {
+    if cfg!(windows) {
+        Task::none()
+    } else {
+        window_id.map_or_else(Task::none, |id| {
+            window::is_maximized(id).map(Message::WindowMaximizedSynced)
+        })
+    }
 }
 
 fn filter_global_event(
@@ -807,6 +821,7 @@ struct BootInit {
     initial_fixed_height: String,
     initial_resizer_width: String,
     initial_pdf_dpi: String,
+    initial_pdf_export_dpi: String,
     floating_bar_hide_due: Option<Instant>,
     system_prefs: SystemPrefs,
     cached_ui_theme: UiTheme,
@@ -851,6 +866,7 @@ impl KadrjApp {
         let initial_fixed_height = boot.config.viewer.fixed_window_height.to_string();
         let initial_resizer_width = boot.config.resizer.target_width.to_string();
         let initial_pdf_dpi = boot.config.resizer.pdf_compress_dpi.to_string();
+        let initial_pdf_export_dpi = boot.config.resizer.pdf_export_dpi.to_string();
         let now = Instant::now();
         let autohide_secs = boot.config.ui_layout.floating_toolbar_autohide_secs;
         let floating_bar_hide_due =
@@ -876,6 +892,7 @@ impl KadrjApp {
             initial_fixed_height,
             initial_resizer_width,
             initial_pdf_dpi,
+            initial_pdf_export_dpi,
             floating_bar_hide_due,
             system_prefs,
             cached_ui_theme,
@@ -992,6 +1009,7 @@ impl KadrjApp {
             settings_fixed_height: init.initial_fixed_height,
             settings_resizer_width: init.initial_resizer_width,
             settings_pdf_dpi: init.initial_pdf_dpi,
+            settings_pdf_export_dpi: init.initial_pdf_export_dpi,
             settings_accent_picker_open: false,
             settings_reset_confirm: false,
             pending_boundary_nav: None,
@@ -1595,6 +1613,7 @@ impl KadrjApp {
             self.settings_fixed_height = disk_config.viewer.fixed_window_height.to_string();
             self.settings_resizer_width = disk_config.resizer.target_width.to_string();
             self.settings_pdf_dpi = disk_config.resizer.pdf_compress_dpi.to_string();
+            self.settings_pdf_export_dpi = disk_config.resizer.pdf_export_dpi.to_string();
             self.config = disk_config;
             self.refresh_ui_theme();
             self.reset_floating_bar_autohide();
@@ -4075,7 +4094,7 @@ impl KadrjApp {
                 }
                 self.sync_win32_chrome();
                 self.schedule_window_placement_save();
-                Task::none()
+                sync_linux_maximized_task(self.window_id)
             }
             Event::Window(window::Event::Moved(point)) => {
                 self.window_pos = (point.x.round() as i32, point.y.round() as i32);
@@ -5189,6 +5208,16 @@ impl KadrjApp {
                     self.persist();
                 }
             }
+            Message::SetResizerPdfExportDpi(raw) => {
+                let digits: String = raw.chars().filter(char::is_ascii_digit).take(3).collect();
+                self.settings_pdf_export_dpi.clone_from(&digits);
+                if let Ok(val) = digits.parse::<u32>()
+                    && (MIN_PDF_COMPRESS_DPI..=MAX_PDF_COMPRESS_DPI).contains(&val)
+                {
+                    self.config.resizer.pdf_export_dpi = val;
+                    self.persist();
+                }
+            }
             Message::SetResizerPdfQuality(quality) => {
                 self.config.resizer.pdf_compress_quality = (*quality).clamp(1, 100);
                 self.persist();
@@ -5263,6 +5292,7 @@ impl KadrjApp {
                 self.settings_fixed_height = self.config.viewer.fixed_window_height.to_string();
                 self.settings_resizer_width = self.config.resizer.target_width.to_string();
                 self.settings_pdf_dpi = self.config.resizer.pdf_compress_dpi.to_string();
+                self.settings_pdf_export_dpi = self.config.resizer.pdf_export_dpi.to_string();
                 if *tab == SettingsTab::Sidebar {
                     self.filmstrip_last_revealed = None;
                     self.apply_filmstrip_auto_visibility(self.is_multipage_active());
@@ -5292,6 +5322,7 @@ impl KadrjApp {
                 self.settings_fixed_height = self.config.viewer.fixed_window_height.to_string();
                 self.settings_resizer_width = self.config.resizer.target_width.to_string();
                 self.settings_pdf_dpi = self.config.resizer.pdf_compress_dpi.to_string();
+                self.settings_pdf_export_dpi = self.config.resizer.pdf_export_dpi.to_string();
                 self.settings_accent_picker_open = false;
                 self.settings_reset_confirm = false;
                 self.filmstrip_last_revealed = None;
@@ -5465,6 +5496,13 @@ impl KadrjApp {
     fn update_window_and_async(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::WindowDrag => self.window_id.map_or_else(Task::none, window::drag),
+            Message::WindowDragResize(direction) => self
+                .window_id
+                .map_or_else(Task::none, |id| window::drag_resize(id, direction)),
+            Message::WindowMaximizedSynced(maximized) => {
+                self.window_maximized = maximized;
+                Task::none()
+            }
             Message::WindowMinimize => self
                 .window_id
                 .map_or_else(Task::none, |id| window::minimize(id, true)),
@@ -5546,6 +5584,7 @@ impl KadrjApp {
                 self.window_id = id;
                 self.sync_win32_chrome();
                 let mut tasks = Vec::new();
+                tasks.push(sync_linux_maximized_task(id));
                 if self.config.viewer.always_on_top
                     && always_on_top_supported(self.backend)
                     && let Some(win) = id
@@ -6217,6 +6256,9 @@ impl KadrjApp {
             .align_y(Vertical::Bottom)
             .padding(ui.tokens.spacing.lg);
             layers = layers.push(toast_el);
+        }
+        if let Some(resize_frame) = view_window_resize_border(self) {
+            layers = layers.push(resize_frame);
         }
 
         layers.into()

@@ -715,6 +715,7 @@ fn view_export_bar_size_card<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
     panel: &'a PdfExportPanelState,
+    compact: bool,
 ) -> Element<'a, Message> {
     let mode_opts = match panel.session.kind() {
         DocExportKind::Pdf => [
@@ -727,42 +728,47 @@ fn view_export_bar_size_card<'a>(
         ],
     };
     let size_mode = panel.session.size_mode();
-    let mut size_row = Row::new()
-        .spacing(6)
-        .align_y(Vertical::Center)
-        .push(segmented_control(
-            ui,
-            &mode_opts,
-            &size_mode,
-            Message::PdfExportSetSizeMode,
-        ));
+    let mode_ctrl = segmented_control(ui, &mode_opts, &size_mode, Message::PdfExportSetSizeMode);
     let tiff_ref = (panel.session.kind() == DocExportKind::Tiff)
         .then(|| {
             current_tiff_page_dims(app).map(|dims| tiff_ref_side(dims, panel.session.resize_mode()))
         })
         .flatten();
-    match size_mode {
+    let content: Element<'a, Message> = match size_mode {
         PdfExportSizeMode::Original => {
             let (opts, selected) = export_px_options_and_active(panel, tiff_ref);
             let cur_px = panel.session.target_size();
-            size_row = size_row.push(dropdown(
-                ui,
-                opts,
-                Some(&selected),
-                Length::Fixed(ui.tokens.scaled(116.0)),
-                move |choice| export_px_preset_message(choice, tiff_ref, cur_px),
-            ));
+            row![
+                mode_ctrl,
+                dropdown(
+                    ui,
+                    opts,
+                    Some(&selected),
+                    Length::Fixed(ui.tokens.scaled(116.0)),
+                    move |choice| export_px_preset_message(choice, tiff_ref, cur_px),
+                ),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center)
+            .into()
         }
-        PdfExportSizeMode::Dpi => {
-            size_row = size_row.push(text_field(
+        PdfExportSizeMode::Dpi => row![
+            mode_ctrl,
+            text_field(
                 ui,
                 "200",
                 &panel.dpi_text,
                 Length::Fixed(ui.tokens.scaled(54.0)),
                 ui.tokens.fonts.tabular,
                 Message::PdfExportDpiChanged,
-            ));
-        }
+            ),
+            text("DPI")
+                .size(ui.tokens.text.caption)
+                .color(ui.palette.text_muted.to_iced()),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center)
+        .into(),
         PdfExportSizeMode::Pixels => {
             let resize_opts = [
                 SegmentedOption::new(ResizeMode::Width, t!("edit.resize_by_width"))
@@ -773,47 +779,63 @@ fn view_export_bar_size_card<'a>(
             let resize_mode = panel.session.resize_mode();
             let (opts, selected) = export_px_options_and_active(panel, tiff_ref);
             let cur_px = panel.session.target_size();
-            size_row = size_row
-                .push(segmented_control(
+            let axis_row = row![
+                mode_ctrl,
+                segmented_control(
                     ui,
                     &resize_opts,
                     &resize_mode,
                     Message::PdfExportSetResizeMode,
-                ))
-                .push(dropdown(
+                ),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center);
+            let input_row = row![
+                dropdown(
                     ui,
                     opts,
                     Some(&selected),
                     Length::Fixed(ui.tokens.scaled(116.0)),
                     move |choice| export_px_preset_message(choice, tiff_ref, cur_px),
-                ))
-                .push(text_field(
+                ),
+                text_field(
                     ui,
                     "1024",
                     &panel.px_text,
                     Length::Fixed(ui.tokens.scaled(62.0)),
                     ui.tokens.fonts.tabular,
                     Message::PdfExportPxChanged,
-                ));
+                ),
+                text(t!("edit.unit_px").into_owned())
+                    .size(ui.tokens.text.caption)
+                    .color(ui.palette.text_muted.to_iced()),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center);
+            if compact {
+                column![axis_row, input_row]
+                    .spacing(6)
+                    .align_x(Horizontal::Center)
+                    .into()
+            } else {
+                row![axis_row, input_row]
+                    .spacing(6)
+                    .align_y(Vertical::Center)
+                    .into()
+            }
         }
-    }
-    if panel.session.page_count() > 1 {
-        let scope_opts = [
-            SegmentedOption::new(PdfExportScope::CurrentPage, t!("pdf_export.scope_current")),
-            SegmentedOption::new(PdfExportScope::AllPages, t!("pdf_export.scope_all")),
-        ];
-        let scope = panel.session.scope();
-        size_row = size_row
-            .push(toolbar_separator(ui, ui.tokens.scaled(18.0)))
-            .push(segmented_control(
-                ui,
-                &scope_opts,
-                &scope,
-                Message::PdfExportSetScope,
-            ));
-    }
-    size_row = size_row
-        .push(toolbar_separator(ui, ui.tokens.scaled(18.0)))
+    };
+    bar_group_card(ui, content)
+}
+
+fn view_export_bar_dest_card<'a>(
+    ui: &UiTheme,
+    panel: &'a PdfExportPanelState,
+    compact: bool,
+) -> Element<'a, Message> {
+    let mut toggles = Row::new()
+        .spacing(6)
+        .align_y(Vertical::Center)
         .push(
             text(t!("compress.save_next_to").into_owned())
                 .size(ui.tokens.text.caption)
@@ -824,7 +846,45 @@ fn view_export_bar_size_card<'a>(
             panel.session.save_next_to_source(),
             Some(Message::PdfExportToggleSaveNextTo),
         ));
-    bar_group_card(ui, size_row.into())
+    if panel.session.is_multipage_export() {
+        toggles = toggles
+            .push(toolbar_separator(ui, ui.tokens.scaled(18.0)))
+            .push(
+                text(t!("pdf_export.use_subfolder").into_owned())
+                    .size(ui.tokens.text.caption)
+                    .color(ui.palette.text_secondary.to_iced()),
+            )
+            .push(toggle_switch(
+                ui,
+                panel.session.use_subfolder(),
+                Some(Message::PdfExportToggleSubfolder),
+            ));
+    }
+    if panel.session.page_count() <= 1 {
+        return bar_group_card(ui, toggles.into());
+    }
+    let scope_opts = [
+        SegmentedOption::new(PdfExportScope::CurrentPage, t!("pdf_export.scope_current")),
+        SegmentedOption::new(PdfExportScope::AllPages, t!("pdf_export.scope_all")),
+    ];
+    let scope = panel.session.scope();
+    let scope_ctrl = segmented_control(ui, &scope_opts, &scope, Message::PdfExportSetScope);
+    let content: Element<'a, Message> = if compact {
+        column![scope_ctrl, toggles]
+            .spacing(6)
+            .align_x(Horizontal::Center)
+            .into()
+    } else {
+        row![
+            scope_ctrl,
+            toolbar_separator(ui, ui.tokens.scaled(18.0)),
+            toggles,
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center)
+        .into()
+    };
+    bar_group_card(ui, content)
 }
 
 fn view_export_bar_actions<'a>(
@@ -891,12 +951,13 @@ fn view_pdf_export_bar<'a>(
     } else {
         TooltipPosition::Top
     };
+    let narrow = app.window_size.width < ui.tokens.scaled(PDF_BAR_NARROW_WIDTH);
     let fmt_card = view_export_bar_format_card(ui, panel);
-    let size_card = view_export_bar_size_card(app, ui, panel);
+    let size_card = view_export_bar_size_card(app, ui, panel, narrow);
+    let dest_card = view_export_bar_dest_card(ui, panel, narrow);
     let actions = view_export_bar_actions(ui, panel, tip_pos);
     let info_card = container(view_export_summary_card(app, ui, panel))
         .width(Length::Fixed(ui.tokens.scaled(PDF_BAR_INFO_WIDTH)));
-    let narrow = app.window_size.width < ui.tokens.scaled(PDF_BAR_NARROW_WIDTH);
     let mode_switcher = match panel.session.kind() {
         DocExportKind::Pdf => view_pdf_mode_switcher(ui, true),
         DocExportKind::Tiff => view_tiff_mode_switcher(ui, true),
@@ -906,6 +967,7 @@ fn view_pdf_export_bar<'a>(
             mode_switcher,
             fmt_card,
             size_card,
+            dest_card,
             row![info_card, actions]
                 .spacing(8)
                 .align_y(Vertical::Center),
@@ -914,21 +976,35 @@ fn view_pdf_export_bar<'a>(
         .align_x(Horizontal::Center)
         .into()
     } else {
-        row![
-            info_card,
-            column![
-                row![mode_switcher, fmt_card]
-                    .spacing(8)
-                    .align_y(Vertical::Center),
-                row![size_card, actions]
-                    .spacing(6)
-                    .align_y(Vertical::Center),
-            ]
-            .spacing(6),
-        ]
-        .spacing(8)
-        .align_y(Vertical::Center)
-        .into()
+        let controls: Element<'a, Message> =
+            if panel.session.size_mode() == PdfExportSizeMode::Pixels {
+                column![
+                    row![mode_switcher, fmt_card]
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                    size_card,
+                    row![dest_card, actions]
+                        .spacing(6)
+                        .align_y(Vertical::Center),
+                ]
+                .spacing(6)
+                .into()
+            } else {
+                column![
+                    row![mode_switcher, fmt_card, size_card]
+                        .spacing(8)
+                        .align_y(Vertical::Center),
+                    row![dest_card, actions]
+                        .spacing(6)
+                        .align_y(Vertical::Center),
+                ]
+                .spacing(6)
+                .into()
+            };
+        row![info_card, controls,]
+            .spacing(8)
+            .align_y(Vertical::Center)
+            .into()
     };
     pdf_bar_shell(ui, body, at_top)
 }
