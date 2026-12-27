@@ -8,7 +8,9 @@ use std::time::SystemTime;
 
 use kadrj_platform::{FallbackSortField, FileManagerSort, FileManagerSortField};
 
-use crate::formats::{MediaKind, classify_path};
+use crate::formats::{
+    DetectedFormat, MediaKind, classify_path, classify_path_with_magic, detect_file_format,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CatalogSortField {
@@ -275,15 +277,30 @@ impl FolderCatalog {
                 continue;
             };
             let path = dir_entry.path();
-            let Some(kind) = classify_path(&path) else {
-                continue;
+            let is_target = target_file.is_some_and(|target| paths_match(&path, target));
+            let fast_kind = if is_target {
+                None
+            } else {
+                classify_path(&path)
             };
+            if fast_kind.is_none() && !is_target && path.extension().is_some() {
+                continue;
+            }
             let Ok(metadata) = dir_entry.metadata() else {
                 continue;
             };
             if !metadata.is_file() {
                 continue;
             }
+            let Some(kind) = fast_kind.or_else(|| {
+                if is_target {
+                    classify_path_with_magic(&path)
+                } else {
+                    detect_file_format(&path).map(DetectedFormat::kind)
+                }
+            }) else {
+                continue;
+            };
             entries.push(FolderEntry::from_metadata(path, kind, &metadata));
         }
         Ok(Self::from_entries(
@@ -477,7 +494,9 @@ impl FolderCatalog {
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
+    use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::time::{Duration, UNIX_EPOCH};
 
     use crate::formats::MediaKind;
@@ -625,5 +644,51 @@ mod tests {
             vec![(0, Some(1)), (2, Some(3)), (4, None)]
         );
         assert_eq!(spread_pairs(0, true), Vec::new());
+    }
+
+    static CATALOG_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn scan_dir_uses_magic_for_target_and_extensionless_files() {
+        let seq = CATALOG_TEST_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("kadrj_catalog_magic_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("subfolder")).unwrap();
+
+        let png_sig = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let normal_jpg = dir.join("a_normal.jpg");
+        let ignored_bin = dir.join("b_ignored.bin");
+        let target_dat = dir.join("c_target.dat");
+        let no_ext_img = dir.join("d_scan");
+        let no_ext_txt = dir.join("README");
+
+        // Empty `.jpg` is accepted by extension without reading magic bytes.
+        fs::write(&normal_jpg, b"").unwrap();
+        fs::write(&ignored_bin, png_sig).unwrap();
+        fs::write(&target_dat, b"%PDF-1.7\n").unwrap();
+        fs::write(&no_ext_img, png_sig).unwrap();
+        fs::write(&no_ext_txt, b"plain text file").unwrap();
+
+        let catalog =
+            FolderCatalog::scan_dir(&dir, Some(&target_dat), CatalogSort::default()).unwrap();
+        let names: Vec<&str> = catalog
+            .entries()
+            .iter()
+            .map(|entry| entry.file_name.as_str())
+            .collect();
+
+        assert_eq!(names, vec!["a_normal.jpg", "c_target.dat", "d_scan"]);
+        assert_eq!(catalog.current().unwrap().file_name, "c_target.dat");
+        assert_eq!(catalog.current().unwrap().kind, MediaKind::Pdf);
+        assert_eq!(
+            catalog
+                .entries()
+                .iter()
+                .find(|entry| entry.file_name == "d_scan")
+                .map(|entry| entry.kind),
+            Some(MediaKind::Raster)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -17,8 +17,9 @@ pub use catalog::{
 };
 pub use decode::{
     AnimatedImage, AnimationFrame, DEFAULT_SVG_MAX_RENDER_SIDE, DecodeError, DecodedMedia,
-    ExifSummary, LazyTiffDocument, MediaProperties, RgbaFrame, TiffPageInfo, VectorDocument,
-    decode_image_path, probe_dimensions, read_properties,
+    ExifSummary, LazyTiffDocument, MediaProperties, RgbaFrame, TIFF_PAGE_AHEAD, TIFF_PAGE_BEHIND,
+    TiffPageCache, TiffPageEvent, TiffPageInfo, TiffPageOutcome, VectorDocument, decode_image_path,
+    probe_dimensions, read_properties,
 };
 pub use edit::{
     CompressSession, CompressSourceInfo, CropHandle, CropPreset, CropSession, CropUnits,
@@ -42,8 +43,9 @@ pub use fitter::{
     ViewportSize, ZoomMode, compute_autofit_window_size,
 };
 pub use formats::{
-    ANIMATED_EXTENSIONS, HEIF_EXTENSIONS, MediaKind, PDF_EXTENSIONS, RASTER_EXTENSIONS,
-    RAW_EXTENSIONS, TIFF_EXTENSIONS, VECTOR_EXTENSIONS, classify_extension, classify_path,
+    ANIMATED_EXTENSIONS, DetectedFormat, HEIF_EXTENSIONS, MediaKind, PDF_EXTENSIONS,
+    RASTER_EXTENSIONS, RAW_EXTENSIONS, TIFF_EXTENSIONS, VECTOR_EXTENSIONS, classify_extension,
+    classify_path, classify_path_with_magic, detect_file_format, detect_format_from_bytes,
     format_label_from_path, is_supported_path,
 };
 pub use keymap::{

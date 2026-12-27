@@ -12,16 +12,23 @@ use std::fmt;
 use std::fs;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::Arc;
 
 use image::DynamicImage;
 use kadrj_resizer::fs_ops::{panic_message, to_fs_path};
 
-use crate::formats::{MediaKind, classify_path, format_label_from_path};
+use crate::formats::{
+    DetectedFormat, MediaKind, classify_path, classify_path_with_magic, detect_file_format,
+    format_label_from_path,
+};
 use crate::preloader::SizedPayload;
 
 pub use animated::{AnimatedImage, AnimationFrame};
 pub use exif_meta::ExifSummary;
-pub use multipage_tiff::{LazyTiffDocument, TiffPageInfo};
+pub use multipage_tiff::{
+    LazyTiffDocument, TIFF_PAGE_AHEAD, TIFF_PAGE_BEHIND, TiffPageCache, TiffPageEvent,
+    TiffPageInfo, TiffPageOutcome,
+};
 pub use svg::{DEFAULT_SVG_MAX_RENDER_SIDE, VectorDocument};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +57,7 @@ impl Error for DecodeError {}
 pub struct RgbaFrame {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 impl RgbaFrame {
@@ -70,7 +77,7 @@ impl RgbaFrame {
         Ok(Self {
             width,
             height,
-            pixels,
+            pixels: Arc::new(pixels),
         })
     }
 
@@ -81,13 +88,28 @@ impl RgbaFrame {
         Self {
             width,
             height,
-            pixels: rgba.into_raw(),
+            pixels: Arc::new(rgba.into_raw()),
         }
     }
 
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
         self.pixels.len().max(1)
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        self.pixels.as_slice()
+    }
+
+    #[must_use]
+    pub fn to_pixels_vec(&self) -> Vec<u8> {
+        (*self.pixels).clone()
+    }
+
+    #[must_use]
+    pub fn into_pixels_vec(self) -> Vec<u8> {
+        Arc::try_unwrap(self.pixels).unwrap_or_else(|arc| (*arc).clone())
     }
 }
 
@@ -147,6 +169,8 @@ impl SizedPayload for DecodedMedia {
 pub struct MediaProperties {
     pub file_name: String,
     pub format_label: String,
+    pub detected_format: Option<DetectedFormat>,
+    pub mismatch_extension: Option<String>,
     pub size_bytes: u64,
     pub dimensions: Option<(u32, u32)>,
     pub page_count: usize,
@@ -167,7 +191,7 @@ where
 }
 
 pub fn probe_dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
-    isolate_decode(|| match classify_path(path) {
+    isolate_decode(|| match classify_path_with_magic(path) {
         Some(MediaKind::Raw) => raw_preview::probe_raw_preview_dimensions(path),
         Some(MediaKind::VectorSvg) => svg::probe_svg_dimensions(path),
         Some(MediaKind::MultiPageTiff) => multipage_tiff::probe_tiff_dimensions(path),
@@ -181,33 +205,41 @@ pub fn probe_dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
 }
 
 pub fn decode_image_path(path: &Path) -> Result<DecodedMedia, DecodeError> {
-    isolate_decode(|| match classify_path(path) {
-        Some(MediaKind::Raw) => {
-            let frame = raw_preview::decode_raw_preview_path(path)?;
-            Ok(DecodedMedia::RawPreview { frame })
-        }
-        Some(MediaKind::VectorSvg) => {
-            let doc = svg::VectorDocument::open(path)?;
-            Ok(DecodedMedia::VectorSvg(doc))
-        }
-        Some(MediaKind::Animated) => animated::decode_animated_path(path),
-        Some(MediaKind::MultiPageTiff) => multipage_tiff::decode_tiff_path(path),
-        Some(MediaKind::Pdf) => Err(DecodeError::new(
-            "PDF documents must be opened through kadrj-pdf",
-        )),
-        Some(MediaKind::Raster)
-            if path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("png")) =>
-        {
-            if let Some(apng) = animated::try_decode_apng_path(path)? {
-                Ok(apng)
-            } else {
+    isolate_decode(|| {
+        let detected = detect_file_format(path);
+        let kind = detected
+            .map(DetectedFormat::kind)
+            .or_else(|| classify_path(path));
+        match kind {
+            Some(MediaKind::Raw) => {
+                let frame = raw_preview::decode_raw_preview_path(path)?;
+                Ok(DecodedMedia::RawPreview { frame })
+            }
+            Some(MediaKind::VectorSvg) => {
+                let doc = svg::VectorDocument::open(path)?;
+                Ok(DecodedMedia::VectorSvg(doc))
+            }
+            Some(MediaKind::Animated) => animated::decode_animated_path(path),
+            Some(MediaKind::MultiPageTiff) => multipage_tiff::decode_tiff_path(path),
+            Some(MediaKind::Pdf) => Err(DecodeError::new(
+                "PDF documents must be opened through kadrj-pdf",
+            )),
+            Some(MediaKind::Raster)
+                if detected == Some(DetectedFormat::Png)
+                    || (detected.is_none()
+                        && path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))) =>
+            {
+                if let Some(apng) = animated::try_decode_apng_path(path)? {
+                    Ok(apng)
+                } else {
+                    raster::decode_raster_path(path).map(DecodedMedia::Static)
+                }
+            }
+            Some(MediaKind::Raster | MediaKind::Heif) | None => {
                 raster::decode_raster_path(path).map(DecodedMedia::Static)
             }
-        }
-        Some(MediaKind::Raster | MediaKind::Heif) | None => {
-            raster::decode_raster_path(path).map(DecodedMedia::Static)
         }
     })
 }
@@ -219,9 +251,30 @@ pub fn read_properties(path: &Path) -> Result<MediaProperties, DecodeError> {
     let file_name = path
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let format_label = format_label_from_path(path).unwrap_or_else(|| "UNKNOWN".to_string());
+    let detected = detect_file_format(path);
+    let ext_lower = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.trim().to_ascii_lowercase())
+        .filter(|ext| !ext.is_empty());
+    let format_label = match detected {
+        Some(DetectedFormat::Raw) if classify_path(path) == Some(MediaKind::Raw) => {
+            format_label_from_path(path).unwrap_or_else(|| DetectedFormat::Raw.label().to_string())
+        }
+        Some(fmt) => fmt.label().to_string(),
+        None => format_label_from_path(path).unwrap_or_else(|| "UNKNOWN".to_string()),
+    };
+    let mismatch_extension = detected.and_then(|fmt| {
+        ext_lower
+            .as_deref()
+            .filter(|ext| !fmt.matches_extension(ext))
+            .map(str::to_string)
+    });
 
-    let (dimensions, page_count) = match classify_path(path) {
+    let effective_kind = detected
+        .map(DetectedFormat::kind)
+        .or_else(|| classify_path(path));
+    let (dimensions, page_count) = match effective_kind {
         Some(MediaKind::MultiPageTiff) => match multipage_tiff::index_tiff_pages(path) {
             Ok(pages) => (
                 pages.first().map(|page| (page.width, page.height)),
@@ -237,6 +290,8 @@ pub fn read_properties(path: &Path) -> Result<MediaProperties, DecodeError> {
     Ok(MediaProperties {
         file_name,
         format_label,
+        detected_format: detected,
+        mismatch_extension,
         size_bytes: metadata.len(),
         dimensions,
         page_count,
@@ -253,6 +308,8 @@ mod tests {
     use image::{Rgb, RgbImage};
     use tiff::encoder::TiffEncoder;
     use tiff::encoder::colortype::RGB8;
+
+    use crate::formats::DetectedFormat;
 
     use super::{DecodedMedia, decode_image_path, probe_dimensions, read_properties};
 
@@ -317,5 +374,60 @@ mod tests {
         assert_eq!(props.page_count, 2);
         assert_eq!(props.dimensions, Some((12, 8)));
         assert_eq!(props.format_label, "TIFF");
+    }
+
+    #[test]
+    fn decodes_and_reports_properties_for_renamed_and_extensionless_files() {
+        let dir = TempDir::new("renamed_magic");
+        let png_as_jpg = dir.path.join("photo.jpg");
+        RgbImage::from_pixel(20, 10, Rgb([10, 200, 30]))
+            .save_with_format(&png_as_jpg, image::ImageFormat::Png)
+            .unwrap();
+        let media_png = decode_image_path(&png_as_jpg).unwrap();
+        assert_eq!(media_png.dimensions(), (20, 10));
+        let props_png = read_properties(&png_as_jpg).unwrap();
+        assert_eq!(props_png.format_label, "PNG");
+        assert_eq!(props_png.detected_format, Some(DetectedFormat::Png));
+        assert_eq!(props_png.mismatch_extension.as_deref(), Some("jpg"));
+
+        let jpg_as_png = dir.path.join("pic.png");
+        RgbImage::from_pixel(16, 12, Rgb([200, 30, 10]))
+            .save_with_format(&jpg_as_png, image::ImageFormat::Jpeg)
+            .unwrap();
+        let media_jpg = decode_image_path(&jpg_as_png).unwrap();
+        assert_eq!(media_jpg.dimensions(), (16, 12));
+        let props_jpg = read_properties(&jpg_as_png).unwrap();
+        assert_eq!(props_jpg.format_label, "JPG");
+        assert_eq!(props_jpg.detected_format, Some(DetectedFormat::Jpeg));
+        assert_eq!(props_jpg.mismatch_extension.as_deref(), Some("png"));
+
+        let tiff_no_ext = dir.path.join("multipage_scan");
+        {
+            let mut file = File::create(&tiff_no_ext).unwrap();
+            let mut enc = TiffEncoder::new(&mut file).unwrap();
+            enc.write_image::<RGB8>(10, 6, &[40; 10 * 6 * 3]).unwrap();
+            enc.write_image::<RGB8>(10, 6, &[80; 10 * 6 * 3]).unwrap();
+        }
+        let media_tiff = decode_image_path(&tiff_no_ext).unwrap();
+        assert!(matches!(media_tiff, DecodedMedia::MultiPageTiff(_)));
+        assert_eq!(media_tiff.page_count(), 2);
+        let props_tiff = read_properties(&tiff_no_ext).unwrap();
+        assert_eq!(props_tiff.format_label, "TIFF");
+        assert_eq!(props_tiff.detected_format, Some(DetectedFormat::Tiff));
+        assert_eq!(props_tiff.mismatch_extension, None);
+        assert_eq!(props_tiff.page_count, 2);
+    }
+
+    #[test]
+    fn rgba_frame_clone_shares_buffer_and_into_pixels_vec_reuses_unique_buf() {
+        let raw = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
+        let ptr_before = raw.as_ptr();
+        let frame = super::RgbaFrame::new(2, 1, raw).unwrap();
+        let cloned = frame.clone();
+        assert!(std::sync::Arc::ptr_eq(&frame.pixels, &cloned.pixels));
+        assert_eq!(frame.as_bytes(), cloned.as_bytes());
+        drop(cloned);
+        let recovered = frame.into_pixels_vec();
+        assert_eq!(recovered.as_ptr(), ptr_before);
     }
 }

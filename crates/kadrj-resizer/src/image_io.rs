@@ -105,14 +105,66 @@ fn open_heic_image(
     decode_heif_bytes(&bytes, locale)
 }
 
+fn is_heif_brand(brand: &[u8]) -> bool {
+    matches!(
+        brand,
+        b"heic"
+            | b"heix"
+            | b"hevc"
+            | b"hevx"
+            | b"heim"
+            | b"heis"
+            | b"hevm"
+            | b"hevs"
+            | b"mif1"
+            | b"msf1"
+            | b"miaf"
+            | b"avif"
+            | b"avis"
+    )
+}
+
+fn has_heif_ftyp_bytes(header: &[u8]) -> bool {
+    if header.len() < 12 || &header[4..8] != b"ftyp" {
+        return false;
+    }
+    if is_heif_brand(&header[8..12]) {
+        return true;
+    }
+    if header.len() < 16 {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    let scan_end = if box_size >= 16 {
+        box_size.min(header.len())
+    } else {
+        header.len()
+    };
+    for brand in header[16..scan_end].as_chunks::<4>().0 {
+        if is_heif_brand(brand) {
+            return true;
+        }
+    }
+    false
+}
+
 #[must_use]
 pub fn has_ftyp_signature(file_path: &Path) -> bool {
-    // 12-byte ISO BMFF header guard prevents passing plain corrupted files into libheif.
+    // ISO BMFF `ftyp` brand guard prevents passing corrupted files or MP4/MOV video into libheif.
     let Ok(mut file) = File::open(to_fs_path(file_path)) else {
         return false;
     };
-    let mut header = [0u8; 12];
-    file.read_exact(&mut header).is_ok() && &header[4..8] == b"ftyp"
+    let mut header = [0u8; 64];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        match file.read(&mut header[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    has_heif_ftyp_bytes(&header[..filled])
 }
 
 pub fn open_any_image(
@@ -202,14 +254,20 @@ mod tests {
         let dir = TempDir::new("ftyp");
         let broken = dir.path().join("broken.jpg");
         let fake_heic = dir.path().join("sample.heic");
+        let fake_avif = dir.path().join("sample.avif");
+        let mp4_video = dir.path().join("clip.mp4");
         let short_file = dir.path().join("short.bin");
 
         fs::write(&broken, b"not a valid jpeg").unwrap();
         fs::write(&fake_heic, b"\x00\x00\x00\x18ftypheic").unwrap();
+        fs::write(&fake_avif, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00avif").unwrap();
+        fs::write(&mp4_video, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isom").unwrap();
         fs::write(&short_file, b"ftyp").unwrap();
 
         assert!(!has_ftyp_signature(&broken));
         assert!(has_ftyp_signature(&fake_heic));
+        assert!(has_ftyp_signature(&fake_avif));
+        assert!(!has_ftyp_signature(&mp4_video));
         assert!(!has_ftyp_signature(&short_file));
 
         let err = open_any_image(&broken, MessageLocale::En).unwrap_err();

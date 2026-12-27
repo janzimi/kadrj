@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use kadrj_viewer::{LazyTiffDocument, MediaKind, RgbaFrame, classify_path, decode_image_path};
+use kadrj_resizer::resize_rgba_raw;
+use kadrj_viewer::{
+    LazyTiffDocument, MediaKind, RgbaFrame, classify_path_with_magic, decode_image_path,
+};
 
 pub(crate) const MAX_FILE_THUMB_SIDE: u32 = 160;
 
@@ -106,31 +109,16 @@ pub(crate) fn downscale_rgba(src: &RgbaFrame, max_side: u32) -> RgbaFrame {
         (w as u32, limit)
     };
 
-    let dw = dst_w as usize;
-    let dh = dst_h as usize;
-    let mut out = vec![0u8; dw * dh * 4];
-
-    for dy in 0..dh {
-        let sy = (dy * sh) / dh;
-        let src_row = sy * sw;
-        let dst_row = dy * dw;
-        for dx in 0..dw {
-            let sx = (dx * sw) / dw;
-            let s_idx = (src_row + sx) * 4;
-            let d_idx = (dst_row + dx) * 4;
-            out[d_idx..d_idx + 4].copy_from_slice(&src.pixels[s_idx..s_idx + 4]);
-        }
+    if let Some(pixels) = resize_rgba_raw(src.width, src.height, &src.pixels, dst_w, dst_h)
+        && let Ok(frame) = RgbaFrame::new(dst_w, dst_h, pixels)
+    {
+        return frame;
     }
-
-    RgbaFrame {
-        width: dst_w,
-        height: dst_h,
-        pixels: out,
-    }
+    src.clone()
 }
 
 fn render_image_thumb(path: &Path) -> Option<RgbaFrame> {
-    match classify_path(path) {
+    match classify_path_with_magic(path) {
         Some(MediaKind::Pdf) => return None,
         Some(MediaKind::MultiPageTiff) => {
             let decoded = panic::catch_unwind(AssertUnwindSafe(|| {

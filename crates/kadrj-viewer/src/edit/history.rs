@@ -292,7 +292,7 @@ pub fn apply_edit_ops(base: &DynamicImage, ops: &[EditOp]) -> DynamicImage {
 
 #[must_use]
 pub fn rgba_frame_to_dynamic(frame: &RgbaFrame) -> Option<DynamicImage> {
-    RgbaImage::from_raw(frame.width, frame.height, frame.pixels.clone())
+    RgbaImage::from_raw(frame.width, frame.height, frame.to_pixels_vec())
         .map(DynamicImage::ImageRgba8)
 }
 

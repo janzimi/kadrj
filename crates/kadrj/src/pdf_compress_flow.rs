@@ -933,7 +933,7 @@ impl KadrjApp {
         panel.tiff_preview_page_bytes = res.page_bytes;
         if let Some(rgba) = res.frame {
             let needs_alloc = rgba.pixels.len() > GPU_SYNC_UPLOAD_LIMIT;
-            let handle = ImageHandle::from_rgba(rgba.width, rgba.height, rgba.pixels);
+            let handle = ImageHandle::from_rgba(rgba.width, rgba.height, rgba.into_pixels_vec());
             if needs_alloc {
                 let alloc_handle = handle.clone();
                 let seq = res.seq;

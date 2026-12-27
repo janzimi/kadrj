@@ -11,6 +11,8 @@ use image::codecs::webp::WebPDecoder;
 use image::{AnimationDecoder, Delay, Frame, ImageResult};
 use kadrj_resizer::fs_ops::to_fs_path;
 
+use crate::formats::{DetectedFormat, detect_file_format};
+
 use super::{DecodeError, DecodedMedia, RgbaFrame};
 
 const MAX_ANIMATION_FRAMES: usize = 600;
@@ -159,6 +161,19 @@ pub fn try_decode_apng_path(path: &Path) -> Result<Option<DecodedMedia>, DecodeE
 }
 
 pub fn decode_animated_path(path: &Path) -> Result<DecodedMedia, DecodeError> {
+    match detect_file_format(path) {
+        Some(DetectedFormat::Gif) => return decode_gif_path(path),
+        Some(DetectedFormat::Webp) => return decode_webp_path(path),
+        Some(DetectedFormat::Png) => {
+            if let Some(media) = try_decode_apng_path(path)? {
+                return Ok(media);
+            }
+            return super::raster::decode_raster_path(path).map(DecodedMedia::Static);
+        }
+        Some(_) => return super::raster::decode_raster_path(path).map(DecodedMedia::Static),
+        None => {}
+    }
+
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -266,5 +281,34 @@ mod tests {
             decode_animated_path(&static_path).unwrap(),
             DecodedMedia::Static(_)
         ));
+    }
+
+    #[test]
+    fn decodes_renamed_animated_gif_by_magic_bytes() {
+        let dir = TempDir::new("renamed_gif");
+        let renamed_path = dir.path.join("disguised.png");
+        {
+            let file = File::create(&renamed_path).unwrap();
+            let mut enc = GifEncoder::new(file);
+            let frame1 = Frame::from_parts(
+                RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            );
+            let frame2 = Frame::from_parts(
+                RgbaImage::from_pixel(8, 8, Rgba([0, 255, 0, 255])),
+                0,
+                0,
+                Delay::from_numer_denom_ms(150, 1),
+            );
+            enc.encode_frame(frame1).unwrap();
+            enc.encode_frame(frame2).unwrap();
+        }
+        let decoded = decode_animated_path(&renamed_path).unwrap();
+        let DecodedMedia::Animated(anim) = decoded else {
+            panic!("expected DecodedMedia::Animated for renamed GIF");
+        };
+        assert_eq!(anim.frames.len(), 2);
     }
 }

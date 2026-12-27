@@ -20,7 +20,7 @@ use kadrj_resizer::jpeg_opt::{encode_jpeg_rgb_to_vec, estimate_jpeg_quality};
 use kadrj_resizer::settings::{MessageLocale, OutputFormat, ResizerSettings};
 
 use crate::decode::RgbaFrame;
-use crate::formats::{MediaKind, classify_path};
+use crate::formats::{DetectedFormat, MediaKind, classify_path, detect_file_format};
 
 use super::rgba_frame_to_dynamic;
 
@@ -47,13 +47,27 @@ impl SaveFormat {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.trim().to_ascii_lowercase();
         match ext.as_str() {
-            "jpg" | "jpeg" | "jpe" | "jfif" => Some(Self::Jpg),
+            "jpg" | "jpeg" | "jpe" | "jfif" | "jif" => Some(Self::Jpg),
             "png" => Some(Self::Png),
             "webp" => Some(Self::Webp),
             "avif" => Some(Self::Avif),
-            "bmp" => Some(Self::Bmp),
-            "tif" | "tiff" => Some(Self::Tiff),
+            "bmp" | "dib" | "rle" => Some(Self::Bmp),
+            "tif" | "tiff" | "btf" | "tf8" => Some(Self::Tiff),
             "qoi" => Some(Self::Qoi),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_detected(fmt: DetectedFormat) -> Option<Self> {
+        match fmt {
+            DetectedFormat::Jpeg => Some(Self::Jpg),
+            DetectedFormat::Png => Some(Self::Png),
+            DetectedFormat::Webp => Some(Self::Webp),
+            DetectedFormat::Avif => Some(Self::Avif),
+            DetectedFormat::Bmp => Some(Self::Bmp),
+            DetectedFormat::Tiff => Some(Self::Tiff),
+            DetectedFormat::Qoi => Some(Self::Qoi),
             _ => None,
         }
     }
@@ -79,6 +93,7 @@ pub enum SaveAsReason {
     Animated,
     MultiPageContainer,
     Document,
+    ExtensionMismatch,
     UnsupportedFormat,
 }
 
@@ -138,6 +153,25 @@ pub fn overwrite_policy(path: &Path, is_animated: bool, page_count: usize) -> Sa
     if page_count > 1 {
         return SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer);
     }
+    if let Some(detected) = detect_file_format(path) {
+        match detected.kind() {
+            MediaKind::VectorSvg => return SavePolicy::RequireSaveAs(SaveAsReason::VectorSvg),
+            MediaKind::Raw => return SavePolicy::RequireSaveAs(SaveAsReason::CameraRaw),
+            MediaKind::Pdf => return SavePolicy::RequireSaveAs(SaveAsReason::Document),
+            _ => {}
+        }
+        let ext_matches = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| detected.matches_extension(ext));
+        if !ext_matches {
+            return SavePolicy::RequireSaveAs(SaveAsReason::ExtensionMismatch);
+        }
+        return SaveFormat::from_path(path).map_or(
+            SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
+            SavePolicy::Overwrite,
+        );
+    }
     match classify_path(path) {
         Some(MediaKind::VectorSvg) => SavePolicy::RequireSaveAs(SaveAsReason::VectorSvg),
         Some(MediaKind::Raw) => SavePolicy::RequireSaveAs(SaveAsReason::CameraRaw),
@@ -159,7 +193,14 @@ pub fn suggest_save_as_filename(source_path: Option<&Path>) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "image".to_string());
-    let ext = if let Some(fmt) = SaveFormat::from_path(path) {
+    let detected = detect_file_format(path);
+    let ext = if let Some(fmt) = detected.and_then(SaveFormat::from_detected) {
+        fmt.extension()
+    } else if detected == Some(DetectedFormat::Raw) {
+        "jpg"
+    } else if detected.is_some() {
+        "png"
+    } else if let Some(fmt) = SaveFormat::from_path(path) {
         fmt.extension()
     } else if classify_path(path) == Some(MediaKind::Raw) {
         "jpg"
@@ -436,5 +477,40 @@ mod tests {
             assert!(res.bytes_written > 0);
             assert_eq!(image::open(&target).unwrap().dimensions(), (16, 12));
         }
+    }
+
+    #[test]
+    fn overwrite_policy_detects_extension_mismatch_and_disguised_svg() {
+        let dir = TempDir::new("mismatch");
+        let png_as_jpg = dir.path.join("photo.jpg");
+        fs::write(
+            &png_as_jpg,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        )
+        .unwrap();
+        assert_eq!(
+            overwrite_policy(&png_as_jpg, false, 1),
+            SavePolicy::RequireSaveAs(SaveAsReason::ExtensionMismatch)
+        );
+        assert_eq!(suggest_save_as_filename(Some(&png_as_jpg)), "photo.png");
+
+        let no_ext_jpg = dir.path.join("scan_01");
+        fs::write(&no_ext_jpg, [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+        assert_eq!(
+            overwrite_policy(&no_ext_jpg, false, 1),
+            SavePolicy::RequireSaveAs(SaveAsReason::ExtensionMismatch)
+        );
+        assert_eq!(suggest_save_as_filename(Some(&no_ext_jpg)), "scan_01.jpg");
+
+        let svg_as_png = dir.path.join("icon.png");
+        fs::write(
+            &svg_as_png,
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"/>",
+        )
+        .unwrap();
+        assert_eq!(
+            overwrite_policy(&svg_as_png, false, 1),
+            SavePolicy::RequireSaveAs(SaveAsReason::VectorSvg)
+        );
     }
 }

@@ -651,6 +651,13 @@ fn view_props_details<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messag
     table.into()
 }
 
+fn format_props_label(props: &kadrj_viewer::MediaProperties) -> String {
+    match &props.mismatch_extension {
+        Some(ext) => format!("{} (.{ext})", props.format_label),
+        None => props.format_label.clone(),
+    }
+}
+
 pub fn view_properties_panel<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
@@ -723,7 +730,7 @@ pub fn view_properties_panel<'a>(
             content = content.push(prop_row(ui, t!("props.size"), size_text));
         }
 
-        content = content.push(prop_row(ui, t!("props.format"), props.format_label.clone()));
+        content = content.push(prop_row(ui, t!("props.format"), format_props_label(props)));
 
         if app.total_pages() > 1 {
             content = content.push(prop_row(

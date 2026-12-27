@@ -1,7 +1,9 @@
 //! SIMD image resizing helpers built on `fast_image_resize`.
 
 use fast_image_resize::images::{Image, ImageRef};
-use fast_image_resize::{PixelType, Resizer};
+use fast_image_resize::{
+    FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+};
 use image::imageops::FilterType;
 use image::{DynamicImage, GrayImage, RgbImage, RgbaImage};
 
@@ -90,6 +92,37 @@ pub fn resize_rgba_fast(img: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
 }
 
 #[must_use]
+pub fn resize_rgba_raw(
+    src_w: u32,
+    src_h: u32,
+    pixels: &[u8],
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Vec<u8>> {
+    let expected = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|count| count.checked_mul(4))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || pixels.len() < expected {
+        return None;
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Some(pixels[..expected].to_vec());
+    }
+    if let Ok(src) = ImageRef::new(src_w, src_h, &pixels[..expected], PixelType::U8x4) {
+        let mut dst = Image::new(dst_w, dst_h, PixelType::U8x4);
+        let mut resizer = Resizer::new();
+        let options = ResizeOptions::new()
+            .resize_alg(ResizeAlg::Convolution(FirFilterType::Box))
+            .use_alpha(false);
+        if resizer.resize(&src, &mut dst, Some(&options)).is_ok() {
+            return Some(dst.into_vec());
+        }
+    }
+    let img = RgbaImage::from_raw(src_w, src_h, pixels[..expected].to_vec())?;
+    Some(image::imageops::resize(&img, dst_w, dst_h, FilterType::Triangle).into_raw())
+}
+
+#[must_use]
 pub fn resize_gray_fast(img: &GrayImage, dst_w: u32, dst_h: u32) -> GrayImage {
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || (src_w == dst_w && src_h == dst_h) {
@@ -134,7 +167,10 @@ mod tests {
 
     use crate::settings::ResizeMode;
 
-    use super::{compute_target_dimensions, resize_gray_fast, resize_rgb_fast, resize_rgba_fast};
+    use super::{
+        compute_target_dimensions, resize_gray_fast, resize_rgb_fast, resize_rgba_fast,
+        resize_rgba_raw,
+    };
 
     #[test]
     fn fast_resize_helpers_preserve_dimensions_and_colors() {
@@ -227,5 +263,26 @@ mod tests {
 
         let gray = GrayImage::from_pixel(16, 12, Luma([100]));
         assert_eq!(resize_gray_fast(&gray, 0, 0).dimensions(), (16, 12));
+    }
+
+    #[test]
+    fn resize_rgba_raw_preserves_thin_document_strokes_and_rejects_bad_input() {
+        let mut page = vec![255u8; 64 * 64 * 4];
+        for x in 0..64 {
+            let idx = (20 * 64 + x) * 4;
+            page[idx] = 0;
+            page[idx + 1] = 0;
+            page[idx + 2] = 0;
+            page[idx + 3] = 255;
+        }
+        let scaled = resize_rgba_raw(64, 64, &page, 16, 16).expect("SIMD downscale should succeed");
+        assert_eq!(scaled.len(), 16 * 16 * 4);
+        let saw_dark_stroke = scaled
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] < 220 && px[3] == 255);
+        assert!(saw_dark_stroke);
+        assert!(resize_rgba_raw(64, 64, &page[..16], 16, 16).is_none());
     }
 }

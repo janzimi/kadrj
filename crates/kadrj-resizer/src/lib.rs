@@ -32,14 +32,16 @@ pub use pdf_merge::{
     save_pdf_pages_atomic,
 };
 pub use pipeline::{compress_pdf_batch, images_to_pdf_batch, process_batch};
+pub use resize::resize_rgba_raw;
 pub use settings::{
     BatchMode, BatchOptions, BatchSummary, MessageLocale, OutputFormat, ResizeMode, ResizerSettings,
 };
 pub use tiff_io::{
-    TiffPageInfo, TiffRgbaPage, TiffToImagesOutcome, TiffToImagesRequest, TiffToImagesTarget,
-    TiffToPdfOutcome, TiffToPdfRequest, decode_tiff_first_page, decode_tiff_page,
-    export_tiff_to_images_with_progress, export_tiff_to_pdf_with_progress, index_tiff_pages,
-    probe_tiff_dimensions,
+    TiffDocumentIndex, TiffPageInfo, TiffRgbaPage, TiffToImagesOutcome, TiffToImagesRequest,
+    TiffToImagesTarget, TiffToPdfOutcome, TiffToPdfRequest, decode_tiff_first_page,
+    decode_tiff_page, decode_tiff_page_indexed, export_tiff_to_images_with_progress,
+    export_tiff_to_pdf_with_progress, index_tiff_document, index_tiff_pages,
+    open_tiff_indexed_with_first_page, probe_tiff_dimensions,
 };
 
 pub const CRATE_NAME: &str = "kadrj-resizer";

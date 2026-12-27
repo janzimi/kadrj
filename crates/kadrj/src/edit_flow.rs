@@ -175,6 +175,7 @@ const fn save_as_reason_key(reason: SaveAsReason) -> &'static str {
         SaveAsReason::CameraRaw => "edit.protect_raw",
         SaveAsReason::Animated => "edit.protect_animated",
         SaveAsReason::MultiPageContainer => "edit.protect_multipage",
+        SaveAsReason::ExtensionMismatch => "edit.protect_mismatch",
         SaveAsReason::Document | SaveAsReason::UnsupportedFormat => "edit.protect_format",
     }
 }
@@ -1397,7 +1398,7 @@ impl KadrjApp {
                 if let Some(thumb) = result.thumb {
                     self.file_thumbs.insert(
                         outcome.path.clone(),
-                        ImageHandle::from_rgba(thumb.width, thumb.height, thumb.pixels),
+                        ImageHandle::from_rgba(thumb.width, thumb.height, thumb.into_pixels_vec()),
                     );
                 }
                 if result.generation == self.media_generation {

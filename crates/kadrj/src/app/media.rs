@@ -1,0 +1,847 @@
+//! Media loading, GPU frame transitions, TIFF/SVG decoding, folder watching, and file actions
+//! for [`KadrjApp`].
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use iced::Task;
+use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
+use kadrj_pdf::DEFAULT_THUMB_WIDTH;
+use kadrj_platform::{
+    ClipboardRgba, TaskbarState, copy_rgba_image, folder_position_state, move_to_trash,
+    paste_rgba_image, query_folder_sort_async,
+};
+use kadrj_ui::ToastTone;
+use kadrj_viewer::{
+    CatalogSort, DEFAULT_SVG_MAX_RENDER_SIDE, DecodedMedia, FolderCatalog, FolderWatcher,
+    MediaKind, PreloadOutcome, RgbaFrame, TargetPage, TiffPageOutcome, WatchEvent,
+    classify_path_with_magic, read_properties,
+};
+use rust_i18n::t;
+
+use crate::edit_flow::{PendingUnsavedAction, filter_edit_mode_for_file_switch};
+
+use super::types::{
+    BgScanResult, FilmstripTab, FrameTransitionState, PendingImageCommit, StaleVisual, SvgOverlay,
+};
+use super::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PendingImageZoom};
+
+const SVG_RERENDER_DEBOUNCE_MS: u64 = 60;
+const SVG_SUPERSAMPLE: f32 = 1.5;
+const SVG_OVERSCAN_PX: f32 = 96.0;
+
+impl KadrjApp {
+    pub(crate) fn open_target_path(&mut self, path: PathBuf, rescan_folder: bool) -> Task<Message> {
+        if self.has_uncommitted_changes() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::OpenTarget {
+                path,
+                rescan_folder,
+            });
+            return Task::none();
+        }
+        let (target_file, target_dir) = if path.is_dir() {
+            (None, Some(path))
+        } else {
+            let parent = path.parent().map(Path::to_path_buf);
+            (Some(path), parent)
+        };
+
+        self.close_all_menus_and_popovers();
+
+        let mut tasks = Vec::new();
+        if let Some(file_path) = target_file.clone() {
+            tasks.push(self.begin_load_file(file_path, TargetPage::First));
+        }
+
+        if rescan_folder && let Some(dir) = target_dir {
+            self.spawn_folder_scan(dir, target_file);
+        }
+
+        Task::batch(tasks)
+    }
+
+    pub(crate) fn spawn_folder_scan(&mut self, dir: PathBuf, target_file: Option<PathBuf>) {
+        self.watcher = FolderWatcher::watch(&dir).ok();
+        let fallback_sort = CatalogSort {
+            field: self.config.viewer.fallback_sort_field.into(),
+            descending: self.config.viewer.fallback_sort_descending,
+        };
+        if self.config.viewer.follow_file_manager_sort {
+            self.fm_sort_rx = Some(query_folder_sort_async(dir.clone()));
+        } else {
+            self.fm_sort_rx = None;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.catalog_rx = Some(rx);
+        let _ = thread::Builder::new()
+            .name("kadrj-folder-scan".to_string())
+            .spawn(move || {
+                if let Ok(catalog) =
+                    FolderCatalog::scan_dir(&dir, target_file.as_deref(), fallback_sort)
+                {
+                    let _ = tx.send(BgScanResult { catalog });
+                }
+            });
+    }
+
+    fn capture_stale_visual(&mut self) {
+        if self.frame_state.stale_visual.is_some() {
+            return;
+        }
+        if let Some(layout) = self.pdf_layout.take()
+            && (!self.pdf_rendered.is_empty() || !self.pdf_thumbs.is_empty())
+        {
+            self.frame_state.stale_visual = Some(StaleVisual::Pdf {
+                layout,
+                scroll: (self.pdf_scroll_x, self.pdf_scroll_y),
+                current_page: self.current_page,
+                rendered_pages: std::mem::take(&mut self.pdf_rendered),
+                _rendered_allocs: std::mem::take(&mut self.pdf_rendered_allocs),
+                thumb_pages: std::mem::take(&mut self.pdf_thumbs),
+                region_overlays: std::mem::take(&mut self.pdf_regions),
+                _region_allocs: std::mem::take(&mut self.pdf_region_allocs),
+            });
+            return;
+        }
+        if let Some(handle) = self.active_handle.take() {
+            let fit = self
+                .fitter
+                .compute(self.viewport_size, self.active_image_reserved_space());
+            self.frame_state.stale_visual = Some(StaleVisual::Image {
+                handle,
+                _allocation: self.frame_state.active_allocation.take(),
+                fit,
+                backdrop: self.config.viewer.backdrop,
+            });
+        }
+    }
+
+    pub(crate) fn begin_load_file(
+        &mut self,
+        path: PathBuf,
+        target_page: TargetPage,
+    ) -> Task<Message> {
+        self.record_active_file_state();
+        self.capture_stale_visual();
+        self.frame_state.pending_image = None;
+        let is_pdf_target = classify_path_with_magic(&path) == Some(MediaKind::Pdf);
+        let preserve_edit_mode =
+            filter_edit_mode_for_file_switch(self.take_edit_mode_for_file_switch(), is_pdf_target);
+        self.pending_boundary_nav = None;
+        self.tiff.cache.close_document();
+        self.tiff.pending_state = None;
+        let saved_state = self
+            .config
+            .viewer
+            .remember_file_state
+            .then(|| self.file_states.get(&path).cloned())
+            .flatten();
+        let effective_target = match (&saved_state, target_page) {
+            (Some(st), TargetPage::First) if st.page_index > 0 => TargetPage::Exact(st.page_index),
+            _ => target_page,
+        };
+        self.pending_file_state = saved_state;
+        self.media_generation = self.media_generation.saturating_add(1);
+        let generation = self.media_generation;
+        self.active_path = Some(path.clone());
+        self.load_error = None;
+        self.active_media = None;
+        self.active_handle = None;
+        self.frame_state.active_allocation = None;
+        self.frame_state.active_is_pdf = is_pdf_target;
+        self.source_rgba = None;
+        self.active_rgba = None;
+        self.active_properties = None;
+        self.reset_edit_state_for_switch(preserve_edit_mode, is_pdf_target);
+        if preserve_edit_mode.is_none() {
+            self.maybe_restore_sidebar_after_edit();
+        }
+        self.pending_target_page = effective_target;
+        self.current_page = 0;
+        self.anim.reset();
+        self.svg_state.clear();
+        self.tiff_thumbs.clear();
+        self.file_thumb_worker.reset_tiff_pages();
+        self.filmstrip_last_revealed = None;
+        self.pdf_zoom_debounce = None;
+        self.pdf_scroll_x = 0.0;
+        self.pdf_scroll_y = 0.0;
+        self.pending_pdf_scroll_restore = None;
+
+        let props_path = path.clone();
+        let props_task = Task::perform(
+            async move { read_properties(&props_path).ok() },
+            move |props| Message::PropertiesLoaded { generation, props },
+        );
+
+        if is_pdf_target {
+            self.clear_pdf_buffers();
+            self.filmstrip_tab = FilmstripTab::Pages;
+            self.is_loading = true;
+            self.pdf_generation = self.pdf_cache.open_document(path);
+            return props_task;
+        }
+
+        self.pdf_cache.close_document();
+        self.clear_pdf_buffers();
+
+        if let Some(cached) = self.preloader.get_cached(&path) {
+            let page_task = self.activate_decoded_media(&cached, effective_target);
+            self.refocus_preloader();
+            return Task::batch([props_task, page_task]);
+        }
+
+        self.is_loading = true;
+        if let Some(idx) = self.catalog.select_path(&path) {
+            let paths: Vec<PathBuf> = self
+                .catalog
+                .entries()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect();
+            self.preloader
+                .set_focus(idx, &paths, self.config.viewer.loop_folder);
+        } else {
+            self.preloader
+                .set_focus(0, std::slice::from_ref(&path), false);
+        }
+        let scroll_task = self.ensure_filmstrip_item_visible(true);
+        Task::batch([props_task, scroll_task])
+    }
+
+    pub(super) fn refocus_preloader(&mut self) {
+        if let Some(idx) = self.catalog.current_index() {
+            let paths: Vec<PathBuf> = self
+                .catalog
+                .entries()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect();
+            self.preloader
+                .set_focus(idx, &paths, self.config.viewer.loop_folder);
+            self.update_taskbar_position();
+        }
+    }
+
+    pub(super) fn update_taskbar_position(&mut self) {
+        if !self.config.viewer.taskbar_progress {
+            self.taskbar.clear(None);
+            return;
+        }
+        let state = match self.catalog.current_index() {
+            Some(idx) => folder_position_state(idx, self.catalog.len()),
+            None => TaskbarState::Hidden,
+        };
+        self.taskbar.set_state(None, state);
+    }
+
+    fn apply_committed_frame(
+        &mut self,
+        commit: PendingImageCommit,
+        allocation: Option<Allocation>,
+    ) -> Task<Message> {
+        let prev_dims = self
+            .active_rgba
+            .as_ref()
+            .map(|prev| (prev.width, prev.height));
+        let dims = (commit.transformed.width, commit.transformed.height);
+        self.frame_state.stale_visual = None;
+        self.source_rgba = Some(commit.source);
+        self.active_handle = Some(commit.handle);
+        self.frame_state.active_allocation = allocation;
+        self.active_rgba = Some(commit.transformed);
+
+        match commit.zoom {
+            PendingImageZoom::DefaultImage => {
+                self.fitter.set_content_size(dims.0, dims.1);
+                self.apply_default_zoom_for_image();
+            }
+            PendingImageZoom::SavedState(st) => {
+                self.fitter.set_content_size(dims.0, dims.1);
+                if self.fullscreen {
+                    self.apply_default_zoom_for_image();
+                } else {
+                    self.apply_saved_fitter_state(&st, false);
+                }
+            }
+            PendingImageZoom::KeepIfSameDims => {
+                self.fitter.set_content_size(dims.0, dims.1);
+                if prev_dims != Some(dims) || self.fullscreen {
+                    if self.is_editing_tool_active() || self.is_compress_panel_open() {
+                        self.fitter
+                            .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
+                        self.fitter.set_fit_window();
+                    } else {
+                        self.apply_default_zoom_for_image();
+                    }
+                }
+            }
+            PendingImageZoom::FitEdit { allow_upscale } => {
+                self.fitter.set_content_size(dims.0, dims.1);
+                self.fitter.set_allow_upscale_on_fit(allow_upscale);
+                self.fitter.set_fit_window();
+            }
+            PendingImageZoom::Unchanged => {}
+        }
+
+        let mut tasks = Vec::new();
+        if commit.autofit {
+            tasks.push(self.maybe_autofit_window(dims));
+        }
+        if commit.rerender_svg {
+            tasks.push(self.maybe_rerender_svg());
+        }
+        Task::batch(tasks)
+    }
+
+    pub(crate) fn schedule_frame_commit(
+        &mut self,
+        source: RgbaFrame,
+        displayed: RgbaFrame,
+        zoom: PendingImageZoom,
+        autofit: bool,
+        rerender_svg: bool,
+    ) -> Task<Message> {
+        let needs_gpu_alloc = displayed.pixels.len() > GPU_SYNC_UPLOAD_LIMIT;
+        let handle =
+            ImageHandle::from_rgba(displayed.width, displayed.height, displayed.to_pixels_vec());
+        self.frame_state.active_image_seq = self.frame_state.active_image_seq.saturating_add(1);
+        let seq = self.frame_state.active_image_seq;
+        let generation = self.media_generation;
+        let alloc_handle = needs_gpu_alloc.then(|| handle.clone());
+        let commit = PendingImageCommit {
+            seq,
+            handle,
+            source,
+            transformed: displayed,
+            zoom,
+            autofit,
+            rerender_svg,
+        };
+        if let Some(gpu_handle) = alloc_handle {
+            self.frame_state.pending_image = Some(commit);
+            allocate_image(gpu_handle).map(move |res| Message::ImageFrameAllocated {
+                seq,
+                generation,
+                allocation: res.ok(),
+            })
+        } else {
+            self.frame_state.pending_image = None;
+            self.apply_committed_frame(commit, None)
+        }
+    }
+
+    fn activate_decoded_media(
+        &mut self,
+        media: &Arc<DecodedMedia>,
+        target_page: TargetPage,
+    ) -> Task<Message> {
+        self.is_loading = false;
+        self.load_error = None;
+        let saved_state = self.pending_file_state.take();
+        let pages = media.page_count().max(1);
+        let page_idx = match target_page {
+            TargetPage::First => 0,
+            TargetPage::Last => pages.saturating_sub(1),
+            TargetPage::Exact(idx) => idx.min(pages.saturating_sub(1)),
+        };
+        self.current_page = page_idx;
+        self.apply_filmstrip_auto_visibility(pages > 1);
+
+        self.svg_state.clear();
+        self.active_media = Some(Arc::clone(media));
+
+        let mut tasks = vec![self.ensure_filmstrip_item_visible(true)];
+        if let DecodedMedia::MultiPageTiff(doc) = media.as_ref() {
+            let doc_clone = doc.clone();
+            self.tiff
+                .cache
+                .open_document(self.media_generation, doc_clone.clone(), page_idx);
+            if doc_clone.page_count() > 1 {
+                self.insert_tiff_thumb_ready(0, doc_clone.first_thumb());
+                self.sync_tiff_page_thumbs();
+            }
+            if page_idx > 0 {
+                self.tiff.pending_state = saved_state;
+                if let Some(cached) = self.tiff.cache.get_cached(self.media_generation, page_idx) {
+                    tasks.push(self.commit_tiff_page_frame(cached));
+                }
+                return Task::batch(tasks);
+            }
+        }
+        let reopen_edit = self.edit.pending_reopen_mode.is_some();
+        let zoom = if reopen_edit {
+            PendingImageZoom::FitEdit {
+                allow_upscale: self.image_fit_allows_upscale(),
+            }
+        } else if let Some(st) = saved_state
+            && !self.fullscreen
+        {
+            PendingImageZoom::SavedState(st)
+        } else {
+            PendingImageZoom::DefaultImage
+        };
+        let is_svg = matches!(media.as_ref(), DecodedMedia::VectorSvg(_));
+        let primary = media.primary_frame().clone();
+        tasks.push(self.schedule_frame_commit(primary.clone(), primary, zoom, true, is_svg));
+        if reopen_edit {
+            tasks.push(self.reopen_pending_edit_mode());
+        }
+        Task::batch(tasks)
+    }
+
+    pub(crate) fn schedule_svg_rerender(&mut self) {
+        if self.is_image_unedited()
+            && self
+                .active_media
+                .as_ref()
+                .is_some_and(|media| matches!(media.as_ref(), DecodedMedia::VectorSvg(_)))
+        {
+            self.svg_state.debounce =
+                Some(Instant::now() + Duration::from_millis(SVG_RERENDER_DEBOUNCE_MS));
+        }
+    }
+
+    pub(super) fn maybe_rerender_svg(&mut self) -> Task<Message> {
+        if !self.is_image_unedited() {
+            return Task::none();
+        }
+        let Some(media) = self.active_media.as_ref() else {
+            return Task::none();
+        };
+        let DecodedMedia::VectorSvg(doc) = media.as_ref() else {
+            return Task::none();
+        };
+        let vp_w = self.viewport_size.width as f32;
+        let vp_h = self.viewport_size.height as f32;
+        if vp_w < 2.0 || vp_h < 2.0 {
+            return Task::none();
+        }
+        let fit = self
+            .fitter
+            .compute(self.viewport_size, self.active_image_reserved_space());
+        let dest_w = (fit.display_width as f32).max(1.0);
+        let dest_h = (fit.display_height as f32).max(1.0);
+        let dest_x = (vp_w - dest_w) * 0.5 + fit.pan_x as f32;
+        let dest_y = (vp_h - dest_h) * 0.5 + fit.pan_y as f32;
+
+        let left = (dest_x.max(-SVG_OVERSCAN_PX)).max(dest_x);
+        let top = (dest_y.max(-SVG_OVERSCAN_PX)).max(dest_y);
+        let right = (dest_x + dest_w).min(vp_w + SVG_OVERSCAN_PX);
+        let bottom = (dest_y + dest_h).min(vp_h + SVG_OVERSCAN_PX);
+        if right <= left || bottom <= top {
+            return Task::none();
+        }
+
+        let region_uv = [
+            ((left - dest_x) / dest_w).clamp(0.0, 1.0),
+            ((top - dest_y) / dest_h).clamp(0.0, 1.0),
+            ((right - dest_x) / dest_w).clamp(0.0, 1.0),
+            ((bottom - dest_y) / dest_h).clamp(0.0, 1.0),
+        ];
+        let raw_w = ((right - left) * SVG_SUPERSAMPLE).round().max(1.0);
+        let raw_h = ((bottom - top) * SVG_SUPERSAMPLE).round().max(1.0);
+        let cap = (DEFAULT_SVG_MAX_RENDER_SIDE as f32 / raw_w)
+            .min(DEFAULT_SVG_MAX_RENDER_SIDE as f32 / raw_h)
+            .min(1.0);
+        let out_w = ((raw_w * cap).round() as u32).max(1);
+        let out_h = ((raw_h * cap).round() as u32).max(1);
+        let cache_key = (region_uv.map(|v| (v * 1000.0).round() as i32), out_w, out_h);
+        if self.svg_state.last_region == Some(cache_key) {
+            return Task::none();
+        }
+        self.svg_state.last_region = Some(cache_key);
+        let doc_clone = doc.clone();
+        let generation = self.media_generation;
+        Task::perform(
+            async move {
+                doc_clone
+                    .render_region(region_uv, out_w, out_h)
+                    .map_err(|err| err.to_string())
+            },
+            move |frame| Message::SvgRerendered {
+                generation,
+                region_uv,
+                frame,
+            },
+        )
+    }
+
+    fn enqueue_folder_thumbs(&mut self, same_folder: bool) {
+        if same_folder {
+            let valid: HashSet<&Path> = self
+                .catalog
+                .entries()
+                .iter()
+                .map(|entry| entry.path.as_path())
+                .collect();
+            self.file_thumbs
+                .retain(|path, _| valid.contains(path.as_path()));
+        } else {
+            self.file_thumbs.clear();
+            self.file_thumb_worker.reset_for_folder();
+            self.file_thumb_generation = self.pdf_cache.reset_file_thumbs();
+        }
+
+        let focus_idx = self.catalog.current_index().unwrap_or(0);
+        let mut indices: Vec<usize> = (0..self.catalog.len()).collect();
+        indices.sort_by_key(|&idx| idx.abs_diff(focus_idx));
+
+        let mut image_paths = Vec::new();
+        let mut pdf_paths = Vec::new();
+        for idx in indices {
+            let entry = &self.catalog.entries()[idx];
+            if same_folder && self.file_thumbs.contains_key(&entry.path) {
+                continue;
+            }
+            if entry.kind == MediaKind::Pdf {
+                pdf_paths.push(entry.path.clone());
+            } else {
+                image_paths.push(entry.path.clone());
+            }
+        }
+        self.file_thumb_worker.enqueue(&image_paths);
+        self.pdf_cache
+            .enqueue_file_thumbs(&pdf_paths, DEFAULT_THUMB_WIDTH);
+    }
+
+    pub(super) fn poll_catalog_and_watcher(&mut self, tasks: &mut Vec<Task<Message>>) {
+        if let Some(rx) = &self.catalog_rx
+            && let Ok(scan) = rx.try_recv()
+        {
+            self.catalog_rx = None;
+            let same_folder =
+                self.catalog.dir().is_some() && self.catalog.dir() == scan.catalog.dir();
+            self.catalog = scan.catalog;
+            if let Some(active) = self.active_path.as_deref() {
+                let _ = self.catalog.select_path(active);
+            }
+            self.compress.prune_missing_files();
+            self.enqueue_folder_thumbs(same_folder);
+            if self.active_path.is_none()
+                && let Some(first) = self.catalog.current()
+            {
+                let path = first.path.clone();
+                tasks.push(self.begin_load_file(path, TargetPage::First));
+            } else {
+                self.refocus_preloader();
+                self.sync_page_input();
+                tasks.push(self.ensure_filmstrip_item_visible(true));
+            }
+        }
+
+        if let Some(rx) = &self.fm_sort_rx
+            && let Ok(sort_opt) = rx.try_recv()
+        {
+            self.fm_sort_rx = None;
+            if let Some(fm_sort) = sort_opt {
+                self.catalog.apply_sort(fm_sort.into());
+                self.refocus_preloader();
+            }
+        }
+
+        if let Some(watcher) = &self.watcher {
+            for event in watcher.poll_events() {
+                match event {
+                    WatchEvent::FolderChanged => {
+                        if self.is_recent_in_place_save() {
+                            continue;
+                        }
+                        if let Some(dir) = self.catalog.dir().map(Path::to_path_buf) {
+                            let target = self.active_path.clone();
+                            self.spawn_folder_scan(dir, target);
+                        }
+                    }
+                    WatchEvent::FileModified(modified_path) => {
+                        let active_busy = self.active_path.as_deref()
+                            == Some(modified_path.as_path())
+                            && (self.is_saving()
+                                || self.has_unsaved_edits()
+                                || self.is_editing_tool_active()
+                                || self.is_compress_panel_open());
+                        if self.is_recent_self_save(&modified_path) || active_busy {
+                            continue;
+                        }
+                        self.preloader.invalidate_path(&modified_path);
+                        self.file_thumb_worker.refresh(&modified_path);
+                        self.compress.clear_disk_undo_for_path(&modified_path);
+                        if self.active_path.as_deref() == Some(modified_path.as_path()) {
+                            tasks.push(self.begin_load_file(
+                                modified_path,
+                                TargetPage::Exact(self.current_page),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn poll_preload_and_pdf(&mut self, tasks: &mut Vec<Task<Message>>) {
+        for event in self.preloader.poll_events() {
+            if self.active_path.as_deref() == Some(event.path.as_path()) {
+                match event.outcome {
+                    PreloadOutcome::Ready(media) => {
+                        let target = self.pending_target_page;
+                        tasks.push(self.activate_decoded_media(&media, target));
+                    }
+                    PreloadOutcome::Failed(err) => {
+                        self.is_loading = false;
+                        self.load_error = Some(err);
+                        self.frame_state.stale_visual = None;
+                        self.edit.active_tool = None;
+                        self.compress.close_panel();
+                        self.edit.pending_reopen_mode = None;
+                        self.maybe_restore_sidebar_after_edit();
+                    }
+                }
+            }
+        }
+
+        self.poll_tiff_cache(tasks);
+        self.poll_pdf_cache(tasks);
+    }
+
+    pub(super) fn open_file_dialog(&self) -> Task<Message> {
+        let start_dir = self.catalog.dir().map(Path::to_path_buf);
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new();
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog
+                    .pick_file()
+                    .await
+                    .map(|handle| handle.path().to_path_buf())
+            },
+            Message::FileDialogPicked,
+        )
+    }
+
+    pub(super) fn copy_active_image(&mut self) {
+        let Some(frame) = self.current_committed_rgba() else {
+            return;
+        };
+        if let Ok(clip) = ClipboardRgba::new(
+            frame.width as usize,
+            frame.height as usize,
+            frame.into_pixels_vec(),
+        ) && copy_rgba_image(&clip).is_ok()
+        {
+            self.show_toast(ToastTone::Success, t!("msg.copied_image"), None);
+        }
+    }
+
+    pub(crate) fn paste_clipboard_image(&mut self) -> Task<Message> {
+        if self.has_uncommitted_changes() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::PasteClipboard);
+            return Task::none();
+        }
+        let Ok(clip) = paste_rgba_image() else {
+            return Task::none();
+        };
+        let Ok(frame) = RgbaFrame::new(clip.width as u32, clip.height as u32, clip.bytes) else {
+            return Task::none();
+        };
+        self.capture_stale_visual();
+        self.pdf_cache.close_document();
+        self.clear_pdf_buffers();
+        self.tiff.cache.close_document();
+        self.tiff.pending_state = None;
+        self.frame_state.active_is_pdf = false;
+        self.active_path = None;
+        self.svg_state.clear();
+        self.reset_edit_state();
+        self.maybe_restore_sidebar_after_edit();
+        self.apply_filmstrip_auto_visibility(false);
+        self.active_media = Some(Arc::new(DecodedMedia::Static(frame.clone())));
+        self.show_toast(ToastTone::Info, t!("msg.pasted_image"), None);
+        self.schedule_frame_commit(
+            frame.clone(),
+            frame,
+            PendingImageZoom::DefaultImage,
+            false,
+            false,
+        )
+    }
+
+    pub(super) fn delete_active_to_trash(&mut self) -> Task<Message> {
+        let Some(path) = self.active_path.clone() else {
+            return Task::none();
+        };
+        let _pause = self.watcher.as_ref().map(FolderWatcher::pause);
+        if let Err(err) = move_to_trash(&path) {
+            self.show_toast(ToastTone::Danger, err.to_string(), None);
+            return Task::none();
+        }
+        self.file_states.remove(&path);
+        self.compress.clear_disk_undo_for_path(&path);
+        self.preloader.invalidate_path(&path);
+        let _ = self.catalog.remove_current();
+        self.show_toast(ToastTone::Info, t!("msg.moved_to_trash"), None);
+        if let Some(next_entry) = self.catalog.current() {
+            let next_path = next_entry.path.clone();
+            return self.begin_load_file(next_path, TargetPage::First);
+        }
+        self.active_path = None;
+        self.active_media = None;
+        self.active_handle = None;
+        self.source_rgba = None;
+        self.active_rgba = None;
+        self.active_properties = None;
+        self.reset_edit_state();
+        self.tiff.cache.close_document();
+        self.tiff.pending_state = None;
+        self.frame_state = FrameTransitionState::default();
+        self.clear_pdf_buffers();
+        self.pdf_zoom_debounce = None;
+        self.svg_state.clear();
+        Task::none()
+    }
+
+    pub(super) fn commit_tiff_page_frame(&mut self, rgba: RgbaFrame) -> Task<Message> {
+        let reopen_edit = self.edit.pending_reopen_mode.is_some();
+        let saved_tiff = self.tiff.pending_state.take();
+        let zoom = if reopen_edit {
+            PendingImageZoom::FitEdit {
+                allow_upscale: self.image_fit_allows_upscale(),
+            }
+        } else if let Some(st) = saved_tiff
+            && !self.fullscreen
+        {
+            PendingImageZoom::SavedState(st)
+        } else {
+            PendingImageZoom::KeepIfSameDims
+        };
+        let commit_task = self.schedule_frame_commit(rgba.clone(), rgba, zoom, true, false);
+        if reopen_edit {
+            return Task::batch([commit_task, self.reopen_pending_edit_mode()]);
+        }
+        commit_task
+    }
+
+    fn handle_tiff_page_error(&mut self, err: String) {
+        self.frame_state.stale_visual = None;
+        self.edit.active_tool = None;
+        self.compress.close_panel();
+        self.edit.pending_reopen_mode = None;
+        self.maybe_restore_sidebar_after_edit();
+        self.show_toast(ToastTone::Warning, err, None);
+    }
+
+    fn poll_tiff_cache(&mut self, tasks: &mut Vec<Task<Message>>) {
+        for ev in self.tiff.cache.poll_events() {
+            if ev.generation != self.media_generation {
+                continue;
+            }
+            match ev.outcome {
+                TiffPageOutcome::Ready { frame, thumb } => {
+                    if !self.tiff_thumbs.contains_key(&ev.page_index) {
+                        self.insert_tiff_thumb_ready(ev.page_index, &thumb);
+                    }
+                    if ev.page_index == self.current_page {
+                        tasks.push(self.commit_tiff_page_frame(frame));
+                    }
+                }
+                TiffPageOutcome::Failed(err) => {
+                    if ev.page_index == self.current_page {
+                        self.handle_tiff_page_error(err);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_async_media_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::SvgRerendered {
+                generation,
+                region_uv,
+                frame,
+            } => {
+                if generation == self.media_generation
+                    && self.is_image_unedited()
+                    && let Ok(rgba) = frame
+                {
+                    let handle =
+                        ImageHandle::from_rgba(rgba.width, rgba.height, rgba.into_pixels_vec());
+                    let alloc_handle = handle.clone();
+                    return allocate_image(alloc_handle).map(move |res| {
+                        Message::SvgOverlayAllocated {
+                            generation,
+                            region_uv,
+                            handle: handle.clone(),
+                            allocation: res.ok(),
+                        }
+                    });
+                }
+                Task::none()
+            }
+            Message::ImageFrameAllocated {
+                seq,
+                generation,
+                allocation,
+            } => {
+                if generation == self.media_generation
+                    && self
+                        .frame_state
+                        .pending_image
+                        .as_ref()
+                        .is_some_and(|pending| pending.seq == seq)
+                    && let Some(commit) = self.frame_state.pending_image.take()
+                {
+                    return self.apply_committed_frame(commit, allocation);
+                }
+                Task::none()
+            }
+            Message::SvgOverlayAllocated {
+                generation,
+                region_uv,
+                handle,
+                allocation,
+            } => {
+                if generation == self.media_generation && self.is_image_unedited() {
+                    self.svg_state.overlay = Some(SvgOverlay {
+                        handle,
+                        region_uv,
+                        _allocation: allocation,
+                    });
+                }
+                Task::none()
+            }
+            Message::PdfPageAllocated {
+                generation,
+                key,
+                handle,
+                allocation,
+            } => {
+                self.handle_pdf_page_allocated(generation, key, handle, allocation);
+                Task::none()
+            }
+            Message::PdfRegionAllocated {
+                generation,
+                key,
+                handle,
+                allocation,
+            } => {
+                self.handle_pdf_region_allocated(generation, key, handle, allocation);
+                Task::none()
+            }
+            Message::PropertiesLoaded { generation, props } => {
+                if generation == self.media_generation {
+                    self.active_properties = props;
+                }
+                Task::none()
+            }
+            Message::SaveAsDialogPicked(path) => self.handle_save_as_picked(path),
+            Message::EditSaveCompleted(result) => self.handle_save_completed(result),
+            _ => Task::none(),
+        }
+    }
+}

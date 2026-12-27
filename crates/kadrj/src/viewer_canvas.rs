@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use iced::widget::canvas::{
     self, Action, Frame, Geometry, Image as CanvasImage, Path as CanvasPath,
 };
-use iced::widget::image::Handle as ImageHandle;
+use iced::widget::image::{FilterMethod, Handle as ImageHandle};
 use iced::{Color, Event, Point, Rectangle, Renderer, Size, Theme, mouse};
 use kadrj_pdf::PdfDocumentLayout;
 use kadrj_platform::BackdropMode;
@@ -103,6 +103,7 @@ pub enum CanvasContent<'a> {
         handle: &'a ImageHandle,
         overlay: Option<(&'a ImageHandle, [f32; 4])>,
         fit: FitResult,
+        nearest_filter: bool,
     },
     Pdf(PdfDrawData<'a>),
 }
@@ -199,6 +200,7 @@ fn draw_image_content(
     handle: &ImageHandle,
     overlay: Option<(&ImageHandle, [f32; 4])>,
     fit: FitResult,
+    nearest_filter: bool,
 ) {
     let dest_w = (fit.display_width as f32).max(1.0);
     let dest_h = (fit.display_height as f32).max(1.0);
@@ -225,7 +227,12 @@ fn draw_image_content(
             return;
         }
     }
-    frame.draw_image(dest, CanvasImage::new(handle.clone()));
+    let filter = if nearest_filter {
+        FilterMethod::Nearest
+    } else {
+        FilterMethod::Linear
+    };
+    frame.draw_image(dest, CanvasImage::new(handle.clone()).filter_method(filter));
 }
 
 #[must_use]
@@ -682,8 +689,16 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
                 handle,
                 overlay,
                 fit,
+                nearest_filter,
             } => {
-                draw_image_content(&mut frame, bounds.size(), handle, *overlay, *fit);
+                draw_image_content(
+                    &mut frame,
+                    bounds.size(),
+                    handle,
+                    *overlay,
+                    *fit,
+                    *nearest_filter,
+                );
             }
             CanvasContent::Pdf(pdf) => {
                 draw_pdf_content(&mut frame, bounds.size(), &self.ui, pdf);
