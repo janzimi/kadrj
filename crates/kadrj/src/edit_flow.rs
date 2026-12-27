@@ -45,6 +45,12 @@ pub(crate) enum PendingUnsavedAction {
     },
     SelectPage(usize),
     PasteClipboard,
+    ApplyEditOp(EditOp),
+    OpenCropHorizon,
+    OpenCompress {
+        from_edit_flow: bool,
+        reopen: Option<CompressReopenSpec>,
+    },
     ExitEditMode,
     CloseWindow,
 }
@@ -173,6 +179,7 @@ pub struct EditSaveResult {
     pub outcome: Result<SaveOutcome, SaveError>,
     pub thumb: Option<RgbaFrame>,
     pub undo_original_bytes: Option<Vec<u8>>,
+    pub restore_fallback: Option<(PathBuf, Vec<u8>)>,
 }
 
 const fn save_as_reason_key(reason: SaveAsReason) -> &'static str {
@@ -537,6 +544,10 @@ impl KadrjApp {
         }
         if let Some(task) = self.flush_rotation_before(AfterRotateFlush::OpenCropHorizon) {
             return task;
+        }
+        if self.has_pending_compress_changes() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::OpenCropHorizon);
+            return Task::none();
         }
         self.compress.close_panel();
         if self.edit.active_tool.is_some() {
@@ -1104,13 +1115,20 @@ impl KadrjApp {
         self.edit.save_progress = Some(progress);
         Task::perform(
             async move {
-                let (undo_original_bytes, outcome) = if cancel.load(Ordering::Relaxed) {
-                    (None, Err(SaveError::Cancelled))
-                } else if let Some(bytes) = restore_bytes {
-                    let res = write_restored_bytes_with_progress(&bytes, &target, &cancel, |pct| {
-                        percent.store(pct, Ordering::Relaxed);
-                    });
-                    (None, res)
+                let (undo_original_bytes, restore_fallback, outcome) = if let Some(bytes) =
+                    restore_bytes
+                {
+                    let res = if cancel.load(Ordering::Relaxed) {
+                        Err(SaveError::Cancelled)
+                    } else {
+                        write_restored_bytes_with_progress(&bytes, &target, &cancel, |pct| {
+                            percent.store(pct, Ordering::Relaxed);
+                        })
+                    };
+                    let fallback = res.is_err().then_some((target.clone(), bytes));
+                    (None, fallback, res)
+                } else if cancel.load(Ordering::Relaxed) {
+                    (None, None, Err(SaveError::Cancelled))
                 } else {
                     let undo = if mode.in_place && mode.record_disk_undo {
                         snapshot_original_for_undo(&target)
@@ -1121,7 +1139,7 @@ impl KadrjApp {
                         save_rgba_frame_with_progress(&frame, &target, options, &cancel, |pct| {
                             percent.store(pct, Ordering::Relaxed);
                         });
-                    (undo, res)
+                    (undo, None, res)
                 };
                 let thumb = outcome
                     .is_ok()
@@ -1136,6 +1154,7 @@ impl KadrjApp {
                     outcome,
                     thumb,
                     undo_original_bytes,
+                    restore_fallback,
                 }
             },
             Message::EditSaveCompleted,
@@ -1160,8 +1179,15 @@ impl KadrjApp {
         if let Some(task) = self.flush_rotation_before(AfterRotateFlush::ApplyEditOp(op)) {
             return task;
         }
+        if self.has_pending_tool_changes() || self.has_pending_compress_changes() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::ApplyEditOp(op));
+            return Task::none();
+        }
         self.edit.active_tool = None;
         self.compress.close_panel();
+        self.maybe_restore_sidebar_after_edit();
+        self.fitter
+            .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
         self.edit.history.push(op, false);
         let Some((_, commit_task)) = self.render_history_and_commit() else {
             return Task::none();
@@ -1429,6 +1455,17 @@ impl KadrjApp {
         )
     }
 
+    fn restore_failed_disk_undo(&mut self, fallback: Option<(PathBuf, Vec<u8>)>) {
+        if let Some((path, original_bytes)) = fallback {
+            self.compress.push_disk_undo(DiskReplaceUndo {
+                active_path: path.clone(),
+                original_path: path,
+                original_bytes,
+                replaced_in_place: true,
+            });
+        }
+    }
+
     pub(crate) fn handle_save_completed(&mut self, result: EditSaveResult) -> Task<Message> {
         if self
             .edit
@@ -1496,6 +1533,7 @@ impl KadrjApp {
                 Task::none()
             }
             Err(SaveError::Cancelled) => {
+                self.restore_failed_disk_undo(result.restore_fallback);
                 if result.generation == self.media_generation {
                     self.edit.after_save_action = None;
                     self.edit.pending_reopen_mode = None;
@@ -1503,6 +1541,7 @@ impl KadrjApp {
                 Task::none()
             }
             Err(err) => {
+                self.restore_failed_disk_undo(result.restore_fallback);
                 if result.generation == self.media_generation {
                     self.edit.after_save_action = None;
                     self.edit.pending_reopen_mode = None;
@@ -1540,9 +1579,12 @@ impl KadrjApp {
         let Some(action) = self.edit.pending_unsaved.take() else {
             return Task::none();
         };
-        let keep_mode = !matches!(
+        let keep_mode = matches!(
             action,
-            PendingUnsavedAction::CloseWindow | PendingUnsavedAction::ExitEditMode
+            PendingUnsavedAction::OpenTarget { .. }
+                | PendingUnsavedAction::SelectCatalog { .. }
+                | PendingUnsavedAction::SelectPage(_)
+                | PendingUnsavedAction::PasteClipboard
         ) && self.config.ui_layout.keep_edit_mode_on_file_switch;
         if keep_mode {
             self.edit.pending_reopen_mode = self.active_edit_mode_kind();
@@ -1570,6 +1612,26 @@ impl KadrjApp {
         self.edit.after_save_action = None;
         if matches!(action, PendingUnsavedAction::ExitEditMode) {
             return self.force_exit_edit_mode(true);
+        }
+        if matches!(
+            action,
+            PendingUnsavedAction::ApplyEditOp(_)
+                | PendingUnsavedAction::OpenCropHorizon
+                | PendingUnsavedAction::OpenCompress { .. }
+        ) {
+            let was_preview_dirty = self.is_horizon_preview_dirty();
+            self.edit.active_tool = None;
+            self.compress.close_panel();
+            self.maybe_restore_sidebar_after_edit();
+            self.fitter
+                .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
+            let restore_task = if was_preview_dirty {
+                self.render_history_and_commit()
+                    .map_or_else(Task::none, |(_, task)| task)
+            } else {
+                Task::none()
+            };
+            return Task::batch([restore_task, self.execute_pending_unsaved(action)]);
         }
         let preserve = (!matches!(action, PendingUnsavedAction::CloseWindow)
             && self.config.ui_layout.keep_edit_mode_on_file_switch)
@@ -1606,6 +1668,12 @@ impl KadrjApp {
             }
             PendingUnsavedAction::SelectPage(page) => self.select_page(page),
             PendingUnsavedAction::PasteClipboard => self.paste_clipboard_image(),
+            PendingUnsavedAction::ApplyEditOp(op) => self.apply_edit_op(op),
+            PendingUnsavedAction::OpenCropHorizon => self.open_crop_horizon_tool(),
+            PendingUnsavedAction::OpenCompress {
+                from_edit_flow,
+                reopen,
+            } => self.open_compress_panel_internal(from_edit_flow, reopen),
             PendingUnsavedAction::ExitEditMode => self.force_exit_edit_mode(false),
             PendingUnsavedAction::CloseWindow => self.shutdown_and_exit(),
         }

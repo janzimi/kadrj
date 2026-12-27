@@ -20,7 +20,7 @@ use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PendingImageZoom};
 use crate::compress_flow::{CompressReopenSpec, DiskReplaceUndo, snapshot_original_for_undo};
-use crate::edit_flow::edit_op_osd;
+use crate::edit_flow::{PendingUnsavedAction, edit_op_osd};
 use crate::progress::{ActiveProgress, ProgressKind};
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
 
@@ -167,9 +167,15 @@ impl KadrjApp {
             self.show_toast(ToastTone::Info, t!(rotate_blocked_reason_key(reason)), None);
             return Task::none();
         }
+        if self.has_pending_tool_changes() || self.has_pending_compress_changes() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::ApplyEditOp(op));
+            return Task::none();
+        }
         self.edit.active_tool = None;
         self.compress.close_panel();
         self.maybe_restore_sidebar_after_edit();
+        self.fitter
+            .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
 
         let can_auto_persist = !self.edit.history.is_dirty()
             && self.active_path.is_some()

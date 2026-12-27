@@ -40,6 +40,14 @@ impl KadrjApp {
         self.pdf_region_debounce = None;
     }
 
+    pub(crate) fn reopen_pdf_handle_silently(&mut self) {
+        if let Some(path) = self.active_path.clone()
+            && self.pdf_info.is_some()
+        {
+            self.pdf_generation = self.pdf_cache.open_document(path);
+        }
+    }
+
     pub(super) fn sync_pdf_fitter_for_mode(&mut self) {
         let Some(info) = &self.pdf_info else {
             return;
@@ -544,6 +552,13 @@ impl KadrjApp {
         tasks: &mut Vec<Task<Message>>,
     ) {
         self.is_loading = false;
+        if self.pdf_info.is_some() {
+            self.pdf_info = Some(info);
+            self.pdf_last_region_request.clear();
+            tasks.push(self.sync_pdf_visible_pages(true));
+            self.sync_pdf_highres_regions();
+            return;
+        }
         let saved_state = self.pending_file_state.take();
         let page_idx = match self.pending_target_page {
             TargetPage::First => 0,

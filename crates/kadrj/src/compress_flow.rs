@@ -646,6 +646,35 @@ impl KadrjApp {
         (tiff_session, tiff_dpi_text)
     }
 
+    fn build_compress_source_info(
+        &self,
+        frame: &RgbaFrame,
+        from_edit_flow: bool,
+    ) -> CompressSourceInfo {
+        let is_animated = self
+            .active_media
+            .as_deref()
+            .is_some_and(|media| matches!(media, DecodedMedia::Animated(_)));
+        let (original_bytes, can_replace_original) = if let Some(path) = self.active_path.as_deref()
+        {
+            let bytes = self
+                .active_properties
+                .as_ref()
+                .map(|props| props.size_bytes)
+                .or_else(|| fs::metadata(to_fs_path(path)).ok().map(|m| m.len()));
+            let policy = overwrite_policy(path, is_animated, self.total_pages());
+            (bytes, !is_protected_source(policy))
+        } else {
+            (None, false)
+        };
+        CompressSourceInfo {
+            dimensions: (frame.width, frame.height),
+            original_bytes,
+            can_replace_original,
+            from_edit_flow,
+        }
+    }
+
     pub(crate) fn open_compress_panel_internal(
         &mut self,
         from_edit_flow: bool,
@@ -664,6 +693,13 @@ impl KadrjApp {
         }) {
             return task;
         }
+        if !from_edit_flow && self.has_pending_tool_changes() {
+            self.edit.pending_unsaved = Some(PendingUnsavedAction::OpenCompress {
+                from_edit_flow,
+                reopen,
+            });
+            return Task::none();
+        }
         let apply_task = if from_edit_flow && self.has_pending_tool_changes() {
             self.commit_active_edit_tool_without_reopen()
         } else {
@@ -674,29 +710,7 @@ impl KadrjApp {
         let Some(frame) = self.current_committed_rgba() else {
             return Task::batch([apply_task, restore_task]);
         };
-        let is_animated = self
-            .active_media
-            .as_deref()
-            .is_some_and(|media| matches!(media, DecodedMedia::Animated(_)));
-        let (original_bytes, can_replace_original) = if let Some(path) = self.active_path.as_deref()
-        {
-            let bytes = self
-                .active_properties
-                .as_ref()
-                .map(|props| props.size_bytes)
-                .or_else(|| fs::metadata(to_fs_path(path)).ok().map(|m| m.len()));
-            let policy = overwrite_policy(path, is_animated, self.total_pages());
-            (bytes, !is_protected_source(policy))
-        } else {
-            (None, false)
-        };
-
-        let source = CompressSourceInfo {
-            dimensions: (frame.width, frame.height),
-            original_bytes,
-            can_replace_original,
-            from_edit_flow,
-        };
+        let source = self.build_compress_source_info(&frame, from_edit_flow);
         let mut session = CompressSession::new(source, &self.config.resizer);
         if let Some(spec) = reopen {
             session.set_format(spec.format);
@@ -1580,6 +1594,60 @@ impl KadrjApp {
         Task::batch([commit_task, props_task])
     }
 
+    fn finish_pending_after_live_compress(
+        &mut self,
+        pending: PendingUnsavedAction,
+        outcome: &LiveCommitOutcome,
+        committed_frame: Option<RgbaFrame>,
+        saved_revision: u64,
+    ) -> Task<Message> {
+        self.compress.close_panel();
+        self.edit.history.mark_saved_at(saved_revision);
+        let stays_on_file = matches!(
+            pending,
+            PendingUnsavedAction::ExitEditMode
+                | PendingUnsavedAction::ApplyEditOp(_)
+                | PendingUnsavedAction::OpenCropHorizon
+        );
+        let mut tasks = Vec::new();
+        if stays_on_file
+            && (outcome.replaced_in_place || outcome.removed_original)
+            && let Some(frame) = committed_frame
+        {
+            self.active_path = Some(outcome.output_path.clone());
+            self.active_media = Some(Arc::new(DecodedMedia::Static(frame.clone())));
+            self.edit.history.clear();
+            self.svg_state.clear();
+            tasks.push(self.schedule_frame_commit(
+                frame.clone(),
+                frame,
+                PendingImageZoom::KeepIfSameDims,
+                false,
+                false,
+            ));
+            let generation = self.media_generation;
+            let props_path = outcome.output_path.clone();
+            tasks.push(Task::perform(
+                async move { read_properties(&props_path).ok() },
+                move |props| Message::PropertiesLoaded { generation, props },
+            ));
+        }
+        let needs_rescan = !outcome.replaced_in_place
+            && !matches!(
+                pending,
+                PendingUnsavedAction::CloseWindow
+                    | PendingUnsavedAction::OpenTarget {
+                        rescan_folder: true,
+                        ..
+                    }
+            );
+        tasks.push(self.execute_pending_unsaved(pending));
+        if needs_rescan && let Some(dir) = self.catalog.dir().map(Path::to_path_buf) {
+            self.spawn_folder_scan(dir, self.active_path.clone());
+        }
+        Task::batch(tasks)
+    }
+
     pub(crate) fn handle_live_compress_completed(
         &mut self,
         result: LiveCompressResult,
@@ -1616,9 +1684,6 @@ impl KadrjApp {
                     {
                         self.spawn_folder_scan(dir, self.active_path.clone());
                     }
-                    if let Some(pending) = self.edit.after_save_action.take() {
-                        return self.execute_pending_unsaved(pending);
-                    }
                     return Task::none();
                 }
                 let stay_in_compress = self.config.ui_layout.keep_edit_mode_on_file_switch;
@@ -1629,22 +1694,12 @@ impl KadrjApp {
                     })
                     .flatten();
                 if let Some(pending) = self.edit.after_save_action.take() {
-                    self.compress.close_panel();
-                    self.edit.history.mark_saved_at(result.saved_revision);
-                    let needs_rescan = !outcome.replaced_in_place
-                        && !matches!(
-                            pending,
-                            PendingUnsavedAction::CloseWindow
-                                | PendingUnsavedAction::OpenTarget {
-                                    rescan_folder: true,
-                                    ..
-                                }
-                        );
-                    let task = self.execute_pending_unsaved(pending);
-                    if needs_rescan && let Some(dir) = self.catalog.dir().map(Path::to_path_buf) {
-                        self.spawn_folder_scan(dir, self.active_path.clone());
-                    }
-                    return task;
+                    return self.finish_pending_after_live_compress(
+                        pending,
+                        &outcome,
+                        result.committed_frame,
+                        result.saved_revision,
+                    );
                 }
                 if result.source_path.is_none() {
                     self.close_compress_before_reload(stay_in_compress, reopen_spec);
@@ -1688,13 +1743,13 @@ impl KadrjApp {
                 Task::none()
             }
             Err(err) => {
-                if result.generation == self.media_generation
-                    && let Some(panel) = self.compress.panel.as_mut()
-                {
-                    panel.committing = false;
+                if result.generation == self.media_generation {
+                    if let Some(panel) = self.compress.panel.as_mut() {
+                        panel.committing = false;
+                    }
+                    self.edit.after_save_action = None;
+                    self.edit.pending_reopen_mode = None;
                 }
-                self.edit.after_save_action = None;
-                self.edit.pending_reopen_mode = None;
                 self.show_toast(
                     ToastTone::Danger,
                     locale.pick("Ошибка сжатия", "Compression failed"),
@@ -1713,6 +1768,10 @@ impl KadrjApp {
         }
         let undo = self.compress.pop_disk_undo_for(active)?;
         let locale = resizer_locale(self.config.resolved_language());
+        let was_pdf = self.is_pdf_active();
+        if was_pdf {
+            self.pdf_cache.close_document();
+        }
         let pause_guard = self.watcher.as_ref().map(FolderWatcher::pause);
         self.edit.last_self_saved = Some((undo.original_path.clone(), Instant::now()));
         let restore_res = with_file_save_lock(&undo.original_path, || {
@@ -1757,6 +1816,9 @@ impl KadrjApp {
                 }
             }
             Err(err) => {
+                if was_pdf {
+                    self.reopen_pdf_handle_silently();
+                }
                 self.compress.push_disk_undo(undo);
                 self.show_toast(
                     ToastTone::Danger,

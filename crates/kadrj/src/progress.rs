@@ -133,12 +133,16 @@ impl ProgressOverlayTracker {
         }
         if let Some(snap) = active {
             if self.active_started_at != Some(snap.started_at) {
-                self.finish_shown_into_hold(now);
+                if self.shown_since.is_some() && snap.cancelled {
+                    self.finish_shown_into_hold(now);
+                }
                 self.active_started_at = Some(snap.started_at);
                 self.last_kind = Some(snap.kind);
                 self.last_cancelled = snap.cancelled;
             }
-            if now.saturating_duration_since(snap.started_at) >= PROGRESS_OVERLAY_DELAY {
+            if self.shown_since.is_some()
+                || now.saturating_duration_since(snap.started_at) >= PROGRESS_OVERLAY_DELAY
+            {
                 if self.shown_since.is_none() {
                     self.shown_since = Some(now);
                 }
@@ -185,7 +189,7 @@ impl ProgressOverlayTracker {
     ) -> Option<ProgressOverlayView> {
         if let Some(snap) = active
             && self.shown_since.is_some()
-            && self.active_started_at == Some(snap.started_at)
+            && (self.active_started_at == Some(snap.started_at) || !snap.cancelled)
         {
             return Some(ProgressOverlayView {
                 percent: snap.percent.min(100),
@@ -454,6 +458,66 @@ mod tests {
         let exit_at = cancel_at + Duration::from_millis(15);
         tracker.sync(None, exit_at);
         assert_eq!(tracker.current_view(None, exit_at), None);
+        assert!(!tracker.needs_poll());
+    }
+
+    #[test]
+    fn seamless_handoff_to_next_operation_avoids_blink_and_false_100_percent() {
+        let mut tracker = ProgressOverlayTracker::default();
+        let t0 = Instant::now();
+        let shown_at = t0 + PROGRESS_OVERLAY_DELAY + Duration::from_millis(5);
+        tracker.sync(Some(snap(t0, 60, ProgressKind::Rotating, false)), shown_at);
+
+        // Handoff inside hysteresis window (e.g. StartNext in rotate_flow).
+        let t_next = shown_at + Duration::from_millis(40);
+        let next_op = snap(t_next, 15, ProgressKind::Rotating, false);
+        assert_eq!(
+            tracker.current_view(Some(next_op), t_next),
+            Some(ProgressOverlayView {
+                percent: 15,
+                kind: ProgressKind::Rotating,
+                can_cancel: true,
+            })
+        );
+        tracker.sync(Some(next_op), t_next + Duration::from_millis(16));
+        assert_eq!(
+            tracker.current_view(Some(next_op), t_next + Duration::from_millis(16)),
+            Some(ProgressOverlayView {
+                percent: 15,
+                kind: ProgressKind::Rotating,
+                can_cancel: true,
+            })
+        );
+
+        // Handoff after hysteresis window with internal cancel before respawn (e.g. Preview -> Saving).
+        let t_after_min = shown_at + PROGRESS_MIN_VISIBLE + Duration::from_millis(50);
+        tracker.sync(
+            Some(snap(t_next, 80, ProgressKind::Preview, true)),
+            t_after_min,
+        );
+        let save_op = snap(t_after_min, 10, ProgressKind::Saving, false);
+        assert_eq!(
+            tracker.current_view(Some(save_op), t_after_min),
+            Some(ProgressOverlayView {
+                percent: 10,
+                kind: ProgressKind::Saving,
+                can_cancel: true,
+            })
+        );
+        tracker.sync(Some(save_op), t_after_min + Duration::from_millis(20));
+        assert_eq!(
+            tracker.current_view(Some(save_op), t_after_min + Duration::from_millis(20)),
+            Some(ProgressOverlayView {
+                percent: 10,
+                kind: ProgressKind::Saving,
+                can_cancel: true,
+            })
+        );
+
+        // Once the chained operation finishes after PROGRESS_MIN_VISIBLE, hide without extra hold.
+        let done_at = t_after_min + Duration::from_millis(60);
+        tracker.sync(None, done_at);
+        assert_eq!(tracker.current_view(None, done_at), None);
         assert!(!tracker.needs_poll());
     }
 }

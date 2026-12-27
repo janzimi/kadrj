@@ -12,7 +12,7 @@ use iced::Task;
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
 use kadrj_pdf::PdfRgbaPage;
 use kadrj_platform::normalize_file_state_key;
-use kadrj_resizer::fs_ops::{save_bytes_atomic, to_fs_path};
+use kadrj_resizer::fs_ops::{commit_temp_file, next_temp_path, save_bytes_atomic, to_fs_path};
 use kadrj_resizer::{
     LiveEncoded, MessageLocale, OutputFormat, PdfCompressOptions, PdfCompressOutcome,
     TiffToPdfRequest, compress_pdf_file_with_progress, decode_live_preview_rgba,
@@ -104,6 +104,7 @@ pub struct PdfCompressCommitResult {
     pub source_path: PathBuf,
     pub outcome: Result<Option<PdfCommitOutcome>, String>,
     pub undo_original_bytes: Option<Vec<u8>>,
+    pub closed_pdf_handle: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -135,10 +136,62 @@ struct PdfCommitJob {
     cancel: Arc<AtomicBool>,
 }
 
+fn format_pdf_save_err(locale: MessageLocale, err: impl std::fmt::Display) -> String {
+    let prefix = locale.pick("Не удалось сохранить PDF", "Failed to save PDF");
+    format!("{prefix}: {err}")
+}
+
+type PdfWriteOutcome = (Option<Vec<u8>>, bool);
+
+fn write_pdf_bytes_safely(
+    bytes: &[u8],
+    job: &PdfCommitJob,
+) -> Result<Option<PdfWriteOutcome>, String> {
+    with_file_save_lock(&job.output_path, || {
+        if job.cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let undo_bytes = if job.replace_original {
+            snapshot_original_for_undo(&job.source_path)
+        } else {
+            None
+        };
+        if job.cancel.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if job.replace_original && job.backup_original_to_trash {
+            let parent = job.output_path.parent().unwrap_or_else(|| Path::new(""));
+            let tmp_path = next_temp_path(parent);
+            let fs_tmp = to_fs_path(&tmp_path);
+            if let Err(err) = fs::write(&fs_tmp, bytes) {
+                let _ = fs::remove_file(&fs_tmp);
+                return Err(format_pdf_save_err(job.locale, err));
+            }
+            if job.cancel.load(Ordering::Relaxed) {
+                let _ = fs::remove_file(&fs_tmp);
+                return Ok(None);
+            }
+            let backed_up = match backup_path_to_trash(&job.source_path) {
+                Ok(flag) => flag,
+                Err(err) => {
+                    let _ = fs::remove_file(&fs_tmp);
+                    return Err(err);
+                }
+            };
+            commit_temp_file(&tmp_path, &job.output_path)
+                .map_err(|err| format_pdf_save_err(job.locale, err))?;
+            return Ok(Some((undo_bytes, backed_up)));
+        }
+        save_bytes_atomic(bytes, &job.output_path)
+            .map_err(|err| format_pdf_save_err(job.locale, err))?;
+        Ok(Some((undo_bytes, false)))
+    })
+}
+
 fn execute_pdf_commit(
-    job: PdfCommitJob,
+    mut job: PdfCommitJob,
 ) -> (Result<Option<PdfCommitOutcome>, String>, Option<Vec<u8>>) {
-    let outcome_res = match job.cached {
+    let outcome_res = match job.cached.take() {
         Some(ready) => {
             job.percent.store(90, Ordering::Relaxed);
             Ok(Some(ready))
@@ -190,32 +243,10 @@ fn execute_pdf_commit(
         drop(job.pause_guard);
         return (Ok(None), None);
     }
-    let mut undo_bytes = None;
-    let mut backed_up = false;
-    let write_res = with_file_save_lock(&job.output_path, || {
-        if job.cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        if job.replace_original {
-            undo_bytes = snapshot_original_for_undo(&job.source_path);
-            if job.cancel.load(Ordering::Relaxed) {
-                return Ok(false);
-            }
-            if job.backup_original_to_trash {
-                backed_up = backup_path_to_trash(&job.source_path)?;
-            }
-        }
-        save_bytes_atomic(&bytes, &job.output_path).map_err(|err| {
-            let prefix = job
-                .locale
-                .pick("Не удалось сохранить PDF", "Failed to save PDF");
-            format!("{prefix}: {err}")
-        })?;
-        Ok(true)
-    });
+    let write_res = write_pdf_bytes_safely(&bytes, &job);
     drop(job.pause_guard);
     match write_res {
-        Ok(true) => {
+        Ok(Some((undo_bytes, backed_up))) => {
             job.percent.store(100, Ordering::Relaxed);
             (
                 Ok(Some(PdfCommitOutcome {
@@ -229,7 +260,7 @@ fn execute_pdf_commit(
                 undo_bytes,
             )
         }
-        Ok(false) => (Ok(None), None),
+        Ok(None) => (Ok(None), None),
         Err(err) => (Err(err), None),
     }
 }
@@ -689,6 +720,7 @@ impl KadrjApp {
         let replace_original = panel.session.replace_original() || same_as_source;
         if replace_original {
             self.edit.last_self_saved = Some((source_path.clone(), Instant::now()));
+            self.pdf_cache.close_document();
         }
         let job = PdfCommitJob {
             source_path: source_path.clone(),
@@ -710,6 +742,7 @@ impl KadrjApp {
                     source_path,
                     outcome,
                     undo_original_bytes,
+                    closed_pdf_handle: replace_original,
                 }
             },
             Message::PdfCompressCommitted,
@@ -729,6 +762,9 @@ impl KadrjApp {
         }
         match res.outcome {
             Ok(Some(out)) if out.not_smaller => {
+                if res.closed_pdf_handle && res.generation == self.media_generation {
+                    self.reopen_pdf_handle_silently();
+                }
                 self.show_toast(
                     ToastTone::Info,
                     locale.pick("PDF уже оптимален", "PDF is already optimal"),
@@ -787,8 +823,16 @@ impl KadrjApp {
                 }
                 Task::none()
             }
-            Ok(None) => Task::none(),
+            Ok(None) => {
+                if res.closed_pdf_handle && res.generation == self.media_generation {
+                    self.reopen_pdf_handle_silently();
+                }
+                Task::none()
+            }
             Err(err) => {
+                if res.closed_pdf_handle && res.generation == self.media_generation {
+                    self.reopen_pdf_handle_silently();
+                }
                 self.show_toast(
                     ToastTone::Danger,
                     locale.pick("Ошибка сжатия PDF", "PDF compression failed"),
@@ -823,6 +867,9 @@ impl KadrjApp {
             return Task::none();
         }
         if panel.tiff_preview_in_flight.is_some() {
+            if let Some(prog) = &panel.tiff_preview_progress {
+                prog.cancel();
+            }
             panel.tiff_preview_dirty = true;
             return Task::none();
         }

@@ -59,6 +59,7 @@ impl KadrjApp {
         };
 
         self.close_all_menus_and_popovers();
+        self.pending_delete_confirm = None;
 
         let mut tasks = Vec::new();
         if let Some(file_path) = target_file.clone() {
@@ -688,6 +689,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn request_delete_active_to_trash(&mut self) -> Task<Message> {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
         let Some(path) = self.active_path.as_deref() else {
             return Task::none();
         };
@@ -717,18 +721,32 @@ impl KadrjApp {
     }
 
     pub(crate) fn delete_active_to_trash(&mut self) -> Task<Message> {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
         let Some(path) = self.active_path.clone() else {
             return Task::none();
         };
-        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::DeleteToTrash) {
+        if self.rotate.is_saving()
+            && let Some(task) = self.flush_rotation_before(AfterRotateFlush::DeleteToTrash)
+        {
             return task;
+        }
+        let was_pdf = self.is_pdf_active();
+        if was_pdf {
+            self.pdf_cache.close_document();
         }
         let _pause = self.watcher.as_ref().map(FolderWatcher::pause);
         if let Err(err) = move_to_trash(&path) {
+            if was_pdf {
+                self.reopen_pdf_handle_silently();
+            }
             self.show_toast(ToastTone::Danger, err.to_string(), None);
             return Task::none();
         }
+        self.rotate.reset();
         self.file_states.remove(&path);
+        self.file_thumbs.remove(&path);
         self.compress.clear_disk_undo_for_path(&path);
         self.preloader.invalidate_path(&path);
         let _ = self.catalog.remove_current();
@@ -747,9 +765,13 @@ impl KadrjApp {
         self.tiff.cache.close_document();
         self.tiff.pending_state = None;
         self.frame_state = FrameTransitionState::default();
+        self.pdf_cache.close_document();
         self.clear_pdf_buffers();
         self.pdf_zoom_debounce = None;
         self.svg_state.clear();
+        self.maybe_restore_sidebar_after_edit();
+        self.apply_filmstrip_auto_visibility(false);
+        self.update_taskbar_position();
         Task::none()
     }
 

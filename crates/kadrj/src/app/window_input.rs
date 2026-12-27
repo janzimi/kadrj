@@ -539,7 +539,7 @@ impl KadrjApp {
             }
             keyboard::key::Physical::Code(
                 keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
-            ) => self.confirm_boundary_nav(),
+            ) if self.held_modifiers == Modifiers::NONE => self.confirm_boundary_nav(),
             _ => Task::none(),
         }
     }
@@ -552,7 +552,7 @@ impl KadrjApp {
             }
             keyboard::key::Physical::Code(
                 keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
-            ) => self.confirm_delete_to_trash(),
+            ) if self.held_modifiers == Modifiers::NONE => self.confirm_delete_to_trash(),
             _ => Task::none(),
         }
     }
@@ -568,7 +568,7 @@ impl KadrjApp {
             }
             keyboard::key::Physical::Code(
                 keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
-            ) => self.confirm_unsaved_save(),
+            ) if self.held_modifiers == Modifiers::NONE => self.confirm_unsaved_save(),
             _ => Task::none(),
         }
     }
