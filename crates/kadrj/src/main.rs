@@ -15,6 +15,8 @@ mod pdf_compress_flow;
 mod pdf_compress_panel;
 mod pdf_export_flow;
 mod pdf_export_panel;
+mod progress;
+mod rotate_flow;
 mod settings_sections;
 mod settings_view;
 mod sidebars;

@@ -7,6 +7,7 @@ pub mod horizon_session;
 pub mod pdf_compress_session;
 pub mod pdf_export_session;
 pub mod resize_session;
+pub mod rotate_queue;
 pub mod save;
 
 use kadrj_resizer::crop::CropRect;
@@ -39,10 +40,15 @@ pub use pdf_export_session::{
 pub use resize_session::{
     MAX_RESIZE_DIM, ResizePreset, ResizePresetAxis, ResizeSession, ResizeUnits,
 };
+pub use rotate_queue::{
+    ROTATE_DEBOUNCE, RotateCompleteOutcome, RotateFailOutcome, RotatePhase, RotateQueue,
+    RotateSaveJob, edit_op_from_quarter_turns, quarter_turns_from_op,
+};
 pub use save::{
-    DEFAULT_EDIT_JPEG_QUALITY, SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome,
-    SavePolicy, overwrite_policy, save_edited_image, save_rgba_frame, suggest_save_as_filename,
-    with_file_save_lock,
+    DEFAULT_EDIT_JPEG_QUALITY, OverwriteOp, SaveAsReason, SaveError, SaveFormat, SaveImageOptions,
+    SaveOutcome, SavePolicy, overwrite_policy, overwrite_policy_for, save_edited_image,
+    save_edited_image_with_progress, save_rgba_frame, save_rgba_frame_with_progress,
+    suggest_save_as_filename, with_file_save_lock,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

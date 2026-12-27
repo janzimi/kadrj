@@ -11,12 +11,12 @@ mod window_input;
 
 pub use self::types::{AppBoot, FilmstripTab, Message, PopoverKind};
 pub(crate) use self::types::{
-    GPU_SYNC_UPLOAD_LIMIT, PDF_RESERVED, PendingBoundaryNav, PendingImageZoom,
+    GPU_SYNC_UPLOAD_LIMIT, PDF_RESERVED, PendingBoundaryNav, PendingDeleteConfirm, PendingImageZoom,
 };
 
 use self::types::{
-    ActiveToast, AnimPlaybackState, BgScanResult, FloatingDragState, FrameTransitionState,
-    FullscreenReturnState, HoverMenusState, SvgRenderState, TiffRuntime,
+    ActiveToast, AnimPlaybackState, BgChannels, DeferredTimers, FeedbackState, FloatingDragState,
+    FrameTransitionState, FullscreenReturnState, HoverMenusState, SvgRenderState, TiffRuntime,
 };
 use self::window_input::{
     listen_events_dragging, listen_events_idle, listen_events_menu_open, sync_linux_maximized_task,
@@ -32,10 +32,10 @@ use iced::widget::image::{Allocation, Handle as ImageHandle};
 use iced::{Point, Size, Subscription, Task, Theme, time, window};
 use kadrj_pdf::{PdfDocumentInfo, PdfDocumentLayout, PdfPageCache, PdfRegionKey, PdfRenderKey};
 use kadrj_platform::{
-    BottomBarStyle, ConfigStore, DarkVariant, DisplayBackend, EditPanelPosition, FileManagerSort,
-    FileStateStore, FileViewState, KadrjConfig, LanguageMode, StartupConfigLoader, SystemPrefs,
-    SystemTheme, TaskbarProgress, Win32Chrome, always_on_top_supported, copy_text,
-    detect_display_backend, detect_preloader_budget_bytes, detect_system_prefs, open_local_path,
+    BottomBarStyle, ConfigStore, DarkVariant, DisplayBackend, EditPanelPosition, FileStateStore,
+    FileViewState, KadrjConfig, LanguageMode, SystemPrefs, SystemTheme, TaskbarProgress,
+    Win32Chrome, always_on_top_supported, copy_text, detect_display_backend,
+    detect_preloader_budget_bytes, detect_system_prefs, open_local_path,
 };
 use kadrj_ui::{DEFAULT_ACCENT, ThemePalette, ThemeVariant, ToastTone, UiTheme, UiTokens};
 use kadrj_viewer::{
@@ -47,6 +47,7 @@ use rust_i18n::t;
 
 use crate::compress_flow::CompressState;
 use crate::edit_flow::EditState;
+use crate::rotate_flow::RotateState;
 use crate::settings_view::SettingsTab;
 use crate::thumb_worker::FileThumbWorker;
 use crate::viewer_canvas::EdgeHoverZone;
@@ -62,7 +63,7 @@ const TOAST_VISIBLE_SECS: u64 = 3;
 pub struct KadrjApp {
     pub(crate) window_id: Option<window::Id>,
     pub(crate) backend: DisplayBackend,
-    pub(crate) pending_loader: Option<StartupConfigLoader>,
+    bg_channels: BgChannels,
     pub(crate) store: Option<ConfigStore>,
     pub(crate) user_modified: bool,
     pub(crate) config: KadrjConfig,
@@ -71,14 +72,11 @@ pub struct KadrjApp {
     pub(crate) keymap: Keymap,
     pub(crate) taskbar: TaskbarProgress,
     pub(crate) file_states: FileStateStore,
-    pending_states_rx: Option<mpsc::Receiver<FileStateStore>>,
-    pub(crate) file_states_save_due: Option<Instant>,
+    timers: DeferredTimers,
     pub(crate) pending_file_state: Option<FileViewState>,
     pub(crate) tiff: TiffRuntime,
 
     pub(crate) catalog: FolderCatalog,
-    catalog_rx: Option<mpsc::Receiver<BgScanResult>>,
-    pub(crate) fm_sort_rx: Option<mpsc::Receiver<Option<FileManagerSort>>>,
     pub(crate) watcher: Option<FolderWatcher>,
     pub(crate) preloader: Preloader<DecodedMedia>,
     pub(crate) pdf_cache: PdfPageCache,
@@ -94,6 +92,7 @@ pub struct KadrjApp {
     pub(crate) active_rgba: Option<RgbaFrame>,
     pub(crate) frame_state: FrameTransitionState,
     pub(crate) edit: EditState,
+    pub(crate) rotate: RotateState,
     pub(crate) compress: CompressState,
     pub(crate) active_properties: Option<MediaProperties>,
     pub(crate) media_generation: u64,
@@ -139,7 +138,6 @@ pub struct KadrjApp {
     pub(crate) pending_pdf_scroll_restore: Option<(f32, f32)>,
     pub(crate) pending_autofit_dims: Option<(u32, u32)>,
     pub(crate) skip_next_shrink_reset: bool,
-    window_placement_save_due: Option<Instant>,
     pub(crate) last_pointer_move: Instant,
     pub(crate) drop_hovered: bool,
 
@@ -155,7 +153,6 @@ pub struct KadrjApp {
     pub(crate) floating_drag: Option<FloatingDragState>,
     pub(crate) floating_bar_hovered: bool,
     pub(crate) floating_bar_visible: bool,
-    floating_bar_hide_due: Option<Instant>,
     pub(crate) settings_open: bool,
     pub(crate) settings_tab: SettingsTab,
     pub(crate) settings_search: String,
@@ -168,6 +165,7 @@ pub struct KadrjApp {
     pub(crate) settings_accent_picker_open: bool,
     pub(crate) settings_reset_confirm: bool,
     pub(crate) pending_boundary_nav: Option<PendingBoundaryNav>,
+    pub(crate) pending_delete_confirm: Option<PendingDeleteConfirm>,
     pub(crate) filmstrip_visible: bool,
     pub(crate) filmstrip_auto_opened_by_edit: bool,
     pub(crate) filmstrip_tab: FilmstripTab,
@@ -182,8 +180,7 @@ pub struct KadrjApp {
 
     pub(crate) held_modifiers: kadrj_viewer::Modifiers,
     pub(crate) space_held: bool,
-    pub(crate) osd_message: Option<(String, Instant)>,
-    toast: Option<ActiveToast>,
+    pub(crate) feedback: FeedbackState,
 }
 
 pub fn apply_locale(mode: LanguageMode) {
@@ -193,9 +190,8 @@ pub fn apply_locale(mode: LanguageMode) {
 struct BootInit {
     config: KadrjConfig,
     store: Option<ConfigStore>,
-    pending_loader: Option<StartupConfigLoader>,
+    bg_channels: BgChannels,
     file_states: FileStateStore,
-    pending_states_rx: Option<mpsc::Receiver<FileStateStore>>,
     initial_size: Size,
     viewport_size: ViewportSize,
     initial_maximized: bool,
@@ -263,12 +259,12 @@ impl KadrjApp {
             f64::from(boot.initial_size.width),
             f64::from(boot.initial_size.height),
         );
+        let bg_channels = BgChannels::new(boot.pending_loader, pending_states_rx);
         let app = Self::from_boot(BootInit {
             config: boot.config,
             store: boot.store,
-            pending_loader: boot.pending_loader,
+            bg_channels,
             file_states,
-            pending_states_rx,
             initial_size: boot.initial_size,
             viewport_size,
             initial_maximized: boot.initial_maximized,
@@ -303,7 +299,7 @@ impl KadrjApp {
         Self {
             window_id: None,
             backend: init.backend,
-            pending_loader: init.pending_loader,
+            bg_channels: init.bg_channels,
             store: init.store,
             user_modified: false,
             config: init.config,
@@ -312,13 +308,10 @@ impl KadrjApp {
             keymap: init.keymap,
             taskbar: init.taskbar,
             file_states: init.file_states,
-            pending_states_rx: init.pending_states_rx,
-            file_states_save_due: None,
+            timers: DeferredTimers::with_floating_hide(init.floating_bar_hide_due),
             pending_file_state: None,
             tiff: init.tiff,
             catalog: FolderCatalog::default(),
-            catalog_rx: None,
-            fm_sort_rx: None,
             watcher: None,
             preloader: init.preloader,
             pdf_cache: init.pdf_cache,
@@ -333,6 +326,7 @@ impl KadrjApp {
             active_rgba: None,
             frame_state: FrameTransitionState::default(),
             edit: EditState::default(),
+            rotate: RotateState::default(),
             compress: CompressState::default(),
             active_properties: None,
             media_generation: 0,
@@ -375,7 +369,6 @@ impl KadrjApp {
             pending_pdf_scroll_restore: None,
             pending_autofit_dims: None,
             skip_next_shrink_reset: false,
-            window_placement_save_due: None,
             last_pointer_move: init.now,
             drop_hovered: false,
             slideshow_playing: false,
@@ -389,7 +382,6 @@ impl KadrjApp {
             floating_drag: None,
             floating_bar_hovered: false,
             floating_bar_visible: true,
-            floating_bar_hide_due: init.floating_bar_hide_due,
             settings_open: false,
             settings_tab: SettingsTab::General,
             settings_search: String::new(),
@@ -402,6 +394,7 @@ impl KadrjApp {
             settings_accent_picker_open: false,
             settings_reset_confirm: false,
             pending_boundary_nav: None,
+            pending_delete_confirm: None,
             filmstrip_visible: init.initial_filmstrip,
             filmstrip_auto_opened_by_edit: false,
             filmstrip_tab: FilmstripTab::Files,
@@ -415,8 +408,7 @@ impl KadrjApp {
             edge_nav_btn_hover: EdgeHoverZone::None,
             held_modifiers: kadrj_viewer::Modifiers::NONE,
             space_held: false,
-            osd_message: None,
-            toast: None,
+            feedback: FeedbackState::default(),
         }
     }
 
@@ -490,29 +482,26 @@ impl KadrjApp {
         let has_fast_work = self.is_loading
             || self.filmstrip_scroll_pending
             || self.is_apply_blink_active()
-            || self.pending_loader.is_some()
-            || self.pending_states_rx.is_some()
-            || self.catalog_rx.is_some()
-            || self.fm_sort_rx.is_some()
+            || self.bg_channels.has_pending()
             || self.pdf_zoom_debounce.is_some()
             || self.pdf_region_debounce.is_some()
             || self.svg_state.debounce.is_some()
-            || self.osd_message.is_some()
-            || self.toast.is_some()
+            || self.feedback.osd_message.is_some()
+            || self.feedback.toast.is_some()
             || (self.fullscreen && self.fullscreen_bar_visible)
             || self.hover_menus.has_pending_timer()
             || self.pdf_cache.has_pending_work()
             || self.tiff.cache.has_pending_work()
             || self.file_thumb_worker.has_pending_work()
-            || self.compress.has_pending_work();
+            || self.compress.has_pending_work()
+            || self.is_saving()
+            || self.rotate.has_pending_work()
+            || self.feedback.progress_tracker.needs_poll()
+            || self.active_progress_source().is_some();
         if has_fast_work {
             return Some(ACTIVE_POLL_MS);
         }
-        (self.watcher.is_some()
-            || self.file_states_save_due.is_some()
-            || self.window_placement_save_due.is_some()
-            || self.floating_bar_hide_due.is_some())
-        .then_some(IDLE_WATCHER_POLL_MS)
+        (self.watcher.is_some() || self.timers.has_pending()).then_some(IDLE_WATCHER_POLL_MS)
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -534,7 +523,7 @@ impl KadrjApp {
     pub(crate) fn persist(&mut self) {
         self.user_modified = true;
         if self.store.is_none() {
-            if let Some(mut loader) = self.pending_loader.take() {
+            if let Some(mut loader) = self.bg_channels.pending_loader.take() {
                 let _ = loader.wait_blocking();
             }
             self.store = Some(ConfigStore::open(self.config.clone()));
@@ -670,7 +659,7 @@ impl KadrjApp {
         title: impl Into<String>,
         body: Option<String>,
     ) {
-        self.toast = Some(ActiveToast {
+        self.feedback.toast = Some(ActiveToast {
             tone,
             title: title.into(),
             body,
@@ -679,17 +668,17 @@ impl KadrjApp {
     }
 
     pub(crate) fn show_osd(&mut self, text_msg: impl Into<String>) {
-        self.osd_message = Some((text_msg.into(), Instant::now()));
+        self.feedback.osd_message = Some((text_msg.into(), Instant::now()));
     }
 
     fn sync_pending_loader(&mut self) {
-        let Some(loader) = self.pending_loader.as_mut() else {
+        let Some(loader) = self.bg_channels.pending_loader.as_mut() else {
             return;
         };
         let Some(disk_config) = loader.try_poll().map(|report| report.config.clone()) else {
             return;
         };
-        self.pending_loader = None;
+        self.bg_channels.pending_loader = None;
         if self.user_modified {
             let store = ConfigStore::open(self.config.clone());
             let _ = store.schedule_save(self.config.clone());
@@ -758,10 +747,10 @@ impl KadrjApp {
             self.fullscreen_bar_visible = false;
         }
 
-        if let Some((_, at)) = &self.osd_message
+        if let Some((_, at)) = &self.feedback.osd_message
             && now.duration_since(*at) >= Duration::from_millis(OSD_VISIBLE_MS)
         {
-            self.osd_message = None;
+            self.feedback.osd_message = None;
         }
         if let Some(due) = self.pdf_zoom_debounce
             && now >= due
@@ -787,27 +776,31 @@ impl KadrjApp {
         if let Some(task) = self.poll_compress_debounce(now) {
             tasks.push(task);
         }
+        if let Some(task) = self.poll_rotate_debounce(now) {
+            tasks.push(task);
+        }
+        self.sync_progress_overlay(now);
         if self.filmstrip_scroll_pending {
             self.filmstrip_scroll_pending = false;
             tasks.push(self.ensure_filmstrip_item_visible(true));
         }
-        if let Some(due) = self.file_states_save_due
+        if let Some(due) = self.timers.file_states_save
             && now >= due
         {
-            self.file_states_save_due = None;
+            self.timers.file_states_save = None;
             self.file_states.save_if_dirty_async();
         }
-        if let Some(due) = self.window_placement_save_due
+        if let Some(due) = self.timers.window_placement_save
             && now >= due
         {
-            self.window_placement_save_due = None;
+            self.timers.window_placement_save = None;
             self.record_window_placement();
             tasks.push(sync_linux_maximized_task(self.window_id));
         }
-        if let Some(due) = self.floating_bar_hide_due
+        if let Some(due) = self.timers.floating_bar_hide
             && now >= due
         {
-            self.floating_bar_hide_due = None;
+            self.timers.floating_bar_hide = None;
             if self.config.ui_layout.floating_toolbar_autohide_secs > 0
                 && !self.floating_bar_hovered
                 && self.floating_drag.is_none()
@@ -818,23 +811,23 @@ impl KadrjApp {
 
         self.advance_hover_menu_timers(now);
 
-        if let Some(toast) = &self.toast
+        if let Some(toast) = &self.feedback.toast
             && now.duration_since(toast.created_at) >= Duration::from_secs(TOAST_VISIBLE_SECS)
         {
-            self.toast = None;
+            self.feedback.toast = None;
         }
     }
 
     fn poll_workers(&mut self, now: Instant) -> Task<Message> {
         self.sync_pending_loader();
-        if let Some(rx) = &self.pending_states_rx {
+        if let Some(rx) = &self.bg_channels.pending_states_rx {
             match rx.try_recv() {
                 Ok(loaded) => {
                     self.file_states.merge_loaded(loaded);
-                    self.pending_states_rx = None;
+                    self.bg_channels.pending_states_rx = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.pending_states_rx = None;
+                    self.bg_channels.pending_states_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -893,6 +886,10 @@ impl KadrjApp {
                     .map_or_else(Task::none, window::toggle_maximize)
             }
             Message::WindowClose => self.request_close_window(),
+            Message::CancelActiveProgress => {
+                self.cancel_active_progress();
+                Task::none()
+            }
             Message::UnsavedEditsSave => self.confirm_unsaved_save(),
             Message::UnsavedEditsDiscard => self.confirm_unsaved_discard(),
             Message::UnsavedEditsCancel => {
@@ -928,6 +925,17 @@ impl KadrjApp {
             Message::ConfirmBoundaryNav => self.confirm_boundary_nav(),
             Message::CancelBoundaryNav => {
                 self.pending_boundary_nav = None;
+                Task::none()
+            }
+            Message::ToggleDeleteDontAskAgain => {
+                if let Some(pending) = self.pending_delete_confirm.as_mut() {
+                    pending.dont_ask_again = !pending.dont_ask_again;
+                }
+                Task::none()
+            }
+            Message::ConfirmDeleteToTrash => self.confirm_delete_to_trash(),
+            Message::CancelDeleteToTrash => {
+                self.pending_delete_confirm = None;
                 Task::none()
             }
             Message::FilmstripScrolled(viewport) => {

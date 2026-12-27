@@ -24,9 +24,11 @@ use kadrj_viewer::{
 use rust_i18n::t;
 
 use crate::edit_flow::{PendingUnsavedAction, filter_edit_mode_for_file_switch};
+use crate::rotate_flow::AfterRotateFlush;
 
 use super::types::{
-    BgScanResult, FilmstripTab, FrameTransitionState, PendingImageCommit, StaleVisual, SvgOverlay,
+    BgScanResult, FilmstripTab, FrameTransitionState, PendingDeleteConfirm, PendingImageCommit,
+    StaleVisual, SvgOverlay,
 };
 use super::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PendingImageZoom};
 
@@ -36,6 +38,12 @@ const SVG_OVERSCAN_PX: f32 = 96.0;
 
 impl KadrjApp {
     pub(crate) fn open_target_path(&mut self, path: PathBuf, rescan_folder: bool) -> Task<Message> {
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::OpenTarget {
+            path: path.clone(),
+            rescan_folder,
+        }) {
+            return task;
+        }
         if self.has_uncommitted_changes() {
             self.edit.pending_unsaved = Some(PendingUnsavedAction::OpenTarget {
                 path,
@@ -71,13 +79,13 @@ impl KadrjApp {
             descending: self.config.viewer.fallback_sort_descending,
         };
         if self.config.viewer.follow_file_manager_sort {
-            self.fm_sort_rx = Some(query_folder_sort_async(dir.clone()));
+            self.bg_channels.fm_sort_rx = Some(query_folder_sort_async(dir.clone()));
         } else {
-            self.fm_sort_rx = None;
+            self.bg_channels.fm_sort_rx = None;
         }
 
         let (tx, rx) = mpsc::channel();
-        self.catalog_rx = Some(rx);
+        self.bg_channels.catalog_rx = Some(rx);
         let _ = thread::Builder::new()
             .name("kadrj-folder-scan".to_string())
             .spawn(move || {
@@ -133,6 +141,7 @@ impl KadrjApp {
         let preserve_edit_mode =
             filter_edit_mode_for_file_switch(self.take_edit_mode_for_file_switch(), is_pdf_target);
         self.pending_boundary_nav = None;
+        self.pending_delete_confirm = None;
         self.tiff.cache.close_document();
         self.tiff.pending_state = None;
         let saved_state = self
@@ -513,10 +522,10 @@ impl KadrjApp {
     }
 
     pub(super) fn poll_catalog_and_watcher(&mut self, tasks: &mut Vec<Task<Message>>) {
-        if let Some(rx) = &self.catalog_rx
+        if let Some(rx) = &self.bg_channels.catalog_rx
             && let Ok(scan) = rx.try_recv()
         {
-            self.catalog_rx = None;
+            self.bg_channels.catalog_rx = None;
             let same_folder =
                 self.catalog.dir().is_some() && self.catalog.dir() == scan.catalog.dir();
             self.catalog = scan.catalog;
@@ -537,10 +546,10 @@ impl KadrjApp {
             }
         }
 
-        if let Some(rx) = &self.fm_sort_rx
+        if let Some(rx) = &self.bg_channels.fm_sort_rx
             && let Ok(sort_opt) = rx.try_recv()
         {
-            self.fm_sort_rx = None;
+            self.bg_channels.fm_sort_rx = None;
             if let Some(fm_sort) = sort_opt {
                 self.catalog.apply_sort(fm_sort.into());
                 self.refocus_preloader();
@@ -563,6 +572,7 @@ impl KadrjApp {
                         let active_busy = self.active_path.as_deref()
                             == Some(modified_path.as_path())
                             && (self.is_saving()
+                                || !self.rotate.is_idle()
                                 || self.has_unsaved_edits()
                                 || self.is_editing_tool_active()
                                 || self.is_compress_panel_open());
@@ -641,6 +651,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn paste_clipboard_image(&mut self) -> Task<Message> {
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::PasteClipboard) {
+            return task;
+        }
         if self.has_uncommitted_changes() {
             self.edit.pending_unsaved = Some(PendingUnsavedAction::PasteClipboard);
             return Task::none();
@@ -660,6 +673,7 @@ impl KadrjApp {
         self.active_path = None;
         self.svg_state.clear();
         self.reset_edit_state();
+        self.pending_delete_confirm = None;
         self.maybe_restore_sidebar_after_edit();
         self.apply_filmstrip_auto_visibility(false);
         self.active_media = Some(Arc::new(DecodedMedia::Static(frame.clone())));
@@ -673,10 +687,42 @@ impl KadrjApp {
         )
     }
 
-    pub(super) fn delete_active_to_trash(&mut self) -> Task<Message> {
+    pub(crate) fn request_delete_active_to_trash(&mut self) -> Task<Message> {
+        let Some(path) = self.active_path.as_deref() else {
+            return Task::none();
+        };
+        if !self.config.viewer.confirm_delete_to_trash {
+            return self.delete_active_to_trash();
+        }
+        let file_name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        self.pending_delete_confirm = Some(PendingDeleteConfirm {
+            file_name,
+            page_count: self.total_pages(),
+            dont_ask_again: false,
+        });
+        Task::none()
+    }
+
+    pub(crate) fn confirm_delete_to_trash(&mut self) -> Task<Message> {
+        let Some(pending) = self.pending_delete_confirm.take() else {
+            return Task::none();
+        };
+        if pending.dont_ask_again && self.config.viewer.confirm_delete_to_trash {
+            self.config.viewer.confirm_delete_to_trash = false;
+            self.persist();
+        }
+        self.delete_active_to_trash()
+    }
+
+    pub(crate) fn delete_active_to_trash(&mut self) -> Task<Message> {
         let Some(path) = self.active_path.clone() else {
             return Task::none();
         };
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::DeleteToTrash) {
+            return task;
+        }
         let _pause = self.watcher.as_ref().map(FolderWatcher::pause);
         if let Err(err) = move_to_trash(&path) {
             self.show_toast(ToastTone::Danger, err.to_string(), None);
@@ -848,6 +894,7 @@ impl KadrjApp {
             }
             Message::SaveAsDialogPicked(path) => self.handle_save_as_picked(path),
             Message::EditSaveCompleted(result) => self.handle_save_completed(result),
+            Message::RotateSaveCompleted(result) => self.handle_rotate_save_completed(result),
             _ => Task::none(),
         }
     }

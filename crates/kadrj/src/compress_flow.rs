@@ -28,8 +28,10 @@ use rust_i18n::t;
 
 use crate::app::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PendingImageZoom};
 use crate::edit_flow::{ActiveEditModeKind, PendingUnsavedAction, sanitize_numeric_input};
-use crate::pdf_compress_flow::{ActiveProgress, PdfCompressPanelState};
+use crate::pdf_compress_flow::PdfCompressPanelState;
 use crate::pdf_export_flow::PdfExportPanelState;
+use crate::progress::ActiveProgress;
+use crate::rotate_flow::AfterRotateFlush;
 
 const ESTIMATE_DEBOUNCE_FAST_MS: u64 = 90;
 const ESTIMATE_DEBOUNCE_AVIF_MS: u64 = 280;
@@ -644,7 +646,7 @@ impl KadrjApp {
         (tiff_session, tiff_dpi_text)
     }
 
-    fn open_compress_panel_internal(
+    pub(crate) fn open_compress_panel_internal(
         &mut self,
         from_edit_flow: bool,
         reopen: Option<CompressReopenSpec>,
@@ -653,8 +655,14 @@ impl KadrjApp {
         if self.is_pdf_active() {
             return self.open_pdf_compress_panel();
         }
-        if self.is_saving() || self.compress.is_busy() {
+        if self.is_non_rotate_save_busy() {
             return Task::none();
+        }
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::OpenCompress {
+            from_edit_flow,
+            reopen,
+        }) {
+            return task;
         }
         let apply_task = if from_edit_flow && self.has_pending_tool_changes() {
             self.commit_active_edit_tool_without_reopen()

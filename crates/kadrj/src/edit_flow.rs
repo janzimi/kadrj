@@ -2,6 +2,8 @@
 //! rotations when clean, atomic `Ctrl+S` / `Ctrl+Shift+S`, and watcher echo guard.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use iced::widget::image::Handle as ImageHandle;
@@ -10,9 +12,9 @@ use kadrj_platform::normalize_file_state_key;
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CropHandle, CropPreset, CropSession, CropUnits, DecodedMedia, EditHistory, EditOp,
-    FolderWatcher, HorizonSession, ReservedSpace, RgbaFrame, SaveAsReason, SaveError, SaveFormat,
-    SaveImageOptions, SaveOutcome, SavePolicy, TargetPage, apply_edit_ops_rgba, overwrite_policy,
-    read_properties, save_rgba_frame, suggest_save_as_filename,
+    FolderWatcher, HorizonSession, OverwriteOp, ReservedSpace, RgbaFrame, SaveAsReason, SaveError,
+    SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, TargetPage, apply_edit_ops_rgba,
+    overwrite_policy_for, read_properties, save_rgba_frame_with_progress, suggest_save_as_filename,
 };
 use rust_i18n::t;
 
@@ -21,6 +23,8 @@ use crate::compress_flow::{
     CompressPanelState, CompressReopenSpec, DiskReplaceUndo, snapshot_original_for_undo,
 };
 use crate::edit_canvas::EditOverlay;
+use crate::progress::{ActiveProgress, ProgressKind};
+use crate::rotate_flow::{AfterRotateFlush, write_restored_bytes_with_progress};
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
 
 const SELF_SAVE_WATCHER_GRACE: Duration = Duration::from_secs(2);
@@ -140,12 +144,14 @@ struct SaveTaskMode {
     in_place: bool,
     auto_persist: bool,
     record_disk_undo: bool,
+    backup_to_trash: bool,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct EditState {
     pub(crate) history: EditHistory,
     active_save: Option<ActiveSave>,
+    pub(crate) save_progress: Option<ActiveProgress>,
     next_save_id: u64,
     save_dialog_generation: Option<u64>,
     pub(crate) last_self_saved: Option<(PathBuf, Instant)>,
@@ -188,7 +194,7 @@ const fn should_mark_saved_after_save(
     in_place || !can_overwrite_in_place || has_after_save_action
 }
 
-fn edit_op_osd(op: EditOp) -> String {
+pub(crate) fn edit_op_osd(op: EditOp) -> String {
     match op {
         EditOp::RotateCw => "+90°".to_string(),
         EditOp::RotateCcw => "−90°".to_string(),
@@ -317,7 +323,9 @@ impl KadrjApp {
         target_is_pdf: bool,
     ) {
         self.edit.history.clear();
+        self.rotate.reset();
         self.edit.active_save = None;
+        self.edit.save_progress = None;
         self.edit.save_dialog_generation = None;
         self.edit.pending_unsaved = None;
         self.edit.after_save_action = None;
@@ -346,13 +354,17 @@ impl KadrjApp {
     }
 
     pub(crate) fn is_saving(&self) -> bool {
-        self.edit.active_save.is_some()
+        self.edit.active_save.is_some() || self.rotate.is_saving()
     }
 
-    fn is_save_busy(&self) -> bool {
+    pub(crate) fn is_non_rotate_save_busy(&self) -> bool {
         self.edit.active_save.is_some()
             || self.edit.save_dialog_generation.is_some()
             || self.compress.is_busy()
+    }
+
+    fn is_save_busy(&self) -> bool {
+        self.is_non_rotate_save_busy() || self.rotate.is_saving()
     }
 
     pub(crate) fn is_editing_tool_active(&self) -> bool {
@@ -361,14 +373,15 @@ impl KadrjApp {
 
     pub(crate) fn can_undo_active(&self) -> bool {
         !self.is_save_busy()
-            && (self.has_pending_tool_changes()
+            && (self.rotate.is_pending()
+                || self.has_pending_tool_changes()
                 || self.has_pending_compress_changes()
                 || self.edit.history.can_undo()
                 || self.compress.has_disk_undo_for(self.active_path.as_deref()))
     }
 
     pub(crate) fn can_redo_active(&self) -> bool {
-        !self.is_save_busy() && self.edit.history.can_redo()
+        !self.is_save_busy() && self.rotate.is_idle() && self.edit.history.can_redo()
     }
 
     pub(crate) fn is_apply_blink_active(&self) -> bool {
@@ -519,8 +532,11 @@ impl KadrjApp {
     }
 
     pub(crate) fn open_crop_horizon_tool(&mut self) -> Task<Message> {
-        if self.is_pdf_active() {
+        if self.is_pdf_active() || self.is_non_rotate_save_busy() {
             return Task::none();
+        }
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::OpenCropHorizon) {
+            return task;
         }
         self.compress.close_panel();
         if self.edit.active_tool.is_some() {
@@ -958,7 +974,7 @@ impl KadrjApp {
     }
 
     pub(crate) fn is_image_unedited(&self) -> bool {
-        self.edit.history.cursor() == 0 && !self.is_horizon_preview_dirty()
+        self.edit.history.cursor() == 0 && !self.is_horizon_preview_dirty() && self.rotate.is_idle()
     }
 
     pub(crate) fn has_unsaved_edits(&self) -> bool {
@@ -977,6 +993,7 @@ impl KadrjApp {
 
     pub(crate) fn is_recent_in_place_save(&self) -> bool {
         self.edit.active_save.is_some_and(|active| active.in_place)
+            || self.rotate.is_saving()
             || self
                 .edit
                 .last_self_saved
@@ -984,7 +1001,7 @@ impl KadrjApp {
                 .is_some_and(|(_, at)| at.elapsed() < SELF_SAVE_WATCHER_GRACE)
     }
 
-    fn current_base_rgba(&self) -> Option<RgbaFrame> {
+    pub(crate) fn current_base_rgba(&self) -> Option<RgbaFrame> {
         self.frame_state
             .pending_source()
             .cloned()
@@ -1007,13 +1024,22 @@ impl KadrjApp {
         self.current_displayed_rgba()
     }
 
-    fn active_overwrite_policy(&self) -> Option<SavePolicy> {
+    pub(crate) fn active_overwrite_policy_for(&self, op: OverwriteOp) -> Option<SavePolicy> {
         let path = self.active_path.as_deref()?;
         let is_animated = self
             .active_media
             .as_deref()
             .is_some_and(|media| matches!(media, DecodedMedia::Animated(_)));
-        Some(overwrite_policy(path, is_animated, self.total_pages()))
+        Some(overwrite_policy_for(
+            path,
+            is_animated,
+            self.total_pages(),
+            op,
+        ))
+    }
+
+    fn active_overwrite_policy(&self) -> Option<SavePolicy> {
+        self.active_overwrite_policy_for(OverwriteOp::PixelEdit)
     }
 
     pub(crate) fn can_overwrite_in_place(&self) -> bool {
@@ -1023,7 +1049,7 @@ impl KadrjApp {
         )
     }
 
-    fn render_history_and_commit(&mut self) -> Option<(RgbaFrame, Task<Message>)> {
+    pub(crate) fn render_history_and_commit(&mut self) -> Option<(RgbaFrame, Task<Message>)> {
         self.render_history_and_commit_with_zoom(PendingImageZoom::KeepIfSameDims)
     }
 
@@ -1050,13 +1076,15 @@ impl KadrjApp {
         frame: RgbaFrame,
         target: PathBuf,
         mode: SaveTaskMode,
+        restore_bytes: Option<Vec<u8>>,
     ) -> Task<Message> {
         let generation = self.media_generation;
         let saved_revision = self.edit.history.revision();
         self.edit.next_save_id = self.edit.next_save_id.saturating_add(1);
         let save_id = self.edit.next_save_id;
         let options = SaveImageOptions {
-            backup_original_to_trash: self.config.viewer.backup_original_to_trash,
+            backup_original_to_trash: mode.backup_to_trash
+                && self.config.viewer.backup_original_to_trash,
             quality_override: None,
         };
         let pause_guard = mode
@@ -1066,18 +1094,35 @@ impl KadrjApp {
         if mode.in_place {
             self.edit.last_self_saved = Some((target.clone(), Instant::now()));
         }
+        let progress = ActiveProgress::start(ProgressKind::Saving);
+        let percent = Arc::clone(&progress.percent);
+        let cancel = Arc::clone(&progress.cancel_flag);
         self.edit.active_save = Some(ActiveSave {
             id: save_id,
             in_place: mode.in_place,
         });
+        self.edit.save_progress = Some(progress);
         Task::perform(
             async move {
-                let undo_original_bytes = if mode.in_place && mode.record_disk_undo {
-                    snapshot_original_for_undo(&target)
+                let (undo_original_bytes, outcome) = if cancel.load(Ordering::Relaxed) {
+                    (None, Err(SaveError::Cancelled))
+                } else if let Some(bytes) = restore_bytes {
+                    let res = write_restored_bytes_with_progress(&bytes, &target, &cancel, |pct| {
+                        percent.store(pct, Ordering::Relaxed);
+                    });
+                    (None, res)
                 } else {
-                    None
+                    let undo = if mode.in_place && mode.record_disk_undo {
+                        snapshot_original_for_undo(&target)
+                    } else {
+                        None
+                    };
+                    let res =
+                        save_rgba_frame_with_progress(&frame, &target, options, &cancel, |pct| {
+                            percent.store(pct, Ordering::Relaxed);
+                        });
+                    (undo, res)
                 };
-                let outcome = save_rgba_frame(&frame, &target, options);
                 let thumb = outcome
                     .is_ok()
                     .then(|| downscale_rgba(&frame, MAX_FILE_THUMB_SIDE));
@@ -1102,41 +1147,35 @@ impl KadrjApp {
             self.show_toast(
                 ToastTone::Info,
                 t!("msg.future_feature"),
-                Some("v0.6".to_string()),
+                Some("v0.4.0".to_string()),
             );
             return Task::none();
         }
-        if self.is_save_busy() || self.current_base_rgba().is_none() {
+        if op.is_quarter_rotation() {
+            return self.handle_quarter_rotation(op);
+        }
+        if self.is_non_rotate_save_busy() || self.current_base_rgba().is_none() {
             return Task::none();
+        }
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::ApplyEditOp(op)) {
+            return task;
         }
         self.edit.active_tool = None;
         self.compress.close_panel();
-        let auto_persist = op.is_quarter_rotation()
-            && !self.edit.history.is_dirty()
-            && self.can_overwrite_in_place();
-        self.edit.history.push(op, auto_persist);
-        let Some((displayed, commit_task)) = self.render_history_and_commit() else {
+        self.edit.history.push(op, false);
+        let Some((_, commit_task)) = self.render_history_and_commit() else {
             return Task::none();
         };
         self.show_osd(edit_op_osd(op));
-        if auto_persist && let Some(path) = self.active_path.clone() {
-            let save_task = self.spawn_save_task(
-                displayed,
-                path,
-                SaveTaskMode {
-                    in_place: true,
-                    auto_persist: true,
-                    record_disk_undo: true,
-                },
-            );
-            return Task::batch([commit_task, save_task]);
-        }
         commit_task
     }
 
     pub(crate) fn handle_undo(&mut self) -> Task<Message> {
         if self.is_save_busy() {
             return Task::none();
+        }
+        if let Some(task) = self.cancel_pending_rotation() {
+            return task;
         }
         if self.has_pending_tool_changes() {
             self.show_osd(t!("edit.undone"));
@@ -1169,7 +1208,10 @@ impl KadrjApp {
         }
         self.show_osd(t!("edit.undone"));
         if auto_revert && let Some(path) = self.active_path.clone() {
-            let _ = self.compress.pop_disk_undo_for(&path);
+            let restore_bytes = self
+                .compress
+                .pop_disk_undo_for(&path)
+                .map(|undo| undo.original_bytes);
             let save_task = self.spawn_save_task(
                 displayed,
                 path,
@@ -1177,7 +1219,9 @@ impl KadrjApp {
                     in_place: true,
                     auto_persist: true,
                     record_disk_undo: false,
+                    backup_to_trash: false,
                 },
+                restore_bytes,
             );
             tasks.push(save_task);
         }
@@ -1185,7 +1229,7 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_redo(&mut self) -> Task<Message> {
-        if self.is_save_busy() {
+        if self.is_save_busy() || !self.rotate.is_idle() {
             return Task::none();
         }
         let reopen_spec = self.active_reopen_spec();
@@ -1215,7 +1259,9 @@ impl KadrjApp {
                     in_place: true,
                     auto_persist: true,
                     record_disk_undo: true,
+                    backup_to_trash: true,
                 },
+                None,
             );
             tasks.push(save_task);
         }
@@ -1244,8 +1290,11 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_save_overwrite(&mut self) -> Task<Message> {
-        if self.is_save_busy() {
+        if self.is_non_rotate_save_busy() {
             return Task::none();
+        }
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::NotifySaved) {
+            return task;
         }
         if self.is_compress_panel_open() && self.edit.after_save_action.is_none() {
             return self.commit_active_compress_or_export();
@@ -1285,9 +1334,11 @@ impl KadrjApp {
                     in_place: true,
                     auto_persist: false,
                     record_disk_undo: true,
+                    backup_to_trash: true,
                 },
+                None,
             ),
-            Some(SavePolicy::RequireSaveAs(reason)) => {
+            Some(SavePolicy::RequireSaveAs(reason) | SavePolicy::Blocked(reason)) => {
                 self.show_toast(ToastTone::Info, t!(save_as_reason_key(reason)), None);
                 self.handle_save_as_dialog()
             }
@@ -1297,8 +1348,11 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_save_as_dialog(&mut self) -> Task<Message> {
-        if self.is_pdf_active() || self.is_save_busy() {
+        if self.is_pdf_active() || self.is_non_rotate_save_busy() {
             return Task::none();
+        }
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::SaveAsDialog) {
+            return task;
         }
         let apply_task = if self.has_pending_tool_changes() {
             self.apply_active_edit_tool()
@@ -1369,7 +1423,9 @@ impl KadrjApp {
                 in_place,
                 auto_persist: false,
                 record_disk_undo: in_place,
+                backup_to_trash: true,
             },
+            None,
         )
     }
 
@@ -1380,6 +1436,7 @@ impl KadrjApp {
             .is_some_and(|active| active.id == result.save_id)
         {
             self.edit.active_save = None;
+            self.edit.save_progress = None;
         }
         match result.outcome {
             Ok(outcome) => {
@@ -1438,6 +1495,13 @@ impl KadrjApp {
                 }
                 Task::none()
             }
+            Err(SaveError::Cancelled) => {
+                if result.generation == self.media_generation {
+                    self.edit.after_save_action = None;
+                    self.edit.pending_reopen_mode = None;
+                }
+                Task::none()
+            }
             Err(err) => {
                 if result.generation == self.media_generation {
                     self.edit.after_save_action = None;
@@ -1454,6 +1518,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn request_close_window(&mut self) -> Task<Message> {
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::CloseWindow) {
+            return task;
+        }
         let compress_committing = self.compress.panel.as_ref().is_some_and(|p| p.committing);
         if self.edit.active_save.is_some_and(|active| active.in_place) || compress_committing {
             self.edit.after_save_action = Some(PendingUnsavedAction::CloseWindow);

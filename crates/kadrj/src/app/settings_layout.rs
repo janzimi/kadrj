@@ -110,10 +110,10 @@ impl KadrjApp {
             && !self.floating_bar_hovered
             && self.floating_drag.is_none()
         {
-            self.floating_bar_hide_due =
+            self.timers.floating_bar_hide =
                 Some(Instant::now() + Duration::from_secs(u64::from(secs)));
         } else {
-            self.floating_bar_hide_due = None;
+            self.timers.floating_bar_hide = None;
         }
     }
 
@@ -124,7 +124,7 @@ impl KadrjApp {
 
     fn start_floating_bar_drag(&mut self) {
         self.floating_bar_visible = true;
-        self.floating_bar_hide_due = None;
+        self.timers.floating_bar_hide = None;
         let ui = self.ui_theme();
         let (start_px, start_rel) = floating_toolbar_origin(self, &ui);
         self.floating_drag = Some(FloatingDragState {
@@ -293,7 +293,7 @@ impl KadrjApp {
                 self.floating_bar_hovered = *hovered;
                 if *hovered {
                     self.floating_bar_visible = true;
-                    self.floating_bar_hide_due = None;
+                    self.timers.floating_bar_hide = None;
                 } else {
                     self.schedule_floating_bar_hide();
                 }
@@ -530,7 +530,7 @@ impl KadrjApp {
             Message::PageInputChanged(raw) => {
                 self.page_input_value = raw.chars().filter(char::is_ascii_digit).take(5).collect();
             }
-            Message::DismissToast => self.toast = None,
+            Message::DismissToast => self.feedback.toast = None,
             _ => return false,
         }
         true
@@ -649,13 +649,18 @@ impl KadrjApp {
                 self.persist();
             }
             Message::ClearFileStates => {
-                self.file_states_save_due = None;
+                self.timers.file_states_save = None;
                 let _ = self.file_states.clear();
                 self.show_toast(ToastTone::Info, t!("settings.file_state_cleared"), None);
             }
             Message::ToggleBackupOriginalToTrash => {
                 self.config.viewer.backup_original_to_trash =
                     !self.config.viewer.backup_original_to_trash;
+                self.persist();
+            }
+            Message::ToggleConfirmDeleteToTrash => {
+                self.config.viewer.confirm_delete_to_trash =
+                    !self.config.viewer.confirm_delete_to_trash;
                 self.persist();
             }
             Message::ToggleShowHints => {

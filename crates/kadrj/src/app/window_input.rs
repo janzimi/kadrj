@@ -326,13 +326,17 @@ impl KadrjApp {
             ActionId::Redo => self.handle_redo(),
             ActionId::Save => self.handle_save_overwrite(),
             ActionId::SaveAs => self.handle_save_as_dialog(),
-            ActionId::DeleteToTrash => self.delete_active_to_trash(),
+            ActionId::DeleteToTrash => self.request_delete_active_to_trash(),
             ActionId::OpenSettings => {
                 self.open_settings(None);
                 Task::none()
             }
             ActionId::EscapeOrExit => {
-                if self.edit.pending_unsaved.is_some() {
+                if self.is_progress_overlay_visible() {
+                    self.cancel_active_progress();
+                } else if self.pending_delete_confirm.is_some() {
+                    self.pending_delete_confirm = None;
+                } else if self.edit.pending_unsaved.is_some() {
                     self.cancel_unsaved_prompt();
                 } else if self.pending_boundary_nav.is_some() {
                     self.pending_boundary_nav = None;
@@ -540,6 +544,19 @@ impl KadrjApp {
         }
     }
 
+    fn handle_delete_dialog_key(&mut self, physical_key: keyboard::key::Physical) -> Task<Message> {
+        match physical_key {
+            keyboard::key::Physical::Code(keyboard::key::Code::Escape) => {
+                self.pending_delete_confirm = None;
+                Task::none()
+            }
+            keyboard::key::Physical::Code(
+                keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
+            ) => self.confirm_delete_to_trash(),
+            _ => Task::none(),
+        }
+    }
+
     fn handle_unsaved_dialog_key(
         &mut self,
         physical_key: keyboard::key::Physical,
@@ -587,6 +604,9 @@ impl KadrjApp {
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
         self.held_modifiers = map_modifiers(modifiers);
+        if self.pending_delete_confirm.is_some() {
+            return self.handle_delete_dialog_key(physical_key);
+        }
         if self.edit.pending_unsaved.is_some() {
             return self.handle_unsaved_dialog_key(physical_key);
         }
@@ -924,7 +944,7 @@ impl KadrjApp {
 
     fn schedule_window_placement_save(&mut self) {
         if !self.fullscreen {
-            self.window_placement_save_due =
+            self.timers.window_placement_save =
                 Some(Instant::now() + Duration::from_millis(WINDOW_PLACEMENT_DEBOUNCE_MS));
         }
     }
@@ -950,8 +970,8 @@ impl KadrjApp {
     }
 
     fn flush_before_exit(&mut self) {
-        self.file_states_save_due = None;
-        self.window_placement_save_due = None;
+        self.timers.file_states_save = None;
+        self.timers.window_placement_save = None;
         self.record_active_file_state();
         let _ = self.file_states.flush_and_save();
         self.record_window_placement();

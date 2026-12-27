@@ -15,6 +15,7 @@ use kadrj_platform::{
 use kadrj_viewer::{DecodedMedia, DocExportKind, RgbaFrame, TargetPage, ZoomMode};
 
 use crate::edit_flow::PendingUnsavedAction;
+use crate::rotate_flow::AfterRotateFlush;
 use crate::sidebars::{filmstrip_item_span, filmstrip_scroll_id};
 
 use super::types::{FilmstripTab, PendingBoundaryNav};
@@ -136,7 +137,7 @@ impl KadrjApp {
                     ..prev
                 };
                 self.file_states.upsert(&path, state);
-                self.file_states_save_due =
+                self.timers.file_states_save =
                     Some(Instant::now() + Duration::from_millis(FILE_STATES_SAVE_DEBOUNCE_MS));
                 return;
             }
@@ -157,7 +158,7 @@ impl KadrjApp {
             last_opened_secs: 0,
         };
         self.file_states.upsert(&path, state);
-        self.file_states_save_due =
+        self.timers.file_states_save =
             Some(Instant::now() + Duration::from_millis(FILE_STATES_SAVE_DEBOUNCE_MS));
     }
 
@@ -424,6 +425,12 @@ impl KadrjApp {
         if self.catalog.current_index() == Some(index) {
             return Task::none();
         }
+        if index < self.catalog.len()
+            && let Some(task) =
+                self.flush_rotation_before(AfterRotateFlush::SelectCatalog { index, target_page })
+        {
+            return task;
+        }
         if self.has_uncommitted_changes() {
             if index < self.catalog.len() {
                 self.edit.pending_unsaved =
@@ -536,6 +543,10 @@ impl KadrjApp {
         }
         let page_changed = page_index != self.current_page;
         if !self.is_pdf_active() && page_changed {
+            if let Some(task) = self.flush_rotation_before(AfterRotateFlush::SelectPage(page_index))
+            {
+                return task;
+            }
             if self.has_uncommitted_changes() {
                 self.edit.pending_unsaved = Some(PendingUnsavedAction::SelectPage(page_index));
                 return Task::none();

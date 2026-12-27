@@ -353,6 +353,7 @@ pub struct ViewerConfig {
     pub default_pdf_zoom: PdfDefaultZoom,
     pub remember_file_state: bool,
     pub backup_original_to_trash: bool,
+    pub confirm_delete_to_trash: bool,
     pub reset_zoom_on_window_shrink: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub nav_boundary_images: FileNavBoundaryMode,
@@ -411,6 +412,7 @@ impl Default for ViewerConfig {
             default_pdf_zoom: PdfDefaultZoom::FitWindow,
             remember_file_state: true,
             backup_original_to_trash: false,
+            confirm_delete_to_trash: true,
             reset_zoom_on_window_shrink: true,
             nav_boundary_images: FileNavBoundaryMode::ImagesOnly,
             nav_boundary_tiff: FileNavBoundaryMode::Ask,
@@ -712,6 +714,7 @@ mod tests {
         assert_eq!(def.default_pdf_zoom, PdfDefaultZoom::FitWindow);
         assert!(def.remember_file_state);
         assert!(!def.backup_original_to_trash);
+        assert!(def.confirm_delete_to_trash);
         assert!(def.reset_zoom_on_window_shrink);
         assert_eq!(def.nav_boundary_images, FileNavBoundaryMode::ImagesOnly);
         assert_eq!(def.nav_boundary_tiff, FileNavBoundaryMode::Ask);

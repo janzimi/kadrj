@@ -1944,6 +1944,23 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
         ],
     );
 
+    let file_actions_group = settings_group(
+        ui,
+        Some(t!("settings.group_file_actions").into_owned()),
+        vec![setting_row_item(
+            ui,
+            Some(IconName::Trash),
+            t!("settings.confirm_delete"),
+            Some(t!("settings.confirm_delete_desc").into_owned()),
+            app.config.viewer.confirm_delete_to_trash != def.viewer.confirm_delete_to_trash,
+            toggle_switch(
+                ui,
+                app.config.viewer.confirm_delete_to_trash,
+                Some(Message::ToggleConfirmDeleteToTrash),
+            ),
+        )],
+    );
+
     let rows: Vec<Element<'a, Message>> = ordered_tool_actions(layout)
         .into_iter()
         .map(|tool| view_action_matrix_row(app, ui, tool))
@@ -1958,6 +1975,7 @@ pub fn view_actions_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, 
     column![
         view_page_header(app, ui),
         edit_panel_group,
+        file_actions_group,
         view_floating_toolbar_group(app, &def, ui),
         text(t!("matrix.drag_hint").into_owned())
             .size(ui.tokens.text.caption)

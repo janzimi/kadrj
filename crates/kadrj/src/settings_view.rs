@@ -229,6 +229,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::Actions,
+        title_key: "settings.confirm_delete",
+        desc_key: Some("settings.confirm_delete_desc"),
+        keywords: "delete trash confirm dialog ask удалить корзина подтверждение спрашивать диалог",
+    },
+    SearchEntry {
+        tab: SettingsTab::Actions,
         title_key: "settings.floating_bar",
         desc_key: Some("settings.floating_bar_desc"),
         keywords: "floating toolbar orientation settings autohide hide position drag reset плавающая панель автоскрытие ориентация настройки позиция",
@@ -496,6 +502,7 @@ fn actions_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
             cfg.ui_layout.keep_edit_mode_on_file_switch
                 != def.ui_layout.keep_edit_mode_on_file_switch,
         )
+        + usize::from(cfg.viewer.confirm_delete_to_trash != def.viewer.confirm_delete_to_trash)
         + usize::from(
             cfg.ui_layout.floating_toolbar_enabled != def.ui_layout.floating_toolbar_enabled,
         )
@@ -645,6 +652,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.ui_layout.edit_panel_position = def.ui_layout.edit_panel_position;
             cfg.ui_layout.keep_edit_mode_on_file_switch =
                 def.ui_layout.keep_edit_mode_on_file_switch;
+            cfg.viewer.confirm_delete_to_trash = def.viewer.confirm_delete_to_trash;
             cfg.ui_layout.floating_toolbar_enabled = def.ui_layout.floating_toolbar_enabled;
             cfg.ui_layout.floating_toolbar_orientation = def.ui_layout.floating_toolbar_orientation;
             cfg.ui_layout.floating_toolbar_position = def.ui_layout.floating_toolbar_position;

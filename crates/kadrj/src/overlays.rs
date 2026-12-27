@@ -20,7 +20,7 @@ use kadrj_viewer::{
 };
 use rust_i18n::t;
 
-use crate::app::{KadrjApp, Message, PendingBoundaryNav, PopoverKind};
+use crate::app::{KadrjApp, Message, PendingBoundaryNav, PendingDeleteConfirm, PopoverKind};
 use crate::bottom_bar::{pdf_mode_icon, tool_icon};
 use crate::settings_view::SettingsTab;
 use crate::top_bar::qat_icon;
@@ -1763,6 +1763,130 @@ pub fn view_boundary_nav_confirm_dialog<'a>(
         footer,
         Some((
             Message::CancelBoundaryNav,
+            t!("edit.unsaved_cancel").into_owned(),
+        )),
+    )
+}
+
+fn delete_dont_ask_checkbox<'a>(ui: &UiTheme, checked: bool) -> Element<'a, Message> {
+    let box_side = ui.tokens.scaled(16.0);
+    let box_radius = ui.tokens.radius.xs;
+    let box_bg = if checked {
+        ui.palette.accent.to_iced()
+    } else {
+        ui.palette.surface_sunken.to_iced()
+    };
+    let box_border = if checked {
+        ui.palette.accent_border.to_iced()
+    } else {
+        ui.palette.border_strong.to_iced()
+    };
+    let check_fg = ui.palette.accent_text.to_iced();
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let label_fg = ui.palette.text_primary.to_iced();
+    let btn_radius = ui.tokens.radius.sm;
+
+    let mark: Element<'a, Message> = if checked {
+        icon(IconName::Check, ui.tokens.scaled(11.0), check_fg).into()
+    } else {
+        Space::new().into()
+    };
+    let check_box = container(mark)
+        .width(Length::Fixed(box_side))
+        .height(Length::Fixed(box_side))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(box_bg)),
+            border: Border {
+                color: box_border,
+                width: 1.0,
+                radius: box_radius.into(),
+            },
+            ..container::Style::default()
+        });
+    let line = row![
+        check_box,
+        text(t!("delete.dont_ask_again").into_owned())
+            .size(ui.tokens.text.caption)
+            .color(label_fg),
+    ]
+    .spacing(ui.tokens.spacing.sm)
+    .align_y(Vertical::Center);
+
+    button(line)
+        .padding(Padding::from([4.0, 6.0]))
+        .on_press(Message::ToggleDeleteDontAskAgain)
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if hovered {
+                    hover_bg
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: label_fg,
+                border: Border {
+                    radius: btn_radius.into(),
+                    ..Border::default()
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
+}
+
+#[must_use]
+pub fn view_delete_confirm_dialog<'a>(
+    pending: &PendingDeleteConfirm,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let body_text = format!("{}: «{}»?", t!("delete.confirm_body"), pending.file_name);
+    let mut body = Column::new().spacing(ui.tokens.spacing.sm).push(
+        text(body_text)
+            .size(ui.tokens.text.body)
+            .color(ui.palette.text_secondary.to_iced()),
+    );
+    if pending.page_count > 1 {
+        let note = format!(
+            "{} ({} {}).",
+            t!("delete.confirm_multipage_note"),
+            pending.page_count,
+            t!("delete.confirm_pages_unit"),
+        );
+        body = body.push(
+            text(note)
+                .size(ui.tokens.text.caption)
+                .color(ui.palette.warning.to_iced()),
+        );
+    }
+    body = body.push(delete_dont_ask_checkbox(ui, pending.dont_ask_again));
+
+    let footer = row![
+        action_button(
+            ui,
+            t!("edit.cancel"),
+            None,
+            ButtonTone::Secondary,
+            Some(Message::CancelDeleteToTrash),
+        ),
+        action_button(
+            ui,
+            t!("delete.confirm_yes"),
+            Some(IconName::Trash),
+            ButtonTone::Danger,
+            Some(Message::ConfirmDeleteToTrash),
+        ),
+    ]
+    .spacing(ui.tokens.spacing.sm);
+
+    modal_dialog(
+        ui,
+        t!("delete.confirm_title"),
+        body,
+        footer,
+        Some((
+            Message::CancelDeleteToTrash,
             t!("edit.unsaved_cancel").into_owned(),
         )),
     )

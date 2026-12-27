@@ -11,8 +11,8 @@ use iced::{Event, Point, Size, window};
 use kadrj_pdf::{PdfDocumentLayout, PdfRegionKey, PdfRenderKey};
 use kadrj_platform::{
     ActionPlacement, BackdropMode, BottomBarStyle, ConfigStore, DarkVariant, EdgeNavIconStyle,
-    EdgeNavMode, EditPanelPosition, FallbackSortField, FileNavBoundaryMode, FileStateStore,
-    FileViewState, FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav,
+    EdgeNavMode, EditPanelPosition, FallbackSortField, FileManagerSort, FileNavBoundaryMode,
+    FileStateStore, FileViewState, FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav,
     ImageDefaultZoom, KadrjConfig, KeymapPreset, LanguageMode, PdfDefaultZoom,
     PdfModeSwitcherStyle, PdfViewMode, ResizerFormat, ResizerResizeMode, SidebarDefaultTab,
     SidebarDocAutoOpen, StartupConfigLoader, ThemePreference, UiShadowLevel, WheelAction,
@@ -33,6 +33,8 @@ use crate::pdf_compress_flow::{
     PdfCompressCommitResult, PdfCompressEstimateResult, TiffPdfExportResult, TiffPdfPreviewResult,
 };
 use crate::pdf_export_flow::PdfExportCompletedResult;
+use crate::progress::ProgressOverlayTracker;
+use crate::rotate_flow::RotateSaveResult;
 use crate::settings_view::SettingsTab;
 use crate::viewer_canvas::{CanvasEvent, EdgeHoverZone};
 
@@ -112,9 +114,13 @@ pub enum Message {
     ResetFloatingToolbarPosition,
     SetEditPanelPosition(EditPanelPosition),
     ToggleKeepEditModeOnFileSwitch,
+    ToggleConfirmDeleteToTrash,
     EdgeNavBtnHover(EdgeHoverZone),
     ConfirmBoundaryNav,
     CancelBoundaryNav,
+    ToggleDeleteDontAskAgain,
+    ConfirmDeleteToTrash,
+    CancelDeleteToTrash,
     RunToolAction(ToolActionId),
     ToggleSlideshow,
     SetSlideshowInterval(u16),
@@ -128,6 +134,7 @@ pub enum Message {
     WindowToggleMaximize,
     WindowClose,
     DismissToast,
+    CancelActiveProgress,
     OpenSettings,
     OpenSettingsTab(SettingsTab),
     CloseSettings,
@@ -250,6 +257,7 @@ pub enum Message {
     },
     SaveAsDialogPicked(Option<PathBuf>),
     EditSaveCompleted(EditSaveResult),
+    RotateSaveCompleted(RotateSaveResult),
     CompressEstimateReady(CompressEstimateResult),
     CompressPreviewAllocated {
         seq: u64,
@@ -358,6 +366,64 @@ pub(super) struct ActiveToast {
     pub(super) title: String,
     pub(super) body: Option<String>,
     pub(super) created_at: Instant,
+}
+
+pub(super) struct BgChannels {
+    pub(super) pending_loader: Option<StartupConfigLoader>,
+    pub(super) pending_states_rx: Option<mpsc::Receiver<FileStateStore>>,
+    pub(super) catalog_rx: Option<mpsc::Receiver<BgScanResult>>,
+    pub(super) fm_sort_rx: Option<mpsc::Receiver<Option<FileManagerSort>>>,
+}
+
+impl BgChannels {
+    pub(super) const fn new(
+        pending_loader: Option<StartupConfigLoader>,
+        pending_states_rx: Option<mpsc::Receiver<FileStateStore>>,
+    ) -> Self {
+        Self {
+            pending_loader,
+            pending_states_rx,
+            catalog_rx: None,
+            fm_sort_rx: None,
+        }
+    }
+
+    pub(super) const fn has_pending(&self) -> bool {
+        self.pending_loader.is_some()
+            || self.pending_states_rx.is_some()
+            || self.catalog_rx.is_some()
+            || self.fm_sort_rx.is_some()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DeferredTimers {
+    pub(super) file_states_save: Option<Instant>,
+    pub(super) window_placement_save: Option<Instant>,
+    pub(super) floating_bar_hide: Option<Instant>,
+}
+
+impl DeferredTimers {
+    pub(super) const fn with_floating_hide(floating_bar_hide: Option<Instant>) -> Self {
+        Self {
+            file_states_save: None,
+            window_placement_save: None,
+            floating_bar_hide,
+        }
+    }
+
+    pub(super) const fn has_pending(&self) -> bool {
+        self.file_states_save.is_some()
+            || self.window_placement_save.is_some()
+            || self.floating_bar_hide.is_some()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FeedbackState {
+    pub(super) osd_message: Option<(String, Instant)>,
+    pub(super) toast: Option<ActiveToast>,
+    pub(crate) progress_tracker: ProgressOverlayTracker,
 }
 
 pub(crate) struct SvgOverlay {
@@ -513,6 +579,13 @@ pub(crate) struct PendingBoundaryNav {
     pub(crate) file_name: String,
     pub(crate) target_page: TargetPage,
     pub(crate) forward: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingDeleteConfirm {
+    pub(crate) file_name: String,
+    pub(crate) page_count: usize,
+    pub(crate) dont_ask_again: bool,
 }
 
 pub(crate) struct TiffRuntime {

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use iced::Task;
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
@@ -31,31 +31,7 @@ use crate::compress_flow::{
     DiskReplaceUndo, backup_path_to_trash, resizer_locale, snapshot_original_for_undo,
 };
 use crate::edit_flow::sanitize_numeric_input;
-
-const PROGRESS_OVERLAY_DELAY: Duration = Duration::from_millis(150);
-
-#[derive(Debug, Clone)]
-pub(crate) struct ActiveProgress {
-    pub(crate) started_at: Instant,
-    pub(crate) percent: Arc<AtomicU8>,
-    pub(crate) cancel_flag: Arc<AtomicBool>,
-    pub(crate) is_saving: bool,
-}
-
-impl ActiveProgress {
-    pub(crate) fn start(is_saving: bool) -> Self {
-        Self {
-            started_at: Instant::now(),
-            percent: Arc::new(AtomicU8::new(0)),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-            is_saving,
-        }
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.cancel_flag.store(true, Ordering::Relaxed);
-    }
-}
+use crate::progress::{ActiveProgress, ProgressKind};
 
 pub(crate) type PdfCacheKey = (u32, u8);
 type CachedPdfPreviewBytes = (PdfCacheKey, Arc<Vec<u8>>);
@@ -210,11 +186,21 @@ fn execute_pdf_commit(
     };
 
     let (bytes, original_bytes, output_bytes) = compressed;
+    if job.cancel.load(Ordering::Relaxed) {
+        drop(job.pause_guard);
+        return (Ok(None), None);
+    }
     let mut undo_bytes = None;
     let mut backed_up = false;
     let write_res = with_file_save_lock(&job.output_path, || {
+        if job.cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         if job.replace_original {
             undo_bytes = snapshot_original_for_undo(&job.source_path);
+            if job.cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
             if job.backup_original_to_trash {
                 backed_up = backup_path_to_trash(&job.source_path)?;
             }
@@ -224,22 +210,26 @@ fn execute_pdf_commit(
                 .locale
                 .pick("Не удалось сохранить PDF", "Failed to save PDF");
             format!("{prefix}: {err}")
-        })
+        })?;
+        Ok(true)
     });
-    job.percent.store(100, Ordering::Relaxed);
     drop(job.pause_guard);
     match write_res {
-        Ok(()) => (
-            Ok(Some(PdfCommitOutcome {
-                output_path: job.output_path,
-                replaced_in_place: job.replace_original,
-                backed_up_original: backed_up,
-                original_bytes,
-                output_bytes,
-                not_smaller: false,
-            })),
-            undo_bytes,
-        ),
+        Ok(true) => {
+            job.percent.store(100, Ordering::Relaxed);
+            (
+                Ok(Some(PdfCommitOutcome {
+                    output_path: job.output_path,
+                    replaced_in_place: job.replace_original,
+                    backed_up_original: backed_up,
+                    original_bytes,
+                    output_bytes,
+                    not_smaller: false,
+                })),
+                undo_bytes,
+            )
+        }
+        Ok(false) => (Ok(None), None),
         Err(err) => (Err(err), None),
     }
 }
@@ -527,7 +517,7 @@ impl KadrjApp {
         panel.estimate_dirty = false;
         panel.estimating = true;
         panel.estimate_error = None;
-        let progress = ActiveProgress::start(false);
+        let progress = ActiveProgress::start(ProgressKind::Preview);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
         panel.estimate_progress = Some(progress);
@@ -681,7 +671,7 @@ impl KadrjApp {
         }
         panel.estimate_dirty = false;
         panel.committing = true;
-        let progress = ActiveProgress::start(true);
+        let progress = ActiveProgress::start(ProgressKind::Saving);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
         panel.commit_progress = Some(progress);
@@ -839,12 +829,23 @@ impl KadrjApp {
         panel.tiff_preview_seq = seq;
         panel.tiff_preview_in_flight = Some(seq);
         panel.tiff_preview_dirty = false;
-        let progress = ActiveProgress::start(false);
+        let progress = ActiveProgress::start(ProgressKind::Preview);
         let percent = Arc::clone(&progress.percent);
+        let cancel = Arc::clone(&progress.cancel_flag);
         panel.tiff_preview_progress = Some(progress);
         let source_frame = Arc::clone(&panel.source_frame);
         Task::perform(
             async move {
+                if cancel.load(Ordering::Relaxed) {
+                    return TiffPdfPreviewResult {
+                        seq,
+                        generation,
+                        key,
+                        page_bytes: None,
+                        frame: None,
+                        error: None,
+                    };
+                }
                 percent.store(20, Ordering::Relaxed);
                 let Some(dyn_img) = rgba_frame_to_dynamic(&source_frame) else {
                     return TiffPdfPreviewResult {
@@ -862,6 +863,16 @@ impl KadrjApp {
                 };
                 match prepare_dynamic_page_for_dpi(&dyn_img, key.0, key.1, locale) {
                     Ok(page) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return TiffPdfPreviewResult {
+                                seq,
+                                generation,
+                                key,
+                                page_bytes: None,
+                                frame: None,
+                                error: None,
+                            };
+                        }
                         percent.store(70, Ordering::Relaxed);
                         let encoded = LiveEncoded {
                             bytes: page.jpeg_bytes,
@@ -927,6 +938,9 @@ impl KadrjApp {
             panel.tiff_preview_allocation = None;
             panel.tiff_preview_key = None;
             panel.tiff_preview_page_bytes = None;
+            return Task::none();
+        }
+        if res.page_bytes.is_none() && res.frame.is_none() {
             return Task::none();
         }
         panel.tiff_preview_key = Some(res.key);
@@ -1035,7 +1049,7 @@ impl KadrjApp {
         }
         panel.tiff_preview_dirty = false;
         panel.tiff_exporting = true;
-        let progress = ActiveProgress::start(true);
+        let progress = ActiveProgress::start(ProgressKind::Exporting);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
         panel.tiff_export_progress = Some(progress);
@@ -1290,31 +1304,5 @@ impl KadrjApp {
         self.try_update_pdf_message(slot)
             .or_else(|| self.try_update_tiff_pdf_message(slot))
             .or_else(|| self.try_update_pdf_export_message(slot))
-    }
-
-    pub(crate) fn active_progress_overlay(&self) -> Option<(u8, bool)> {
-        let prog = self
-            .compress
-            .pdf_panel
-            .as_ref()
-            .and_then(|p| p.commit_progress.as_ref().or(p.estimate_progress.as_ref()))
-            .or_else(|| {
-                self.compress
-                    .pdf_export
-                    .as_ref()
-                    .and_then(|p| p.progress.as_ref())
-            })
-            .or_else(|| {
-                self.compress.panel.as_ref().and_then(|p| {
-                    p.tiff_export_progress
-                        .as_ref()
-                        .or(p.tiff_preview_progress.as_ref())
-                })
-            })?;
-        if prog.is_saving || prog.started_at.elapsed() >= PROGRESS_OVERLAY_DELAY {
-            Some((prog.percent.load(Ordering::Relaxed), prog.is_saving))
-        } else {
-            None
-        }
     }
 }

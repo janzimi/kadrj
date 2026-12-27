@@ -14,10 +14,10 @@ use crate::edit_canvas::{EditOverlay, EditOverlayCanvas};
 use crate::edit_flow::ActiveEditModeKind;
 use crate::edit_panels::view_active_edit_panel;
 use crate::overlays::{
-    view_active_popover, view_boundary_nav_confirm_dialog, view_edge_nav_buttons,
-    view_floating_toolbar, view_unsaved_edits_dialog,
+    view_active_popover, view_boundary_nav_confirm_dialog, view_delete_confirm_dialog,
+    view_edge_nav_buttons, view_floating_toolbar, view_unsaved_edits_dialog,
 };
-use crate::pdf_compress_panel::view_progress_overlay;
+use crate::progress::view_progress_overlay;
 use crate::settings_view::{view_reset_all_confirm_dialog, view_settings_overlay};
 use crate::sidebars::{view_left_filmstrip, view_properties_panel};
 use crate::top_bar::{view_top_bar, view_window_resize_border};
@@ -309,18 +309,17 @@ impl KadrjApp {
             }
         }
 
-        if let Some((osd_text, _)) = &self.osd_message {
+        if let Some((osd_text, _)) = &self.feedback.osd_message {
             layers = layers.push(Self::view_osd_pill(ui, osd_text));
         } else if self.is_compare_original_active() {
             layers = layers.push(Self::view_osd_pill(ui, &t!("compress.compare_badge")));
         }
 
-        if let Some((pct, is_saving)) = self.active_progress_overlay() {
+        if let Some(progress) = self.active_progress_overlay() {
             layers = layers.push(view_progress_overlay(
                 ui,
                 self.config.ui_layout.panel_shadows,
-                pct,
-                is_saving,
+                progress,
             ));
         }
 
@@ -553,10 +552,13 @@ impl KadrjApp {
         if let Some(pending) = &self.pending_boundary_nav {
             layers = layers.push(view_boundary_nav_confirm_dialog(pending, &ui));
         }
+        if let Some(pending) = &self.pending_delete_confirm {
+            layers = layers.push(view_delete_confirm_dialog(pending, &ui));
+        }
         if self.edit.pending_unsaved.is_some() {
             layers = layers.push(view_unsaved_edits_dialog(self, &ui));
         }
-        if let Some(toast) = &self.toast {
+        if let Some(toast) = &self.feedback.toast {
             let toast_el = container(toast_card(
                 &ui,
                 toast.tone,

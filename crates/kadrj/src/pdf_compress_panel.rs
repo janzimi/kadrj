@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Column, Row, Space, button, column, container, opaque, row, scrollable, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
-use kadrj_platform::{EditPanelPosition, UiShadowLevel};
+use kadrj_platform::EditPanelPosition;
 use kadrj_resizer::{MessageLocale, PdfCompressOutcome};
 use kadrj_ui::{
     ButtonTone, IconName, SegmentedOption, SplitMenuItem, TooltipPosition, UiTheme, action_button,
@@ -1496,102 +1496,4 @@ pub fn view_tiff_pdf_bar<'a>(
     } else {
         column![hairline_h(ui), shell].width(Length::Fill).into()
     }
-}
-
-#[must_use]
-pub(crate) fn view_progress_overlay<'a>(
-    ui: &UiTheme,
-    shadow_level: UiShadowLevel,
-    percent: u8,
-    is_saving: bool,
-) -> Element<'a, Message> {
-    let clamped = percent.min(100);
-    let scrim = ui.palette.shadow_color.to_iced_alpha(0.36);
-    let card_bg = ui.palette.overlay_surface.to_iced();
-    let card_border = ui.palette.overlay_border.to_iced();
-    let track_bg = ui.palette.surface_sunken.to_iced();
-    let accent = ui.palette.accent.to_iced();
-    let label_color = ui.palette.overlay_text.to_iced();
-    let radius = ui.tokens.radius.md;
-    let card_shadow = ui_panel_shadow(ui, shadow_level, PanelShadowKind::Capsule);
-
-    let filled = u16::from(clamped);
-    let remaining = 100u16.saturating_sub(filled);
-    let mut track_row = Row::new()
-        .width(Length::Fill)
-        .height(Length::Fixed(ui.tokens.scaled(6.0)));
-    if filled > 0 {
-        track_row = track_row.push(
-            container(Space::new().width(Length::Fill).height(Length::Fill))
-                .width(Length::FillPortion(filled))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(accent)),
-                    border: Border {
-                        radius: 999.0.into(),
-                        ..Border::default()
-                    },
-                    ..container::Style::default()
-                }),
-        );
-    }
-    if remaining > 0 {
-        track_row = track_row.push(Space::new().width(Length::FillPortion(remaining)));
-    }
-    let track = container(track_row)
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(track_bg)),
-            border: Border {
-                radius: 999.0.into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        });
-
-    let title_key = if is_saving {
-        "progress.saving"
-    } else {
-        "progress.applying"
-    };
-    let header = row![
-        text(t!(title_key).into_owned())
-            .size(ui.tokens.text.caption)
-            .font(ui.tokens.fonts.semibold)
-            .wrapping(text::Wrapping::None)
-            .color(label_color),
-        Space::new().width(Length::Fill),
-        text(format!("{clamped}%"))
-            .size(ui.tokens.text.caption)
-            .font(ui.tokens.fonts.tabular)
-            .wrapping(text::Wrapping::None)
-            .color(ui.palette.accent_fg.to_iced()),
-    ]
-    .spacing(12)
-    .align_y(Vertical::Center);
-
-    let card = container(column![header, track].spacing(8))
-        .width(Length::Fixed(ui.tokens.scaled(292.0)))
-        .padding(Padding::from([12.0, 16.0]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(card_bg)),
-            border: Border {
-                color: card_border,
-                width: 1.0,
-                radius: radius.into(),
-            },
-            shadow: card_shadow,
-            ..container::Style::default()
-        });
-
-    opaque(
-        container(card)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(scrim)),
-                ..container::Style::default()
-            }),
-    )
 }

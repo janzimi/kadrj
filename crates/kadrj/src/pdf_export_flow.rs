@@ -21,7 +21,8 @@ use kadrj_viewer::{
 use crate::app::{KadrjApp, Message};
 use crate::compress_flow::{format_filter_spec, resizer_locale};
 use crate::edit_flow::sanitize_numeric_input;
-use crate::pdf_compress_flow::ActiveProgress;
+use crate::progress::{ActiveProgress, ProgressKind};
+use crate::rotate_flow::AfterRotateFlush;
 
 const PDF_EXPORT_CHANNEL_CAP: usize = 6;
 
@@ -86,11 +87,13 @@ impl KadrjApp {
         if !matches!(
             self.active_media.as_deref(),
             Some(DecodedMedia::MultiPageTiff(_))
-        ) || self.is_saving()
-            || self.compress.is_busy()
+        ) || self.is_non_rotate_save_busy()
             || self.active_path.is_none()
         {
             return Task::none();
+        }
+        if let Some(task) = self.flush_rotation_before(AfterRotateFlush::OpenTiffExport) {
+            return task;
         }
         if self.edit.active_tool.is_none()
             && self
@@ -335,7 +338,7 @@ impl KadrjApp {
                 use_subfolder,
             },
         };
-        let progress = ActiveProgress::start(true);
+        let progress = ActiveProgress::start(ProgressKind::Exporting);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
         panel.exporting = true;
@@ -402,7 +405,7 @@ impl KadrjApp {
             return Task::none();
         }
         let expected_pages = page_jobs.len();
-        let progress = ActiveProgress::start(true);
+        let progress = ActiveProgress::start(ProgressKind::Exporting);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
         panel.exporting = true;

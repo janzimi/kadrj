@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use image::{DynamicImage, ImageFormat};
@@ -98,9 +99,18 @@ pub enum SaveAsReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverwriteOp {
+    /// Pure quarter-turn rotation (`±90°` / `180°`).
+    RotationOnly,
+    /// Pixel-modifying edits (crop, horizon, flip, resize, compression).
+    PixelEdit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavePolicy {
     Overwrite(SaveFormat),
     RequireSaveAs(SaveAsReason),
+    Blocked(SaveAsReason),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,6 +134,7 @@ pub enum SaveError {
     BackupFailed(String),
     EncodeFailed(String),
     IoFailed(String),
+    Cancelled,
 }
 
 impl fmt::Display for SaveError {
@@ -139,24 +150,42 @@ impl fmt::Display for SaveError {
             Self::BackupFailed(msg) => write!(formatter, "failed to back up original: {msg}"),
             Self::EncodeFailed(msg) => write!(formatter, "failed to encode image: {msg}"),
             Self::IoFailed(msg) => write!(formatter, "failed to write image file: {msg}"),
+            Self::Cancelled => write!(formatter, "save cancelled"),
         }
     }
 }
 
 impl Error for SaveError {}
 
+const fn protected_policy(op: OverwriteOp, reason: SaveAsReason) -> SavePolicy {
+    match op {
+        OverwriteOp::RotationOnly => SavePolicy::Blocked(reason),
+        OverwriteOp::PixelEdit => SavePolicy::RequireSaveAs(reason),
+    }
+}
+
 #[must_use]
 pub fn overwrite_policy(path: &Path, is_animated: bool, page_count: usize) -> SavePolicy {
+    overwrite_policy_for(path, is_animated, page_count, OverwriteOp::PixelEdit)
+}
+
+#[must_use]
+pub fn overwrite_policy_for(
+    path: &Path,
+    is_animated: bool,
+    page_count: usize,
+    op: OverwriteOp,
+) -> SavePolicy {
     if is_animated {
-        return SavePolicy::RequireSaveAs(SaveAsReason::Animated);
+        return protected_policy(op, SaveAsReason::Animated);
     }
     if page_count > 1 {
         return SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer);
     }
     if let Some(detected) = detect_file_format(path) {
         match detected.kind() {
-            MediaKind::VectorSvg => return SavePolicy::RequireSaveAs(SaveAsReason::VectorSvg),
-            MediaKind::Raw => return SavePolicy::RequireSaveAs(SaveAsReason::CameraRaw),
+            MediaKind::VectorSvg => return protected_policy(op, SaveAsReason::VectorSvg),
+            MediaKind::Raw => return protected_policy(op, SaveAsReason::CameraRaw),
             MediaKind::Pdf => return SavePolicy::RequireSaveAs(SaveAsReason::Document),
             _ => {}
         }
@@ -173,8 +202,8 @@ pub fn overwrite_policy(path: &Path, is_animated: bool, page_count: usize) -> Sa
         );
     }
     match classify_path(path) {
-        Some(MediaKind::VectorSvg) => SavePolicy::RequireSaveAs(SaveAsReason::VectorSvg),
-        Some(MediaKind::Raw) => SavePolicy::RequireSaveAs(SaveAsReason::CameraRaw),
+        Some(MediaKind::VectorSvg) => protected_policy(op, SaveAsReason::VectorSvg),
+        Some(MediaKind::Raw) => protected_policy(op, SaveAsReason::CameraRaw),
         Some(MediaKind::Pdf) => SavePolicy::RequireSaveAs(SaveAsReason::Document),
         _ => SaveFormat::from_path(path).map_or(
             SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
@@ -284,53 +313,87 @@ fn backup_existing_to_trash(target_path: &Path) -> Result<bool, SaveError> {
     }
 }
 
-fn write_encoded_to_target(
+#[derive(Clone, Copy)]
+struct EncodeWriteSpec {
+    format: SaveFormat,
+    quality: u8,
+    backup_original_to_trash: bool,
+}
+
+fn is_cancelled(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed)
+}
+
+fn write_temp_file_format(
     img: &DynamicImage,
     target_path: &Path,
-    format: SaveFormat,
-    options: SaveImageOptions,
+    out_fmt: OutputFormat,
+    spec: EncodeWriteSpec,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
 ) -> Result<(u64, bool), SaveError> {
-    let parent = target_path.parent().unwrap_or_else(|| Path::new(""));
-    let quality = resolve_quality(format, target_path, options.quality_override);
-    let resizer_fmt = match format {
-        SaveFormat::Png => Some(OutputFormat::Png),
-        SaveFormat::Webp => Some(OutputFormat::Webp),
-        SaveFormat::Avif => Some(OutputFormat::Avif),
-        SaveFormat::Jpg | SaveFormat::Bmp | SaveFormat::Tiff | SaveFormat::Qoi => None,
-    };
-
-    if let Some(out_fmt) = resizer_fmt {
-        let settings = ResizerSettings {
-            format: out_fmt,
-            quality,
-            ..ResizerSettings::default()
-        };
-        let (tmp_path, out_bytes) = encode_to_temp_file(img, parent, &settings, MessageLocale::En)
-            .map_err(|err| SaveError::EncodeFailed(err.to_string()))?;
-        let backed_up = if options.backup_original_to_trash {
-            match backup_existing_to_trash(target_path) {
-                Ok(flag) => flag,
-                Err(err) => {
-                    let _ = fs::remove_file(to_fs_path(&tmp_path));
-                    return Err(err);
-                }
-            }
-        } else {
-            false
-        };
-        commit_temp_file(&tmp_path, target_path)
-            .map_err(|err| SaveError::IoFailed(err.to_string()))?;
-        return Ok((out_bytes, backed_up));
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
     }
+    on_progress(15);
+    let parent = target_path.parent().unwrap_or_else(|| Path::new(""));
+    let settings = ResizerSettings {
+        format: out_fmt,
+        quality: spec.quality,
+        ..ResizerSettings::default()
+    };
+    let (tmp_path, out_bytes) = encode_to_temp_file(img, parent, &settings, MessageLocale::En)
+        .map_err(|err| SaveError::EncodeFailed(err.to_string()))?;
+    on_progress(80);
+    if is_cancelled(cancel) {
+        let _ = fs::remove_file(to_fs_path(&tmp_path));
+        return Err(SaveError::Cancelled);
+    }
+    let backed_up = if spec.backup_original_to_trash {
+        match backup_existing_to_trash(target_path) {
+            Ok(flag) => flag,
+            Err(err) => {
+                let _ = fs::remove_file(to_fs_path(&tmp_path));
+                return Err(err);
+            }
+        }
+    } else {
+        false
+    };
+    commit_temp_file(&tmp_path, target_path).map_err(|err| SaveError::IoFailed(err.to_string()))?;
+    on_progress(100);
+    Ok((out_bytes, backed_up))
+}
 
-    let bytes = encode_in_memory(img, format, quality)?;
+fn write_memory_format(
+    img: &DynamicImage,
+    target_path: &Path,
+    spec: EncodeWriteSpec,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<(u64, bool), SaveError> {
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
+    }
+    on_progress(15);
+    let bytes = encode_in_memory(img, spec.format, spec.quality)?;
     let out_bytes = bytes.len() as u64;
-    if options.backup_original_to_trash {
+    on_progress(75);
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
+    }
+    if spec.backup_original_to_trash {
+        let parent = target_path.parent().unwrap_or_else(|| Path::new(""));
         let tmp_path = next_temp_path(parent);
         let fs_tmp = to_fs_path(&tmp_path);
         if let Err(err) = fs::write(&fs_tmp, &bytes) {
             let _ = fs::remove_file(&fs_tmp);
             return Err(SaveError::IoFailed(err.to_string()));
+        }
+        on_progress(90);
+        if is_cancelled(cancel) {
+            let _ = fs::remove_file(&fs_tmp);
+            return Err(SaveError::Cancelled);
         }
         let backed_up = match backup_existing_to_trash(target_path) {
             Ok(flag) => flag,
@@ -341,11 +404,39 @@ fn write_encoded_to_target(
         };
         commit_temp_file(&tmp_path, target_path)
             .map_err(|err| SaveError::IoFailed(err.to_string()))?;
+        on_progress(100);
         return Ok((out_bytes, backed_up));
     }
 
     save_bytes_atomic(&bytes, target_path).map_err(|err| SaveError::IoFailed(err.to_string()))?;
+    on_progress(100);
     Ok((out_bytes, false))
+}
+
+fn write_encoded_to_target(
+    img: &DynamicImage,
+    target_path: &Path,
+    format: SaveFormat,
+    options: SaveImageOptions,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<(u64, bool), SaveError> {
+    let spec = EncodeWriteSpec {
+        format,
+        quality: resolve_quality(format, target_path, options.quality_override),
+        backup_original_to_trash: options.backup_original_to_trash,
+    };
+    let resizer_fmt = match format {
+        SaveFormat::Png => Some(OutputFormat::Png),
+        SaveFormat::Webp => Some(OutputFormat::Webp),
+        SaveFormat::Avif => Some(OutputFormat::Avif),
+        SaveFormat::Jpg | SaveFormat::Bmp | SaveFormat::Tiff | SaveFormat::Qoi => None,
+    };
+    if let Some(out_fmt) = resizer_fmt {
+        write_temp_file_format(img, target_path, out_fmt, spec, cancel, on_progress)
+    } else {
+        write_memory_format(img, target_path, spec, cancel, on_progress)
+    }
 }
 
 pub fn save_edited_image(
@@ -353,6 +444,20 @@ pub fn save_edited_image(
     target_path: &Path,
     options: SaveImageOptions,
 ) -> Result<SaveOutcome, SaveError> {
+    let never_cancel = AtomicBool::new(false);
+    save_edited_image_with_progress(img, target_path, options, &never_cancel, |_| {})
+}
+
+pub fn save_edited_image_with_progress(
+    img: &DynamicImage,
+    target_path: &Path,
+    options: SaveImageOptions,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u8),
+) -> Result<SaveOutcome, SaveError> {
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
+    }
     if classify_path(target_path) == Some(MediaKind::VectorSvg) {
         return Err(SaveError::RequiresSaveAs(SaveAsReason::VectorSvg));
     }
@@ -363,8 +468,11 @@ pub fn save_edited_image(
         ))
     })?;
     with_file_save_lock(target_path, || {
+        if is_cancelled(cancel) {
+            return Err(SaveError::Cancelled);
+        }
         let (bytes_written, backed_up_original) =
-            write_encoded_to_target(img, target_path, format, options)?;
+            write_encoded_to_target(img, target_path, format, options, cancel, &mut on_progress)?;
         Ok(SaveOutcome {
             path: target_path.to_path_buf(),
             format,
@@ -379,23 +487,40 @@ pub fn save_rgba_frame(
     target_path: &Path,
     options: SaveImageOptions,
 ) -> Result<SaveOutcome, SaveError> {
+    let never_cancel = AtomicBool::new(false);
+    save_rgba_frame_with_progress(frame, target_path, options, &never_cancel, |_| {})
+}
+
+pub fn save_rgba_frame_with_progress(
+    frame: &RgbaFrame,
+    target_path: &Path,
+    options: SaveImageOptions,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u8),
+) -> Result<SaveOutcome, SaveError> {
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
+    }
+    on_progress(5);
     let img = rgba_frame_to_dynamic(frame)
         .ok_or_else(|| SaveError::EncodeFailed("invalid RGBA frame buffer".to_string()))?;
-    save_edited_image(&img, target_path, options)
+    save_edited_image_with_progress(&img, target_path, options, cancel, on_progress)
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
 
     use super::{
-        SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SavePolicy, overwrite_policy,
-        save_edited_image, suggest_save_as_filename,
+        OverwriteOp, SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SavePolicy,
+        overwrite_policy, overwrite_policy_for, save_edited_image, save_rgba_frame_with_progress,
+        suggest_save_as_filename,
     };
+    use crate::decode::RgbaFrame;
 
     static SAVE_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -512,5 +637,84 @@ mod tests {
             overwrite_policy(&svg_as_png, false, 1),
             SavePolicy::RequireSaveAs(SaveAsReason::VectorSvg)
         );
+    }
+
+    #[test]
+    fn overwrite_policy_for_distinguishes_rotation_from_pixel_edit() {
+        assert_eq!(
+            overwrite_policy_for(Path::new("logo.svg"), false, 1, OverwriteOp::RotationOnly),
+            SavePolicy::Blocked(SaveAsReason::VectorSvg)
+        );
+        assert_eq!(
+            overwrite_policy_for(Path::new("logo.svg"), false, 1, OverwriteOp::PixelEdit),
+            SavePolicy::RequireSaveAs(SaveAsReason::VectorSvg)
+        );
+        assert_eq!(
+            overwrite_policy_for(Path::new("shot.cr3"), false, 1, OverwriteOp::RotationOnly),
+            SavePolicy::Blocked(SaveAsReason::CameraRaw)
+        );
+        assert_eq!(
+            overwrite_policy_for(Path::new("anim.gif"), true, 1, OverwriteOp::RotationOnly),
+            SavePolicy::Blocked(SaveAsReason::Animated)
+        );
+        assert_eq!(
+            overwrite_policy_for(Path::new("scan.tif"), false, 3, OverwriteOp::RotationOnly),
+            SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer)
+        );
+        assert_eq!(
+            overwrite_policy_for(Path::new("photo.png"), false, 1, OverwriteOp::RotationOnly),
+            SavePolicy::Overwrite(SaveFormat::Png)
+        );
+    }
+
+    #[test]
+    fn save_rgba_frame_with_progress_honors_cancel_without_leaving_temp_files() {
+        let dir = TempDir::new("cancel");
+        let frame = RgbaFrame::new(8, 8, vec![120u8; 8 * 8 * 4]).unwrap();
+        let png_target = dir.path.join("sample.png");
+        let sentinel = b"original-png-bytes";
+        fs::write(&png_target, sentinel).unwrap();
+
+        let pre_cancel = AtomicBool::new(true);
+        let pre_res = save_rgba_frame_with_progress(
+            &frame,
+            &png_target,
+            SaveImageOptions::default(),
+            &pre_cancel,
+            |_| {},
+        );
+        assert_eq!(pre_res, Err(SaveError::Cancelled));
+        assert_eq!(fs::read(&png_target).unwrap(), sentinel);
+
+        let mid_cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let mid_res = save_rgba_frame_with_progress(
+            &frame,
+            &png_target,
+            SaveImageOptions::default(),
+            &mid_cancel,
+            |pct| {
+                seen.push(pct);
+                if pct >= 80 {
+                    mid_cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        );
+        assert_eq!(mid_res, Err(SaveError::Cancelled));
+        assert_eq!(fs::read(&png_target).unwrap(), sentinel);
+        let entries: Vec<_> = fs::read_dir(&dir.path).unwrap().collect();
+        assert_eq!(entries.len(), 1);
+
+        let ok_cancel = AtomicBool::new(false);
+        let mut ok_steps = Vec::new();
+        let ok_res = save_rgba_frame_with_progress(
+            &frame,
+            &png_target,
+            SaveImageOptions::default(),
+            &ok_cancel,
+            |pct| ok_steps.push(pct),
+        );
+        assert!(ok_res.is_ok());
+        assert_eq!(ok_steps.last().copied(), Some(100));
     }
 }
