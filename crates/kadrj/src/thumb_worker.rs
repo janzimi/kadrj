@@ -36,7 +36,7 @@ struct ThumbQueueState {
     seen: HashSet<PathBuf>,
     ready: VecDeque<FileThumbReady>,
     tiff_generation: u64,
-    tiff_in_flight: bool,
+    tiff_in_flight: Option<(u64, usize)>,
     tiff_doc: Option<LazyTiffDocument>,
     tiff_queue: VecDeque<usize>,
     tiff_ready: VecDeque<TiffPageThumbReady>,
@@ -53,7 +53,7 @@ impl ThumbQueueState {
             seen: HashSet::new(),
             ready: VecDeque::new(),
             tiff_generation: 0,
-            tiff_in_flight: false,
+            tiff_in_flight: None,
             tiff_doc: None,
             tiff_queue: VecDeque::new(),
             tiff_ready: VecDeque::new(),
@@ -78,6 +78,29 @@ impl ThumbQueueState {
         self.seen.insert(target.clone());
         self.queue.retain(|queued| queued != &target);
         self.queue.push_front(target);
+    }
+
+    fn update_tiff_queue(&mut self, generation: u64, page_order: &[usize]) -> bool {
+        if self.tiff_generation != generation {
+            self.tiff_ready.clear();
+            self.tiff_generation = generation;
+        }
+        let filtered: Vec<usize> = page_order
+            .iter()
+            .copied()
+            .filter(|&page_index| {
+                self.tiff_in_flight != Some((generation, page_index))
+                    && !self.tiff_ready.iter().any(|ready| {
+                        ready.generation == generation && ready.page_index == page_index
+                    })
+            })
+            .collect();
+        if self.tiff_queue.len() == filtered.len() && self.tiff_queue.iter().eq(filtered.iter()) {
+            return false;
+        }
+        self.tiff_queue.clear();
+        self.tiff_queue.extend(filtered);
+        !self.tiff_queue.is_empty()
     }
 }
 
@@ -159,9 +182,10 @@ enum ThumbJob {
 fn pop_tiff_job(guard: &mut ThumbQueueState) -> Option<ThumbJob> {
     let page_index = guard.tiff_queue.pop_front()?;
     let doc = guard.tiff_doc.clone()?;
-    guard.tiff_in_flight = true;
+    let generation = guard.tiff_generation;
+    guard.tiff_in_flight = Some((generation, page_index));
     Some(ThumbJob::TiffPage {
-        generation: guard.tiff_generation,
+        generation,
         doc,
         page_index,
     })
@@ -218,7 +242,7 @@ fn worker_loop(shared: &Shared) {
             } => {
                 let rendered = render_tiff_page_thumb(&doc, page_index);
                 let mut guard = shared.lock();
-                guard.tiff_in_flight = false;
+                guard.tiff_in_flight = None;
                 if let Some(frame) = rendered
                     && guard.tiff_generation == generation
                 {
@@ -290,20 +314,8 @@ impl FileThumbWorker {
 
     pub fn enqueue_tiff_pages(&self, generation: u64, doc: LazyTiffDocument, page_order: &[usize]) {
         let mut guard = self.shared.lock();
-        if guard.tiff_generation == generation
-            && guard.tiff_queue.len() == page_order.len()
-            && guard.tiff_queue.iter().eq(page_order.iter())
-        {
-            return;
-        }
-        if guard.tiff_generation != generation {
-            guard.tiff_ready.clear();
-        }
-        guard.tiff_generation = generation;
         guard.tiff_doc = Some(doc);
-        guard.tiff_queue.clear();
-        guard.tiff_queue.extend(page_order.iter().copied());
-        if !guard.tiff_queue.is_empty() {
+        if guard.update_tiff_queue(generation, page_order) {
             self.shared.wake.notify_one();
         }
     }
@@ -314,7 +326,7 @@ impl FileThumbWorker {
         guard.in_flight
             || !guard.queue.is_empty()
             || !guard.ready.is_empty()
-            || guard.tiff_in_flight
+            || guard.tiff_in_flight.is_some()
             || !guard.tiff_queue.is_empty()
             || !guard.tiff_ready.is_empty()
     }
@@ -349,7 +361,9 @@ impl Drop for FileThumbWorker {
 mod tests {
     use std::path::PathBuf;
 
-    use super::ThumbQueueState;
+    use kadrj_viewer::RgbaFrame;
+
+    use super::{ThumbQueueState, TiffPageThumbReady};
 
     #[test]
     fn refresh_requeues_seen_path_at_front_without_duplicates() {
@@ -366,5 +380,31 @@ mod tests {
         assert_eq!(state.queue.front(), Some(&first));
         assert_eq!(state.queue.len(), 2);
         assert_eq!(state.queue.iter().filter(|p| *p == &first).count(), 1);
+    }
+
+    #[test]
+    fn tiff_queue_skips_in_flight_and_ready_pages_for_same_generation() {
+        let mut state = ThumbQueueState::new();
+        state.tiff_generation = 5;
+        state.tiff_in_flight = Some((5, 2));
+        state.tiff_ready.push_back(TiffPageThumbReady {
+            generation: 5,
+            page_index: 3,
+            frame: RgbaFrame::new(1, 1, vec![0, 0, 0, 255]).unwrap(),
+        });
+
+        assert!(state.update_tiff_queue(5, &[1, 2, 3, 4]));
+        assert_eq!(
+            state.tiff_queue.iter().copied().collect::<Vec<_>>(),
+            vec![1, 4]
+        );
+        assert!(!state.update_tiff_queue(5, &[1, 2, 3, 4]));
+
+        assert!(state.update_tiff_queue(6, &[1, 2, 3, 4]));
+        assert!(state.tiff_ready.is_empty());
+        assert_eq!(
+            state.tiff_queue.iter().copied().collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
     }
 }

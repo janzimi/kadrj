@@ -294,6 +294,7 @@ impl KadrjApp {
         if self.active_handle.is_none()
             && self.pdf_layout.is_none()
             && self.frame_state.stale_visual.is_none()
+            && self.frame_state.pending_image.is_none()
             && !self.is_loading
         {
             layers = layers.push(self.view_empty_state(ui));

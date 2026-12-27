@@ -370,6 +370,8 @@ impl KadrjApp {
                 self.tiff.pending_state = saved_state;
                 if let Some(cached) = self.tiff.cache.get_cached(self.media_generation, page_idx) {
                     tasks.push(self.commit_tiff_page_frame(cached));
+                } else {
+                    self.is_loading = true;
                 }
                 return Task::batch(tasks);
             }
@@ -706,6 +708,7 @@ impl KadrjApp {
     }
 
     pub(super) fn commit_tiff_page_frame(&mut self, rgba: RgbaFrame) -> Task<Message> {
+        self.is_loading = false;
         let reopen_edit = self.edit.pending_reopen_mode.is_some();
         let saved_tiff = self.tiff.pending_state.take();
         let zoom = if reopen_edit {
@@ -727,11 +730,15 @@ impl KadrjApp {
     }
 
     fn handle_tiff_page_error(&mut self, err: String) {
+        self.is_loading = false;
         self.frame_state.stale_visual = None;
         self.edit.active_tool = None;
         self.compress.close_panel();
         self.edit.pending_reopen_mode = None;
         self.maybe_restore_sidebar_after_edit();
+        if self.active_handle.is_none() {
+            self.load_error = Some(err.clone());
+        }
         self.show_toast(ToastTone::Warning, err, None);
     }
 
