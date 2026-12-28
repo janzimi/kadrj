@@ -12,14 +12,14 @@ use iced::Task;
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
 use kadrj_pdf::DEFAULT_THUMB_WIDTH;
 use kadrj_platform::{
-    ClipboardRgba, TaskbarState, copy_rgba_image, folder_position_state, move_to_trash,
-    paste_rgba_image, query_folder_sort_async,
+    ClipboardRgba, TaskbarState, copy_rgba_image, folder_position_state, paste_rgba_image,
+    query_folder_sort_async,
 };
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CatalogSort, DEFAULT_SVG_MAX_RENDER_SIDE, DecodedMedia, FolderCatalog, FolderWatcher,
-    MediaKind, PreloadOutcome, RgbaFrame, TargetPage, TiffPageOutcome, WatchEvent,
-    classify_path_with_magic, read_properties,
+    LazyTiffDocument, MediaKind, PreloadOutcome, RgbaFrame, TargetPage, TiffPageOutcome,
+    WatchEvent, classify_path_with_magic, read_properties,
 };
 use rust_i18n::t;
 
@@ -27,14 +27,40 @@ use crate::edit_flow::{PendingUnsavedAction, filter_edit_mode_for_file_switch};
 use crate::rotate_flow::AfterRotateFlush;
 
 use super::types::{
-    BgScanResult, FilmstripTab, FrameTransitionState, PendingDeleteConfirm, PendingImageCommit,
-    StaleVisual, SvgOverlay,
+    BgScanResult, FilmstripTab, FrameTransitionState, PendingImageCommit, StaleVisual, SvgOverlay,
 };
 use super::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PendingImageZoom};
 
 const SVG_RERENDER_DEBOUNCE_MS: u64 = 60;
 const SVG_SUPERSAMPLE: f32 = 1.5;
 const SVG_OVERSCAN_PX: f32 = 96.0;
+
+#[derive(Debug, Clone)]
+pub(crate) struct TiffEditUpdate {
+    pub(crate) page_index: usize,
+    pub(crate) frame: RgbaFrame,
+    pub(crate) page_thumb: Option<RgbaFrame>,
+    pub(crate) reindexed: Result<LazyTiffDocument, String>,
+}
+
+pub(crate) fn reindex_tiff_after_edit_bg(
+    doc: Option<LazyTiffDocument>,
+    page_index: usize,
+    frame: &RgbaFrame,
+) -> Option<TiffEditUpdate> {
+    let doc = doc?;
+    let reindexed = doc
+        .reindex_after_page_edit(page_index, Some(frame.clone()))
+        .map_err(|err| err.to_string());
+    let page_thumb =
+        (reindexed.is_ok() && page_index > 0).then(|| LazyTiffDocument::make_page_thumb(frame));
+    Some(TiffEditUpdate {
+        page_index,
+        frame: frame.clone(),
+        page_thumb,
+        reindexed,
+    })
+}
 
 impl KadrjApp {
     pub(crate) fn open_target_path(&mut self, path: PathBuf, rescan_folder: bool) -> Task<Message> {
@@ -238,7 +264,7 @@ impl KadrjApp {
         }
     }
 
-    pub(super) fn update_taskbar_position(&mut self) {
+    pub(crate) fn update_taskbar_position(&mut self) {
         if !self.config.viewer.taskbar_progress {
             self.taskbar.clear(None);
             return;
@@ -688,73 +714,7 @@ impl KadrjApp {
         )
     }
 
-    pub(crate) fn request_delete_active_to_trash(&mut self) -> Task<Message> {
-        if self.is_non_rotate_save_busy() {
-            return Task::none();
-        }
-        let Some(path) = self.active_path.as_deref() else {
-            return Task::none();
-        };
-        if !self.config.viewer.confirm_delete_to_trash {
-            return self.delete_active_to_trash();
-        }
-        let file_name = path
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        self.pending_delete_confirm = Some(PendingDeleteConfirm {
-            file_name,
-            page_count: self.total_pages(),
-            dont_ask_again: false,
-        });
-        Task::none()
-    }
-
-    pub(crate) fn confirm_delete_to_trash(&mut self) -> Task<Message> {
-        let Some(pending) = self.pending_delete_confirm.take() else {
-            return Task::none();
-        };
-        if pending.dont_ask_again && self.config.viewer.confirm_delete_to_trash {
-            self.config.viewer.confirm_delete_to_trash = false;
-            self.persist();
-        }
-        self.delete_active_to_trash()
-    }
-
-    pub(crate) fn delete_active_to_trash(&mut self) -> Task<Message> {
-        if self.is_non_rotate_save_busy() {
-            return Task::none();
-        }
-        let Some(path) = self.active_path.clone() else {
-            return Task::none();
-        };
-        if self.rotate.is_saving()
-            && let Some(task) = self.flush_rotation_before(AfterRotateFlush::DeleteToTrash)
-        {
-            return task;
-        }
-        let was_pdf = self.is_pdf_active();
-        if was_pdf {
-            self.pdf_cache.close_document();
-        }
-        let _pause = self.watcher.as_ref().map(FolderWatcher::pause);
-        if let Err(err) = move_to_trash(&path) {
-            if was_pdf {
-                self.reopen_pdf_handle_silently();
-            }
-            self.show_toast(ToastTone::Danger, err.to_string(), None);
-            return Task::none();
-        }
-        self.rotate.reset();
-        self.file_states.remove(&path);
-        self.file_thumbs.remove(&path);
-        self.compress.clear_disk_undo_for_path(&path);
-        self.preloader.invalidate_path(&path);
-        let _ = self.catalog.remove_current();
-        self.show_toast(ToastTone::Info, t!("msg.moved_to_trash"), None);
-        if let Some(next_entry) = self.catalog.current() {
-            let next_path = next_entry.path.clone();
-            return self.begin_load_file(next_path, TargetPage::First);
-        }
+    pub(crate) fn clear_viewer_after_empty_catalog(&mut self) {
         self.active_path = None;
         self.active_media = None;
         self.active_handle = None;
@@ -772,10 +732,9 @@ impl KadrjApp {
         self.maybe_restore_sidebar_after_edit();
         self.apply_filmstrip_auto_visibility(false);
         self.update_taskbar_position();
-        Task::none()
     }
 
-    pub(super) fn commit_tiff_page_frame(&mut self, rgba: RgbaFrame) -> Task<Message> {
+    pub(crate) fn commit_tiff_page_frame(&mut self, rgba: RgbaFrame) -> Task<Message> {
         self.is_loading = false;
         let reopen_edit = self.edit.pending_reopen_mode.is_some();
         let saved_tiff = self.tiff.pending_state.take();
@@ -795,6 +754,37 @@ impl KadrjApp {
             return Task::batch([commit_task, self.reopen_pending_edit_mode()]);
         }
         commit_task
+    }
+
+    pub(crate) fn active_tiff_doc(&self) -> Option<LazyTiffDocument> {
+        match self.active_media.as_deref() {
+            Some(DecodedMedia::MultiPageTiff(doc)) => Some(doc.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn apply_tiff_page_edit_update(&mut self, update: TiffEditUpdate) -> bool {
+        let Ok(new_doc) = update.reindexed else {
+            return false;
+        };
+        self.active_media = Some(Arc::new(DecodedMedia::MultiPageTiff(new_doc.clone())));
+        self.tiff.cache.update_document_after_page_edit(
+            self.media_generation,
+            new_doc.clone(),
+            update.page_index,
+            Some(update.frame),
+            self.current_page,
+        );
+        self.file_thumb_worker.reset_tiff_pages();
+        if update.page_index == 0 {
+            self.insert_tiff_thumb_ready(0, new_doc.first_thumb());
+        } else if let Some(thumb) = update.page_thumb {
+            self.insert_tiff_thumb_ready(update.page_index, &thumb);
+        } else {
+            self.tiff_thumbs.remove(&update.page_index);
+        }
+        self.sync_tiff_page_thumbs();
+        true
     }
 
     fn handle_tiff_page_error(&mut self, err: String) {
@@ -917,6 +907,9 @@ impl KadrjApp {
             Message::SaveAsDialogPicked(path) => self.handle_save_as_picked(path),
             Message::EditSaveCompleted(result) => self.handle_save_completed(result),
             Message::RotateSaveCompleted(result) => self.handle_rotate_save_completed(result),
+            Message::TiffPageDeleteCompleted(result) => {
+                self.handle_tiff_page_delete_completed(result)
+            }
             _ => Task::none(),
         }
     }

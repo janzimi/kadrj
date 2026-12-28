@@ -2,27 +2,30 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Instant;
 
 use iced::Task;
 use iced::widget::image::Handle as ImageHandle;
-use kadrj_resizer::fs_ops::save_bytes_atomic;
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
-    DecodedMedia, EditOp, FolderWatcher, OverwriteOp, RgbaFrame, RotateCompleteOutcome,
-    RotateFailOutcome, RotateQueue, RotateSaveJob, SaveAsReason, SaveError, SaveFormat,
-    SaveImageOptions, SaveOutcome, SavePolicy, TargetPage, apply_edit_ops_rgba,
-    edit_op_from_quarter_turns, quarter_turns_from_op, read_properties,
-    save_rgba_frame_with_progress, with_file_save_lock,
+    DecodedMedia, EditOp, FolderWatcher, LazyTiffDocument, OverwriteOp, RgbaFrame,
+    RotateCompleteOutcome, RotateFailOutcome, RotateQueue, RotateSaveJob, SaveAsReason, SaveError,
+    SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, TargetPage, TiffPageSaveOutcome,
+    WatchPauseGuard, apply_edit_ops_rgba, edit_op_from_quarter_turns, quarter_turns_from_op,
+    read_properties, rotate_tiff_page_with_progress, save_rgba_frame_with_progress,
 };
 use rust_i18n::t;
 
-use crate::app::{KadrjApp, Message, PendingImageZoom};
-use crate::compress_flow::{CompressReopenSpec, DiskReplaceUndo, snapshot_original_for_undo};
+use crate::app::{KadrjApp, Message, PendingImageZoom, TiffEditUpdate, reindex_tiff_after_edit_bg};
+use crate::compress_flow::CompressReopenSpec;
 use crate::edit_flow::{PendingUnsavedAction, edit_op_osd};
 use crate::progress::{ActiveProgress, ProgressKind};
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
+use crate::undo_snapshot::{
+    DiskReplaceUndo, UndoSnapshot, restore_snapshot_to_path_with_progress,
+    snapshot_original_for_undo_cancellable,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) enum AfterRotateFlush {
@@ -45,6 +48,9 @@ pub(crate) enum AfterRotateFlush {
     NotifySaved,
     SaveAsDialog,
     DeleteToTrash,
+    DeleteTiffPage {
+        page_index: usize,
+    },
     PasteClipboard,
     CloseWindow,
 }
@@ -90,7 +96,83 @@ pub struct RotateSaveResult {
     pub generation: u64,
     pub outcome: Result<SaveOutcome, SaveError>,
     pub thumb: Option<RgbaFrame>,
-    pub undo_original_bytes: Option<Vec<u8>>,
+    pub undo_snapshot: Option<UndoSnapshot>,
+    pub tiff_update: Option<TiffEditUpdate>,
+}
+
+struct RotateBgJob {
+    save_id: u64,
+    generation: u64,
+    target: PathBuf,
+    page_index: usize,
+    delta_turns: u8,
+    is_tiff: bool,
+    tiff_doc: Option<LazyTiffDocument>,
+    frame: RgbaFrame,
+    restore_snapshot: Option<UndoSnapshot>,
+    options: SaveImageOptions,
+    record_undo: bool,
+    pause_guard: Option<WatchPauseGuard>,
+    percent: Arc<AtomicU8>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn execute_rotate_save_bg(bg: RotateBgJob) -> RotateSaveResult {
+    let (undo_snapshot, outcome) = if bg.cancel.load(Ordering::Relaxed) {
+        (None, Err(SaveError::Cancelled))
+    } else if let Some(snapshot) = bg.restore_snapshot {
+        let res = write_restored_snapshot_with_progress(&snapshot, &bg.target, &bg.cancel, |pct| {
+            bg.percent.store(pct, Ordering::Relaxed);
+        });
+        (None, res)
+    } else {
+        let undo = if bg.record_undo {
+            snapshot_original_for_undo_cancellable(&bg.target, &bg.cancel)
+        } else {
+            None
+        };
+        if bg.cancel.load(Ordering::Relaxed) {
+            (None, Err(SaveError::Cancelled))
+        } else if bg.is_tiff {
+            let res = rotate_tiff_page_with_progress(
+                &bg.target,
+                bg.page_index,
+                bg.delta_turns,
+                bg.options.backup_original_to_trash,
+                &bg.cancel,
+                |pct| bg.percent.store(pct, Ordering::Relaxed),
+            )
+            .map(TiffPageSaveOutcome::into_save_outcome);
+            (undo, res)
+        } else {
+            let res = save_rgba_frame_with_progress(
+                &bg.frame,
+                &bg.target,
+                bg.options,
+                &bg.cancel,
+                |pct| {
+                    bg.percent.store(pct, Ordering::Relaxed);
+                },
+            );
+            (undo, res)
+        }
+    };
+    let tiff_update = if outcome.is_ok() {
+        reindex_tiff_after_edit_bg(bg.tiff_doc, bg.page_index, &bg.frame)
+    } else {
+        None
+    };
+    let thumb = (outcome.is_ok() && bg.page_index == 0)
+        .then(|| downscale_rgba(&bg.frame, MAX_FILE_THUMB_SIDE));
+    drop(bg.pause_guard);
+    RotateSaveResult {
+        save_id: bg.save_id,
+        generation: bg.generation,
+        outcome,
+        thumb,
+        undo_snapshot,
+        tiff_update,
+    }
 }
 
 const fn rotate_blocked_reason_key(reason: SaveAsReason) -> &'static str {
@@ -104,34 +186,25 @@ const fn rotate_blocked_reason_key(reason: SaveAsReason) -> &'static str {
     }
 }
 
-pub(crate) fn write_restored_bytes_with_progress(
-    bytes: &[u8],
+pub(crate) fn write_restored_snapshot_with_progress(
+    snapshot: &UndoSnapshot,
     target: &Path,
     cancel: &AtomicBool,
-    mut on_progress: impl FnMut(u8),
+    on_progress: impl FnMut(u8),
 ) -> Result<SaveOutcome, SaveError> {
-    if cancel.load(Ordering::Relaxed) {
-        return Err(SaveError::Cancelled);
-    }
-    on_progress(25);
     let format = SaveFormat::from_path(target).ok_or_else(|| {
         SaveError::UnsupportedFormat(target.extension().map_or_else(
             || "(none)".to_string(),
             |ext| ext.to_string_lossy().into_owned(),
         ))
     })?;
-    with_file_save_lock(target, || {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(SaveError::Cancelled);
-        }
-        save_bytes_atomic(bytes, target).map_err(|err| SaveError::IoFailed(err.to_string()))?;
-        on_progress(100);
-        Ok(SaveOutcome {
-            path: target.to_path_buf(),
-            format,
-            bytes_written: bytes.len() as u64,
-            backed_up_original: false,
-        })
+    let bytes_written =
+        restore_snapshot_to_path_with_progress(snapshot, target, cancel, on_progress)?;
+    Ok(SaveOutcome {
+        path: target.to_path_buf(),
+        format,
+        bytes_written,
+        backed_up_original: false,
     })
 }
 
@@ -256,6 +329,9 @@ impl KadrjApp {
             }
             AfterRotateFlush::SaveAsDialog => self.handle_save_as_dialog(),
             AfterRotateFlush::DeleteToTrash => self.delete_active_to_trash(),
+            AfterRotateFlush::DeleteTiffPage { page_index } => {
+                self.start_delete_tiff_page(page_index)
+            }
             AfterRotateFlush::PasteClipboard => self.paste_clipboard_image(),
             AfterRotateFlush::CloseWindow => self.shutdown_and_exit(),
         }
@@ -277,11 +353,11 @@ impl KadrjApp {
             ops.push(rot_op);
         }
         let frame = apply_edit_ops_rgba(&base, &ops);
-        let restore_bytes = if job.target_turns == 0 {
+        let restore_snapshot = if job.target_turns == 0 {
             self.rotate
                 .batch_disk_undo
                 .as_ref()
-                .map(|undo| undo.original_bytes.clone())
+                .map(|undo| undo.snapshot.clone())
         } else {
             None
         };
@@ -293,46 +369,44 @@ impl KadrjApp {
         };
         let pause_guard = self.watcher.as_ref().map(FolderWatcher::pause);
         self.edit.last_self_saved = Some((target.clone(), Instant::now()));
-        let progress = ActiveProgress::start(ProgressKind::Rotating);
+        let progress_kind = if restore_snapshot.is_some() {
+            ProgressKind::Restoring
+        } else {
+            ProgressKind::Rotating
+        };
+        let progress = ActiveProgress::start(progress_kind);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
+        let is_tiff = matches!(
+            self.active_overwrite_policy_for(OverwriteOp::RotationOnly),
+            Some(SavePolicy::Overwrite(SaveFormat::Tiff))
+        );
+        let tiff_doc = self.active_tiff_doc();
+        let page_index = if tiff_doc.is_some() {
+            self.current_page
+        } else {
+            0
+        };
         self.rotate.save_progress = Some(progress);
-        let save_id = job.save_id;
-        let record_undo = job.backup_and_undo;
+        let bg = RotateBgJob {
+            save_id: job.save_id,
+            generation,
+            target,
+            page_index,
+            delta_turns: job.delta_turns,
+            is_tiff,
+            tiff_doc,
+            frame,
+            restore_snapshot,
+            options,
+            record_undo: job.backup_and_undo,
+            pause_guard,
+            percent,
+            cancel,
+        };
 
         Task::perform(
-            async move {
-                let (undo_original_bytes, outcome) = if cancel.load(Ordering::Relaxed) {
-                    (None, Err(SaveError::Cancelled))
-                } else if let Some(bytes) = restore_bytes {
-                    let res = write_restored_bytes_with_progress(&bytes, &target, &cancel, |pct| {
-                        percent.store(pct, Ordering::Relaxed);
-                    });
-                    (None, res)
-                } else {
-                    let undo = if record_undo {
-                        snapshot_original_for_undo(&target)
-                    } else {
-                        None
-                    };
-                    let res =
-                        save_rgba_frame_with_progress(&frame, &target, options, &cancel, |pct| {
-                            percent.store(pct, Ordering::Relaxed);
-                        });
-                    (undo, res)
-                };
-                let thumb = outcome
-                    .is_ok()
-                    .then(|| downscale_rgba(&frame, MAX_FILE_THUMB_SIDE));
-                drop(pause_guard);
-                RotateSaveResult {
-                    save_id,
-                    generation,
-                    outcome,
-                    thumb,
-                    undo_original_bytes,
-                }
-            },
+            async move { execute_rotate_save_bg(bg) },
             Message::RotateSaveCompleted,
         )
     }
@@ -356,11 +430,11 @@ impl KadrjApp {
         if let Ok(outcome) = result.outcome {
             self.preloader.invalidate_path(&outcome.path);
             self.edit.last_self_saved = Some((outcome.path.clone(), Instant::now()));
-            if let Some(original_bytes) = result.undo_original_bytes {
+            if let Some(snapshot) = result.undo_snapshot {
                 self.compress.push_disk_undo(DiskReplaceUndo {
                     active_path: outcome.path.clone(),
                     original_path: outcome.path.clone(),
-                    original_bytes,
+                    snapshot,
                     replaced_in_place: true,
                 });
             }
@@ -371,6 +445,55 @@ impl KadrjApp {
                 );
             }
         }
+    }
+
+    fn finish_settled_rotation(
+        &mut self,
+        saved_path: PathBuf,
+        generation: u64,
+        net_turns: u8,
+        tiff_reindex_failed: bool,
+    ) -> Task<Message> {
+        self.rotate.save_progress = None;
+        if let Some(rot_op) = edit_op_from_quarter_turns(net_turns) {
+            self.edit.history.push(rot_op, true);
+            self.edit.history.mark_saved();
+            if let Some(undo) = self.rotate.batch_disk_undo.take() {
+                self.compress.push_disk_undo(undo);
+            }
+        } else {
+            self.rotate.batch_disk_undo = None;
+        }
+        let after = self.rotate.after_flush.take();
+        let leaves_file = matches!(
+            after,
+            Some(
+                AfterRotateFlush::OpenTarget { .. }
+                    | AfterRotateFlush::SelectCatalog { .. }
+                    | AfterRotateFlush::DeleteToTrash
+                    | AfterRotateFlush::PasteClipboard
+                    | AfterRotateFlush::CloseWindow
+            )
+        );
+        if tiff_reindex_failed && !leaves_file {
+            let fallback_page = match after {
+                Some(AfterRotateFlush::SelectPage(page)) => page,
+                _ => self.current_page,
+            };
+            return self.begin_load_file(saved_path, TargetPage::Exact(fallback_page));
+        }
+        let mut tasks = Vec::new();
+        if !leaves_file {
+            let props_path = saved_path.clone();
+            tasks.push(Task::perform(
+                async move { read_properties(&props_path).ok() },
+                move |props| Message::PropertiesLoaded { generation, props },
+            ));
+        }
+        if let Some(action) = after {
+            tasks.push(self.execute_after_rotate_flush(action, &saved_path));
+        }
+        Task::batch(tasks)
     }
 
     pub(crate) fn handle_rotate_save_completed(
@@ -391,55 +514,29 @@ impl KadrjApp {
                         ImageHandle::from_rgba(thumb.width, thumb.height, thumb.into_pixels_vec()),
                     );
                 }
-                if let Some(original_bytes) = result.undo_original_bytes
+                if let Some(snapshot) = result.undo_snapshot
                     && self.rotate.batch_disk_undo.is_none()
                 {
                     self.rotate.batch_disk_undo = Some(DiskReplaceUndo {
                         active_path: outcome.path.clone(),
                         original_path: outcome.path.clone(),
-                        original_bytes,
+                        snapshot,
                         replaced_in_place: true,
                     });
                 }
+                let tiff_reindex_failed = result
+                    .tiff_update
+                    .is_some_and(|update| !self.apply_tiff_page_edit_update(update));
                 match self.rotate.queue.on_save_succeeded(result.save_id) {
                     RotateCompleteOutcome::Ignored => Task::none(),
                     RotateCompleteOutcome::StartNext(next_job) => self.spawn_rotate_save(next_job),
-                    RotateCompleteOutcome::Settled { net_turns, .. } => {
-                        self.rotate.save_progress = None;
-                        if let Some(rot_op) = edit_op_from_quarter_turns(net_turns) {
-                            self.edit.history.push(rot_op, true);
-                            self.edit.history.mark_saved();
-                            if let Some(undo) = self.rotate.batch_disk_undo.take() {
-                                self.compress.push_disk_undo(undo);
-                            }
-                        } else {
-                            self.rotate.batch_disk_undo = None;
-                        }
-                        let after = self.rotate.after_flush.take();
-                        let reload_props = !matches!(
-                            after,
-                            Some(
-                                AfterRotateFlush::OpenTarget { .. }
-                                    | AfterRotateFlush::SelectCatalog { .. }
-                                    | AfterRotateFlush::DeleteToTrash
-                                    | AfterRotateFlush::PasteClipboard
-                                    | AfterRotateFlush::CloseWindow
-                            )
-                        );
-                        let mut tasks = Vec::new();
-                        if reload_props {
-                            let props_path = outcome.path.clone();
-                            let generation = result.generation;
-                            tasks.push(Task::perform(
-                                async move { read_properties(&props_path).ok() },
-                                move |props| Message::PropertiesLoaded { generation, props },
-                            ));
-                        }
-                        if let Some(action) = after {
-                            tasks.push(self.execute_after_rotate_flush(action, &outcome.path));
-                        }
-                        Task::batch(tasks)
-                    }
+                    RotateCompleteOutcome::Settled { net_turns, .. } => self
+                        .finish_settled_rotation(
+                            outcome.path,
+                            result.generation,
+                            net_turns,
+                            tiff_reindex_failed,
+                        ),
                 }
             }
             Err(err) => {

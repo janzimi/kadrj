@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use iced::widget::image::Handle as ImageHandle;
@@ -12,20 +12,21 @@ use kadrj_platform::normalize_file_state_key;
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CropHandle, CropPreset, CropSession, CropUnits, DecodedMedia, EditHistory, EditOp,
-    FolderWatcher, HorizonSession, OverwriteOp, ReservedSpace, RgbaFrame, SaveAsReason, SaveError,
-    SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, TargetPage, apply_edit_ops_rgba,
-    overwrite_policy_for, read_properties, save_rgba_frame_with_progress, suggest_save_as_filename,
+    FolderWatcher, HorizonSession, LazyTiffDocument, OverwriteOp, ReservedSpace, RgbaFrame,
+    SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, TargetPage,
+    TiffPageSaveOutcome, WatchPauseGuard, apply_edit_ops_rgba, overwrite_policy_for,
+    quarter_turns_from_op, read_properties, replace_tiff_page_with_progress,
+    rotate_tiff_page_with_progress, save_rgba_frame_with_progress, suggest_save_as_filename,
 };
 use rust_i18n::t;
 
-use crate::app::{KadrjApp, Message, PendingImageZoom};
-use crate::compress_flow::{
-    CompressPanelState, CompressReopenSpec, DiskReplaceUndo, snapshot_original_for_undo,
-};
+use crate::app::{KadrjApp, Message, PendingImageZoom, TiffEditUpdate, reindex_tiff_after_edit_bg};
+use crate::compress_flow::{CompressPanelState, CompressReopenSpec};
 use crate::edit_canvas::EditOverlay;
 use crate::progress::{ActiveProgress, ProgressKind};
-use crate::rotate_flow::{AfterRotateFlush, write_restored_bytes_with_progress};
+use crate::rotate_flow::{AfterRotateFlush, write_restored_snapshot_with_progress};
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
+use crate::undo_snapshot::{DiskReplaceUndo, UndoSnapshot, snapshot_original_for_undo_cancellable};
 
 const SELF_SAVE_WATCHER_GRACE: Duration = Duration::from_secs(2);
 const HORIZON_PREVIEW_MAX_PIXELS: u64 = 520_000;
@@ -151,6 +152,7 @@ struct SaveTaskMode {
     auto_persist: bool,
     record_disk_undo: bool,
     backup_to_trash: bool,
+    tiff_rotate_turns: Option<u8>,
 }
 
 #[derive(Debug, Default)]
@@ -178,8 +180,112 @@ pub struct EditSaveResult {
     pub auto_persist: bool,
     pub outcome: Result<SaveOutcome, SaveError>,
     pub thumb: Option<RgbaFrame>,
-    pub undo_original_bytes: Option<Vec<u8>>,
-    pub restore_fallback: Option<(PathBuf, Vec<u8>)>,
+    pub undo_snapshot: Option<UndoSnapshot>,
+    pub restore_fallback: Option<(PathBuf, UndoSnapshot)>,
+    pub tiff_update: Option<TiffEditUpdate>,
+}
+
+struct EditSaveBgJob {
+    save_id: u64,
+    generation: u64,
+    saved_revision: u64,
+    target: PathBuf,
+    page_index: usize,
+    is_tiff_in_place: bool,
+    tiff_doc: Option<LazyTiffDocument>,
+    frame: RgbaFrame,
+    mode: SaveTaskMode,
+    restore_snapshot: Option<UndoSnapshot>,
+    options: SaveImageOptions,
+    pause_guard: Option<WatchPauseGuard>,
+    percent: Arc<AtomicU8>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct SaveOkFinish {
+    outcome: SaveOutcome,
+    saved_revision: u64,
+    in_place: bool,
+    auto_persist: bool,
+    generation: u64,
+    tiff_update: Option<TiffEditUpdate>,
+}
+
+fn execute_edit_save_bg(job: EditSaveBgJob) -> EditSaveResult {
+    let (undo_snapshot, restore_fallback, outcome) = if let Some(snapshot) = job.restore_snapshot {
+        let res = if job.cancel.load(Ordering::Relaxed) {
+            Err(SaveError::Cancelled)
+        } else {
+            write_restored_snapshot_with_progress(&snapshot, &job.target, &job.cancel, |pct| {
+                job.percent.store(pct, Ordering::Relaxed);
+            })
+        };
+        let fallback = res.is_err().then_some((job.target.clone(), snapshot));
+        (None, fallback, res)
+    } else if job.cancel.load(Ordering::Relaxed) {
+        (None, None, Err(SaveError::Cancelled))
+    } else {
+        let undo = if job.mode.in_place && job.mode.record_disk_undo {
+            snapshot_original_for_undo_cancellable(&job.target, &job.cancel)
+        } else {
+            None
+        };
+        if job.cancel.load(Ordering::Relaxed) {
+            (None, None, Err(SaveError::Cancelled))
+        } else if job.is_tiff_in_place {
+            let res = if let Some(turns) = job.mode.tiff_rotate_turns.filter(|&t| t % 4 != 0) {
+                rotate_tiff_page_with_progress(
+                    &job.target,
+                    job.page_index,
+                    turns,
+                    job.options.backup_original_to_trash,
+                    &job.cancel,
+                    |pct| job.percent.store(pct, Ordering::Relaxed),
+                )
+                .map(TiffPageSaveOutcome::into_save_outcome)
+            } else {
+                replace_tiff_page_with_progress(
+                    &job.frame,
+                    &job.target,
+                    job.page_index,
+                    job.options.backup_original_to_trash,
+                    &job.cancel,
+                    |pct| job.percent.store(pct, Ordering::Relaxed),
+                )
+                .map(TiffPageSaveOutcome::into_save_outcome)
+            };
+            (undo, None, res)
+        } else {
+            let res = save_rgba_frame_with_progress(
+                &job.frame,
+                &job.target,
+                job.options,
+                &job.cancel,
+                |pct| job.percent.store(pct, Ordering::Relaxed),
+            );
+            (undo, None, res)
+        }
+    };
+    let tiff_update = if outcome.is_ok() {
+        reindex_tiff_after_edit_bg(job.tiff_doc, job.page_index, &job.frame)
+    } else {
+        None
+    };
+    let thumb = (outcome.is_ok() && job.page_index == 0)
+        .then(|| downscale_rgba(&job.frame, MAX_FILE_THUMB_SIDE));
+    drop(job.pause_guard);
+    EditSaveResult {
+        save_id: job.save_id,
+        generation: job.generation,
+        saved_revision: job.saved_revision,
+        in_place: job.mode.in_place,
+        auto_persist: job.mode.auto_persist,
+        outcome,
+        thumb,
+        undo_snapshot,
+        restore_fallback,
+        tiff_update,
+    }
 }
 
 const fn save_as_reason_key(reason: SaveAsReason) -> &'static str {
@@ -361,13 +467,17 @@ impl KadrjApp {
     }
 
     pub(crate) fn is_saving(&self) -> bool {
-        self.edit.active_save.is_some() || self.rotate.is_saving()
+        self.edit.active_save.is_some()
+            || self.rotate.is_saving()
+            || self.compress.undo_restoring
+            || self.delete_page.active
     }
 
     pub(crate) fn is_non_rotate_save_busy(&self) -> bool {
         self.edit.active_save.is_some()
             || self.edit.save_dialog_generation.is_some()
             || self.compress.is_busy()
+            || self.delete_page.active
     }
 
     fn is_save_busy(&self) -> bool {
@@ -1005,6 +1115,8 @@ impl KadrjApp {
     pub(crate) fn is_recent_in_place_save(&self) -> bool {
         self.edit.active_save.is_some_and(|active| active.in_place)
             || self.rotate.is_saving()
+            || self.compress.undo_restoring
+            || self.delete_page.active
             || self
                 .edit
                 .last_self_saved
@@ -1087,7 +1199,7 @@ impl KadrjApp {
         frame: RgbaFrame,
         target: PathBuf,
         mode: SaveTaskMode,
-        restore_bytes: Option<Vec<u8>>,
+        restore_snapshot: Option<UndoSnapshot>,
     ) -> Task<Message> {
         let generation = self.media_generation;
         let saved_revision = self.edit.history.revision();
@@ -1105,58 +1217,48 @@ impl KadrjApp {
         if mode.in_place {
             self.edit.last_self_saved = Some((target.clone(), Instant::now()));
         }
-        let progress = ActiveProgress::start(ProgressKind::Saving);
+        let progress_kind = if restore_snapshot.is_some() {
+            ProgressKind::Restoring
+        } else {
+            ProgressKind::Saving
+        };
+        let progress = ActiveProgress::start(progress_kind);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
+        let is_tiff_in_place = mode.in_place
+            && matches!(
+                self.active_overwrite_policy_for(OverwriteOp::PixelEdit),
+                Some(SavePolicy::Overwrite(SaveFormat::Tiff))
+            );
+        let tiff_doc = mode.in_place.then(|| self.active_tiff_doc()).flatten();
+        let page_index = if tiff_doc.is_some() {
+            self.current_page
+        } else {
+            0
+        };
         self.edit.active_save = Some(ActiveSave {
             id: save_id,
             in_place: mode.in_place,
         });
         self.edit.save_progress = Some(progress);
+        let job = EditSaveBgJob {
+            save_id,
+            generation,
+            saved_revision,
+            target,
+            page_index,
+            is_tiff_in_place,
+            tiff_doc,
+            frame,
+            mode,
+            restore_snapshot,
+            options,
+            pause_guard,
+            percent,
+            cancel,
+        };
         Task::perform(
-            async move {
-                let (undo_original_bytes, restore_fallback, outcome) = if let Some(bytes) =
-                    restore_bytes
-                {
-                    let res = if cancel.load(Ordering::Relaxed) {
-                        Err(SaveError::Cancelled)
-                    } else {
-                        write_restored_bytes_with_progress(&bytes, &target, &cancel, |pct| {
-                            percent.store(pct, Ordering::Relaxed);
-                        })
-                    };
-                    let fallback = res.is_err().then_some((target.clone(), bytes));
-                    (None, fallback, res)
-                } else if cancel.load(Ordering::Relaxed) {
-                    (None, None, Err(SaveError::Cancelled))
-                } else {
-                    let undo = if mode.in_place && mode.record_disk_undo {
-                        snapshot_original_for_undo(&target)
-                    } else {
-                        None
-                    };
-                    let res =
-                        save_rgba_frame_with_progress(&frame, &target, options, &cancel, |pct| {
-                            percent.store(pct, Ordering::Relaxed);
-                        });
-                    (undo, None, res)
-                };
-                let thumb = outcome
-                    .is_ok()
-                    .then(|| downscale_rgba(&frame, MAX_FILE_THUMB_SIDE));
-                drop(pause_guard);
-                EditSaveResult {
-                    save_id,
-                    generation,
-                    saved_revision,
-                    in_place: mode.in_place,
-                    auto_persist: mode.auto_persist,
-                    outcome,
-                    thumb,
-                    undo_original_bytes,
-                    restore_fallback,
-                }
-            },
+            async move { execute_edit_save_bg(job) },
             Message::EditSaveCompleted,
         )
     }
@@ -1213,6 +1315,7 @@ impl KadrjApp {
         }
         let reopen_spec = self.active_reopen_spec();
         let reopen_compress = self.active_compress_reopen_spec();
+        let last_op_before_undo = self.edit.history.active_ops().last().copied();
         let Some(undone) = self.edit.history.undo() else {
             if let Some(task) = self.undo_compress_disk_replace() {
                 return task;
@@ -1234,10 +1337,13 @@ impl KadrjApp {
         }
         self.show_osd(t!("edit.undone"));
         if auto_revert && let Some(path) = self.active_path.clone() {
-            let restore_bytes = self
+            let restore_snapshot = self
                 .compress
                 .pop_disk_undo_for(&path)
-                .map(|undo| undo.original_bytes);
+                .map(|undo| undo.snapshot);
+            let inverse_turns = last_op_before_undo
+                .and_then(quarter_turns_from_op)
+                .map(|turns| (4 - turns) % 4);
             let save_task = self.spawn_save_task(
                 displayed,
                 path,
@@ -1246,8 +1352,9 @@ impl KadrjApp {
                     auto_persist: true,
                     record_disk_undo: false,
                     backup_to_trash: false,
+                    tiff_rotate_turns: inverse_turns,
                 },
-                restore_bytes,
+                restore_snapshot,
             );
             tasks.push(save_task);
         }
@@ -1278,6 +1385,13 @@ impl KadrjApp {
         }
         self.show_osd(t!("edit.redone"));
         if auto_reapply && let Some(path) = self.active_path.clone() {
+            let redo_turns = self
+                .edit
+                .history
+                .active_ops()
+                .last()
+                .copied()
+                .and_then(quarter_turns_from_op);
             let save_task = self.spawn_save_task(
                 displayed,
                 path,
@@ -1286,6 +1400,7 @@ impl KadrjApp {
                     auto_persist: true,
                     record_disk_undo: true,
                     backup_to_trash: true,
+                    tiff_rotate_turns: redo_turns,
                 },
                 None,
             );
@@ -1361,6 +1476,7 @@ impl KadrjApp {
                     auto_persist: false,
                     record_disk_undo: true,
                     backup_to_trash: true,
+                    tiff_rotate_turns: None,
                 },
                 None,
             ),
@@ -1450,20 +1566,84 @@ impl KadrjApp {
                 auto_persist: false,
                 record_disk_undo: in_place,
                 backup_to_trash: true,
+                tiff_rotate_turns: None,
             },
             None,
         )
     }
 
-    fn restore_failed_disk_undo(&mut self, fallback: Option<(PathBuf, Vec<u8>)>) {
-        if let Some((path, original_bytes)) = fallback {
+    fn restore_failed_disk_undo(&mut self, fallback: Option<(PathBuf, UndoSnapshot)>) {
+        if let Some((path, snapshot)) = fallback {
             self.compress.push_disk_undo(DiskReplaceUndo {
                 active_path: path.clone(),
                 original_path: path,
-                original_bytes,
+                snapshot,
                 replaced_in_place: true,
             });
         }
+    }
+
+    fn finish_current_gen_save_ok(&mut self, done: SaveOkFinish) -> Task<Message> {
+        let tiff_reindex_failed = done
+            .tiff_update
+            .is_some_and(|update| !self.apply_tiff_page_edit_update(update));
+        let has_pending_action = self.edit.after_save_action.is_some();
+        let marks_clean = should_mark_saved_after_save(
+            done.in_place,
+            self.can_overwrite_in_place(),
+            has_pending_action,
+        );
+        let marked = if marks_clean {
+            self.edit.history.mark_saved_at(done.saved_revision)
+        } else {
+            false
+        };
+        if let Some(pending) = self.edit.after_save_action.take() {
+            if marked || !self.has_unsaved_edits() {
+                let leaves_file = matches!(
+                    pending,
+                    PendingUnsavedAction::OpenTarget { .. }
+                        | PendingUnsavedAction::SelectCatalog { .. }
+                        | PendingUnsavedAction::PasteClipboard
+                        | PendingUnsavedAction::CloseWindow
+                );
+                if tiff_reindex_failed && !leaves_file {
+                    let fallback_page = match pending {
+                        PendingUnsavedAction::SelectPage(page) => page,
+                        _ => self.current_page,
+                    };
+                    return self
+                        .begin_load_file(done.outcome.path, TargetPage::Exact(fallback_page));
+                }
+                return self.execute_pending_unsaved(pending);
+            }
+            self.edit.pending_unsaved = Some(pending);
+            if tiff_reindex_failed {
+                return self
+                    .begin_load_file(done.outcome.path, TargetPage::Exact(self.current_page));
+            }
+            return Task::none();
+        }
+        if !done.auto_persist {
+            let name = done
+                .outcome
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            self.show_toast(ToastTone::Success, t!("edit.saved"), name);
+        }
+        if tiff_reindex_failed {
+            return self.begin_load_file(done.outcome.path, TargetPage::Exact(self.current_page));
+        }
+        if done.in_place {
+            let props_path = done.outcome.path;
+            let generation = done.generation;
+            return Task::perform(
+                async move { read_properties(&props_path).ok() },
+                move |props| Message::PropertiesLoaded { generation, props },
+            );
+        }
+        Task::none()
     }
 
     pub(crate) fn handle_save_completed(&mut self, result: EditSaveResult) -> Task<Message> {
@@ -1480,11 +1660,11 @@ impl KadrjApp {
                 self.preloader.invalidate_path(&outcome.path);
                 if result.in_place {
                     self.edit.last_self_saved = Some((outcome.path.clone(), Instant::now()));
-                    if let Some(original_bytes) = result.undo_original_bytes {
+                    if let Some(snapshot) = result.undo_snapshot {
                         self.compress.push_disk_undo(DiskReplaceUndo {
                             active_path: outcome.path.clone(),
                             original_path: outcome.path.clone(),
-                            original_bytes,
+                            snapshot,
                             replaced_in_place: true,
                         });
                     }
@@ -1496,39 +1676,14 @@ impl KadrjApp {
                     );
                 }
                 if result.generation == self.media_generation {
-                    let has_pending_action = self.edit.after_save_action.is_some();
-                    let marks_clean = should_mark_saved_after_save(
-                        result.in_place,
-                        self.can_overwrite_in_place(),
-                        has_pending_action,
-                    );
-                    let marked = if marks_clean {
-                        self.edit.history.mark_saved_at(result.saved_revision)
-                    } else {
-                        false
-                    };
-                    if let Some(pending) = self.edit.after_save_action.take() {
-                        if marked || !self.has_unsaved_edits() {
-                            return self.execute_pending_unsaved(pending);
-                        }
-                        self.edit.pending_unsaved = Some(pending);
-                        return Task::none();
-                    }
-                    if !result.auto_persist {
-                        let name = outcome
-                            .path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned());
-                        self.show_toast(ToastTone::Success, t!("edit.saved"), name);
-                    }
-                    if result.in_place {
-                        let props_path = outcome.path;
-                        let generation = result.generation;
-                        return Task::perform(
-                            async move { read_properties(&props_path).ok() },
-                            move |props| Message::PropertiesLoaded { generation, props },
-                        );
-                    }
+                    return self.finish_current_gen_save_ok(SaveOkFinish {
+                        outcome,
+                        saved_revision: result.saved_revision,
+                        in_place: result.in_place,
+                        auto_persist: result.auto_persist,
+                        generation: result.generation,
+                        tiff_update: result.tiff_update,
+                    });
                 }
                 Task::none()
             }
@@ -1565,7 +1720,10 @@ impl KadrjApp {
             self.edit.after_save_action = Some(PendingUnsavedAction::CloseWindow);
             return Task::none();
         }
-        if self.edit.save_dialog_generation.is_some() || self.compress.is_busy() {
+        if self.edit.save_dialog_generation.is_some()
+            || self.compress.is_busy()
+            || self.delete_page.active
+        {
             return Task::none();
         }
         if self.has_uncommitted_changes() {

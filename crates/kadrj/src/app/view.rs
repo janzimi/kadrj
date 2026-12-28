@@ -10,12 +10,13 @@ use rust_i18n::t;
 
 use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_capsule};
 use crate::compress_panel::view_compress_panel;
+use crate::delete_flow::view_delete_confirm_dialog;
 use crate::edit_canvas::{EditOverlay, EditOverlayCanvas};
 use crate::edit_flow::ActiveEditModeKind;
 use crate::edit_panels::view_active_edit_panel;
 use crate::overlays::{
-    view_active_popover, view_boundary_nav_confirm_dialog, view_delete_confirm_dialog,
-    view_edge_nav_buttons, view_floating_toolbar, view_unsaved_edits_dialog,
+    view_active_popover, view_boundary_nav_confirm_dialog, view_edge_nav_buttons,
+    view_floating_toolbar, view_unsaved_edits_dialog,
 };
 use crate::progress::view_progress_overlay;
 use crate::settings_view::{view_reset_all_confirm_dialog, view_settings_overlay};

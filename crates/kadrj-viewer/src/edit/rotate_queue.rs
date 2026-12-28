@@ -45,6 +45,8 @@ pub struct RotateSaveJob {
     pub save_id: u64,
     /// Target orientation in clockwise quarter turns (`0..4`) relative to batch start.
     pub target_turns: u8,
+    /// Incremental clockwise quarter turns (`1..=3`) relative to what is currently persisted on disk.
+    pub delta_turns: u8,
     /// `true` only for the first disk write of a coalesced batch (at most one Trash backup and one `DiskReplaceUndo`).
     pub backup_and_undo: bool,
 }
@@ -245,6 +247,7 @@ impl RotateQueue {
         self.next_save_id = self.next_save_id.saturating_add(1).max(1);
         let save_id = self.next_save_id;
         let target_turns = self.displayed_turns;
+        let delta_turns = (target_turns + 4 - self.disk_turns) % 4;
         let backup_and_undo = !self.batch_persisted;
         self.phase = RotatePhase::Saving {
             save_id,
@@ -253,6 +256,7 @@ impl RotateQueue {
         Some(RotateSaveJob {
             save_id,
             target_turns,
+            delta_turns,
             backup_and_undo,
         })
     }
@@ -307,6 +311,7 @@ mod tests {
         assert_eq!(queue.poll_due(t0 + Duration::from_millis(499)), None);
         let job1 = queue.poll_due(t0 + ROTATE_DEBOUNCE).unwrap();
         assert_eq!(job1.target_turns, 1);
+        assert_eq!(job1.delta_turns, 1);
         assert!(job1.backup_and_undo);
         assert!(queue.is_saving());
 
@@ -320,6 +325,7 @@ mod tests {
             panic!("expected follow-up save job");
         };
         assert_eq!(job2.target_turns, 3);
+        assert_eq!(job2.delta_turns, 2);
         assert!(!job2.backup_and_undo);
         assert_ne!(job1.save_id, job2.save_id);
 
@@ -377,6 +383,7 @@ mod tests {
             panic!("expected second save returning to 0");
         };
         assert_eq!(job_b.target_turns, 0);
+        assert_eq!(job_b.delta_turns, 3);
         assert!(!job_b.backup_and_undo);
         assert_eq!(
             queue.on_save_failed(job_b.save_id),

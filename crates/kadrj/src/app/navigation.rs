@@ -243,7 +243,7 @@ impl KadrjApp {
         self.page_input_value = num.to_string();
     }
 
-    pub(super) fn apply_filmstrip_auto_visibility(&mut self, is_multipage: bool) {
+    pub(crate) fn apply_filmstrip_auto_visibility(&mut self, is_multipage: bool) {
         let was_visible = self.filmstrip_visible;
         let is_pdf = self.is_pdf_active();
         if is_multipage || is_pdf {
@@ -304,7 +304,7 @@ impl KadrjApp {
         }
     }
 
-    pub(super) fn ensure_filmstrip_item_visible(&mut self, force: bool) -> Task<Message> {
+    pub(crate) fn ensure_filmstrip_item_visible(&mut self, force: bool) -> Task<Message> {
         if !self.filmstrip_visible || !self.config.ui_layout.sidebar_auto_scroll {
             return Task::none();
         }
@@ -351,14 +351,14 @@ impl KadrjApp {
         operation::scroll_to(filmstrip_scroll_id(), offset)
     }
 
-    pub(super) fn insert_tiff_thumb_ready(&mut self, page_index: usize, thumb: &RgbaFrame) {
+    pub(crate) fn insert_tiff_thumb_ready(&mut self, page_index: usize, thumb: &RgbaFrame) {
         self.tiff_thumbs.insert(
             page_index,
             ImageHandle::from_rgba(thumb.width, thumb.height, thumb.to_pixels_vec()),
         );
     }
 
-    pub(super) fn sync_tiff_page_thumbs(&mut self) {
+    pub(crate) fn sync_tiff_page_thumbs(&mut self) {
         if !self.filmstrip_visible || self.filmstrip_tab != FilmstripTab::Pages {
             self.file_thumb_worker.clear_tiff_queue();
             return;

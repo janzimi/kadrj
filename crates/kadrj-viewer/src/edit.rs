@@ -46,9 +46,10 @@ pub use rotate_queue::{
 };
 pub use save::{
     DEFAULT_EDIT_JPEG_QUALITY, OverwriteOp, SaveAsReason, SaveError, SaveFormat, SaveImageOptions,
-    SaveOutcome, SavePolicy, overwrite_policy, overwrite_policy_for, save_edited_image,
-    save_edited_image_with_progress, save_rgba_frame, save_rgba_frame_with_progress,
-    suggest_save_as_filename, with_file_save_lock,
+    SaveOutcome, SavePolicy, TiffPageSaveOutcome, delete_tiff_page_with_progress, overwrite_policy,
+    overwrite_policy_for, replace_tiff_page_with_progress, rotate_tiff_page_with_progress,
+    save_edited_image, save_edited_image_with_progress, save_rgba_frame,
+    save_rgba_frame_with_progress, suggest_save_as_filename, with_file_save_lock,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

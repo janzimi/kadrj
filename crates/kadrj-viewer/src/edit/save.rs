@@ -19,6 +19,11 @@ use kadrj_resizer::fs_ops::{
 use kadrj_resizer::image_io::flatten_to_rgb_white;
 use kadrj_resizer::jpeg_opt::{encode_jpeg_rgb_to_vec, estimate_jpeg_quality};
 use kadrj_resizer::settings::{MessageLocale, OutputFormat, ResizerSettings};
+use kadrj_resizer::tiff_io::TiffRgbaPage;
+use kadrj_resizer::tiff_write::{
+    BackupCallback, TiffWriteError, TiffWriteOutcome, delete_tiff_page, replace_tiff_page_rgba,
+    rotate_tiff_page_lossless,
+};
 
 use crate::decode::RgbaFrame;
 use crate::formats::{DetectedFormat, MediaKind, classify_path, detect_file_format};
@@ -128,6 +133,27 @@ pub struct SaveOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TiffPageSaveOutcome {
+    pub path: PathBuf,
+    pub bytes_written: u64,
+    pub page_count: usize,
+    pub is_bigtiff: bool,
+    pub backed_up_original: bool,
+}
+
+impl TiffPageSaveOutcome {
+    #[must_use]
+    pub fn into_save_outcome(self) -> SaveOutcome {
+        SaveOutcome {
+            path: self.path,
+            format: SaveFormat::Tiff,
+            bytes_written: self.bytes_written,
+            backed_up_original: self.backed_up_original,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SaveError {
     RequiresSaveAs(SaveAsReason),
     UnsupportedFormat(String),
@@ -179,9 +205,6 @@ pub fn overwrite_policy_for(
     if is_animated {
         return protected_policy(op, SaveAsReason::Animated);
     }
-    if page_count > 1 {
-        return SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer);
-    }
     if let Some(detected) = detect_file_format(path) {
         match detected.kind() {
             MediaKind::VectorSvg => return protected_policy(op, SaveAsReason::VectorSvg),
@@ -196,6 +219,9 @@ pub fn overwrite_policy_for(
         if !ext_matches {
             return SavePolicy::RequireSaveAs(SaveAsReason::ExtensionMismatch);
         }
+        if page_count > 1 && detected != DetectedFormat::Tiff {
+            return SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer);
+        }
         return SaveFormat::from_path(path).map_or(
             SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
             SavePolicy::Overwrite,
@@ -205,10 +231,19 @@ pub fn overwrite_policy_for(
         Some(MediaKind::VectorSvg) => protected_policy(op, SaveAsReason::VectorSvg),
         Some(MediaKind::Raw) => protected_policy(op, SaveAsReason::CameraRaw),
         Some(MediaKind::Pdf) => SavePolicy::RequireSaveAs(SaveAsReason::Document),
-        _ => SaveFormat::from_path(path).map_or(
+        Some(MediaKind::MultiPageTiff) => SaveFormat::from_path(path).map_or(
             SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
             SavePolicy::Overwrite,
         ),
+        _ => {
+            if page_count > 1 {
+                return SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer);
+            }
+            SaveFormat::from_path(path).map_or(
+                SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
+                SavePolicy::Overwrite,
+            )
+        }
     }
 }
 
@@ -302,15 +337,19 @@ fn encode_in_memory(
     }
 }
 
-fn backup_existing_to_trash(target_path: &Path) -> Result<bool, SaveError> {
+fn backup_existing_to_trash_raw(target_path: &Path) -> Result<bool, String> {
     if !to_fs_path(target_path).is_file() {
         return Ok(false);
     }
     match move_to_trash(target_path) {
         Ok(()) => Ok(true),
         Err(TrashError::PathNotFound(_)) => Ok(false),
-        Err(err) => Err(SaveError::BackupFailed(err.to_string())),
+        Err(err) => Err(err.to_string()),
     }
+}
+
+fn backup_existing_to_trash(target_path: &Path) -> Result<bool, SaveError> {
+    backup_existing_to_trash_raw(target_path).map_err(SaveError::BackupFailed)
 }
 
 #[derive(Clone, Copy)]
@@ -507,6 +546,116 @@ pub fn save_rgba_frame_with_progress(
     save_edited_image_with_progress(&img, target_path, options, cancel, on_progress)
 }
 
+fn map_tiff_write_error(err: TiffWriteError) -> SaveError {
+    match err {
+        TiffWriteError::Cancelled => SaveError::Cancelled,
+        TiffWriteError::BackupFailed(msg) => SaveError::BackupFailed(msg),
+        TiffWriteError::IoFailed(msg) => SaveError::IoFailed(msg),
+        TiffWriteError::PageOutOfBounds { .. }
+        | TiffWriteError::CannotDeleteLastPage
+        | TiffWriteError::InvalidFrame(_)
+        | TiffWriteError::ParseFailed(_)
+        | TiffWriteError::VerifyFailed(_) => SaveError::EncodeFailed(err.to_string()),
+    }
+}
+
+fn build_tiff_save_outcome(path: &Path, out: &TiffWriteOutcome) -> TiffPageSaveOutcome {
+    TiffPageSaveOutcome {
+        path: path.to_path_buf(),
+        bytes_written: out.bytes_written,
+        page_count: out.page_count,
+        is_bigtiff: out.is_bigtiff,
+        backed_up_original: out.backed_up_original,
+    }
+}
+
+pub fn rotate_tiff_page_with_progress(
+    target_path: &Path,
+    page_index: usize,
+    quarter_turns_cw: u8,
+    backup_original_to_trash: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u8),
+) -> Result<TiffPageSaveOutcome, SaveError> {
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
+    }
+    with_file_save_lock(target_path, || {
+        if is_cancelled(cancel) {
+            return Err(SaveError::Cancelled);
+        }
+        let mut backup_cb = backup_existing_to_trash_raw;
+        let backup = backup_original_to_trash.then_some(&mut backup_cb as BackupCallback<'_>);
+        let out = rotate_tiff_page_lossless(
+            target_path,
+            page_index,
+            quarter_turns_cw,
+            backup,
+            cancel,
+            &mut on_progress,
+        )
+        .map_err(map_tiff_write_error)?;
+        Ok(build_tiff_save_outcome(target_path, &out))
+    })
+}
+
+pub fn replace_tiff_page_with_progress(
+    frame: &RgbaFrame,
+    target_path: &Path,
+    page_index: usize,
+    backup_original_to_trash: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u8),
+) -> Result<TiffPageSaveOutcome, SaveError> {
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
+    }
+    let tiff_page = TiffRgbaPage {
+        width: frame.width,
+        height: frame.height,
+        pixels: frame.to_pixels_vec(),
+    };
+    with_file_save_lock(target_path, || {
+        if is_cancelled(cancel) {
+            return Err(SaveError::Cancelled);
+        }
+        let mut backup_cb = backup_existing_to_trash_raw;
+        let backup = backup_original_to_trash.then_some(&mut backup_cb as BackupCallback<'_>);
+        let out = replace_tiff_page_rgba(
+            target_path,
+            page_index,
+            &tiff_page,
+            backup,
+            cancel,
+            &mut on_progress,
+        )
+        .map_err(map_tiff_write_error)?;
+        Ok(build_tiff_save_outcome(target_path, &out))
+    })
+}
+
+pub fn delete_tiff_page_with_progress(
+    target_path: &Path,
+    page_index: usize,
+    backup_original_to_trash: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u8),
+) -> Result<TiffPageSaveOutcome, SaveError> {
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
+    }
+    with_file_save_lock(target_path, || {
+        if is_cancelled(cancel) {
+            return Err(SaveError::Cancelled);
+        }
+        let mut backup_cb = backup_existing_to_trash_raw;
+        let backup = backup_original_to_trash.then_some(&mut backup_cb as BackupCallback<'_>);
+        let out = delete_tiff_page(target_path, page_index, backup, cancel, &mut on_progress)
+            .map_err(map_tiff_write_error)?;
+        Ok(build_tiff_save_outcome(target_path, &out))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -514,13 +663,16 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use image::{DynamicImage, GenericImageView, Rgba, RgbaImage};
+    use tiff::encoder::TiffEncoder;
+    use tiff::encoder::colortype::RGB8;
 
     use super::{
         OverwriteOp, SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SavePolicy,
-        overwrite_policy, overwrite_policy_for, save_edited_image, save_rgba_frame_with_progress,
-        suggest_save_as_filename,
+        delete_tiff_page_with_progress, overwrite_policy, overwrite_policy_for,
+        replace_tiff_page_with_progress, rotate_tiff_page_with_progress, save_edited_image,
+        save_rgba_frame_with_progress, suggest_save_as_filename,
     };
-    use crate::decode::RgbaFrame;
+    use crate::decode::{LazyTiffDocument, RgbaFrame};
 
     static SAVE_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -567,6 +719,10 @@ mod tests {
         );
         assert_eq!(
             overwrite_policy(Path::new("scan.tif"), false, 4),
+            SavePolicy::Overwrite(SaveFormat::Tiff)
+        );
+        assert_eq!(
+            overwrite_policy(Path::new("icons.ico"), false, 4),
             SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer)
         );
         assert_eq!(
@@ -659,7 +815,7 @@ mod tests {
         );
         assert_eq!(
             overwrite_policy_for(Path::new("scan.tif"), false, 3, OverwriteOp::RotationOnly),
-            SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer)
+            SavePolicy::Overwrite(SaveFormat::Tiff)
         );
         assert_eq!(
             overwrite_policy_for(Path::new("photo.png"), false, 1, OverwriteOp::RotationOnly),
@@ -716,5 +872,52 @@ mod tests {
         );
         assert!(ok_res.is_ok());
         assert_eq!(ok_steps.last().copied(), Some(100));
+    }
+
+    #[test]
+    fn tiff_page_save_wrappers_rotate_replace_delete_and_honor_cancel() {
+        let dir = TempDir::new("tiff_wrappers");
+        let tiff_path = dir.path.join("multi.tif");
+        {
+            let mut file = fs::File::create(&tiff_path).unwrap();
+            let mut enc = TiffEncoder::new(&mut file).unwrap();
+            enc.write_image::<RGB8>(12, 8, &[200, 20, 20].repeat(12 * 8))
+                .unwrap();
+            enc.write_image::<RGB8>(16, 10, &[20, 200, 20].repeat(16 * 10))
+                .unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let rot = rotate_tiff_page_with_progress(&tiff_path, 0, 1, false, &cancel, |_| {}).unwrap();
+        assert_eq!(rot.page_count, 2);
+        assert_eq!(
+            LazyTiffDocument::open(&tiff_path)
+                .unwrap()
+                .page_dimensions(0),
+            Some((8, 12))
+        );
+
+        let replacement = RgbaFrame::new(6, 4, [40, 80, 180, 255].repeat(24)).unwrap();
+        let rep =
+            replace_tiff_page_with_progress(&replacement, &tiff_path, 1, false, &cancel, |_| {})
+                .unwrap();
+        assert_eq!(rep.page_count, 2);
+        let doc = LazyTiffDocument::open(&tiff_path).unwrap();
+        let p1 = doc.decode_page(1).unwrap();
+        assert_eq!((p1.width, p1.height), (6, 4));
+        assert_eq!(&p1.as_bytes()[0..4], &[40, 80, 180, 255]);
+
+        let pre_cancel = AtomicBool::new(true);
+        assert_eq!(
+            delete_tiff_page_with_progress(&tiff_path, 0, false, &pre_cancel, |_| {}),
+            Err(SaveError::Cancelled)
+        );
+
+        let del = delete_tiff_page_with_progress(&tiff_path, 0, false, &cancel, |_| {}).unwrap();
+        assert_eq!(del.page_count, 1);
+        let after_del = LazyTiffDocument::open(&tiff_path).unwrap();
+        assert_eq!(after_del.page_count(), 1);
+        assert_eq!(after_del.page_dimensions(0), Some((6, 4)));
+        let save_out = del.into_save_outcome();
+        assert_eq!(save_out.format, SaveFormat::Tiff);
     }
 }

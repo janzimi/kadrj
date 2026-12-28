@@ -27,11 +27,10 @@ use kadrj_viewer::{
 };
 
 use crate::app::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PDF_RESERVED};
-use crate::compress_flow::{
-    DiskReplaceUndo, backup_path_to_trash, resizer_locale, snapshot_original_for_undo,
-};
+use crate::compress_flow::{backup_path_to_trash, resizer_locale};
 use crate::edit_flow::sanitize_numeric_input;
 use crate::progress::{ActiveProgress, ProgressKind};
+use crate::undo_snapshot::{DiskReplaceUndo, UndoSnapshot, snapshot_original_for_undo_cancellable};
 
 pub(crate) type PdfCacheKey = (u32, u8);
 type CachedPdfPreviewBytes = (PdfCacheKey, Arc<Vec<u8>>);
@@ -103,7 +102,7 @@ pub struct PdfCompressCommitResult {
     pub generation: u64,
     pub source_path: PathBuf,
     pub outcome: Result<Option<PdfCommitOutcome>, String>,
-    pub undo_original_bytes: Option<Vec<u8>>,
+    pub undo_snapshot: Option<UndoSnapshot>,
     pub closed_pdf_handle: bool,
 }
 
@@ -141,7 +140,7 @@ fn format_pdf_save_err(locale: MessageLocale, err: impl std::fmt::Display) -> St
     format!("{prefix}: {err}")
 }
 
-type PdfWriteOutcome = (Option<Vec<u8>>, bool);
+type PdfWriteOutcome = (Option<UndoSnapshot>, bool);
 
 fn write_pdf_bytes_safely(
     bytes: &[u8],
@@ -151,8 +150,8 @@ fn write_pdf_bytes_safely(
         if job.cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let undo_bytes = if job.replace_original {
-            snapshot_original_for_undo(&job.source_path)
+        let undo_snapshot = if job.replace_original {
+            snapshot_original_for_undo_cancellable(&job.source_path, &job.cancel)
         } else {
             None
         };
@@ -180,17 +179,20 @@ fn write_pdf_bytes_safely(
             };
             commit_temp_file(&tmp_path, &job.output_path)
                 .map_err(|err| format_pdf_save_err(job.locale, err))?;
-            return Ok(Some((undo_bytes, backed_up)));
+            return Ok(Some((undo_snapshot, backed_up)));
         }
         save_bytes_atomic(bytes, &job.output_path)
             .map_err(|err| format_pdf_save_err(job.locale, err))?;
-        Ok(Some((undo_bytes, false)))
+        Ok(Some((undo_snapshot, false)))
     })
 }
 
 fn execute_pdf_commit(
     mut job: PdfCommitJob,
-) -> (Result<Option<PdfCommitOutcome>, String>, Option<Vec<u8>>) {
+) -> (
+    Result<Option<PdfCommitOutcome>, String>,
+    Option<UndoSnapshot>,
+) {
     let outcome_res = match job.cached.take() {
         Some(ready) => {
             job.percent.store(90, Ordering::Relaxed);
@@ -246,7 +248,7 @@ fn execute_pdf_commit(
     let write_res = write_pdf_bytes_safely(&bytes, &job);
     drop(job.pause_guard);
     match write_res {
-        Ok(Some((undo_bytes, backed_up))) => {
+        Ok(Some((undo_snapshot, backed_up))) => {
             job.percent.store(100, Ordering::Relaxed);
             (
                 Ok(Some(PdfCommitOutcome {
@@ -257,7 +259,7 @@ fn execute_pdf_commit(
                     output_bytes,
                     not_smaller: false,
                 })),
-                undo_bytes,
+                undo_snapshot,
             )
         }
         Ok(None) => (Ok(None), None),
@@ -736,12 +738,12 @@ impl KadrjApp {
         };
         Task::perform(
             async move {
-                let (outcome, undo_original_bytes) = execute_pdf_commit(job);
+                let (outcome, undo_snapshot) = execute_pdf_commit(job);
                 PdfCompressCommitResult {
                     generation,
                     source_path,
                     outcome,
-                    undo_original_bytes,
+                    undo_snapshot,
                     closed_pdf_handle: replace_original,
                 }
             },
@@ -782,12 +784,12 @@ impl KadrjApp {
             Ok(Some(out)) => {
                 self.edit.last_self_saved = Some((out.output_path.clone(), Instant::now()));
                 if out.replaced_in_place
-                    && let Some(orig_bytes) = res.undo_original_bytes
+                    && let Some(snapshot) = res.undo_snapshot
                 {
                     self.compress.push_disk_undo(DiskReplaceUndo {
                         active_path: out.output_path.clone(),
                         original_path: res.source_path,
-                        original_bytes: orig_bytes,
+                        snapshot,
                         replaced_in_place: true,
                     });
                 }

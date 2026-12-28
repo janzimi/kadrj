@@ -27,7 +27,8 @@ use kadrj_viewer::{
     ToolActionId,
 };
 
-use crate::compress_flow::{CompressEstimateResult, LiveCompressResult};
+use crate::compress_flow::{CompressEstimateResult, DiskUndoResult, LiveCompressResult};
+use crate::delete_flow::TiffPageDeleteResult;
 use crate::edit_flow::EditSaveResult;
 use crate::pdf_compress_flow::{
     PdfCompressCommitResult, PdfCompressEstimateResult, TiffPdfExportResult, TiffPdfPreviewResult,
@@ -120,6 +121,7 @@ pub enum Message {
     CancelBoundaryNav,
     ToggleDeleteDontAskAgain,
     ConfirmDeleteToTrash,
+    ConfirmDeleteTiffPage,
     CancelDeleteToTrash,
     RunToolAction(ToolActionId),
     ToggleSlideshow,
@@ -258,6 +260,7 @@ pub enum Message {
     SaveAsDialogPicked(Option<PathBuf>),
     EditSaveCompleted(EditSaveResult),
     RotateSaveCompleted(RotateSaveResult),
+    TiffPageDeleteCompleted(TiffPageDeleteResult),
     CompressEstimateReady(CompressEstimateResult),
     CompressPreviewAllocated {
         seq: u64,
@@ -268,6 +271,7 @@ pub enum Message {
     },
     CompressSaveAsPicked(Option<PathBuf>),
     LiveCompressCompleted(LiveCompressResult),
+    DiskUndoCompleted(DiskUndoResult),
     UnsavedEditsSave,
     UnsavedEditsDiscard,
     UnsavedEditsCancel,
@@ -524,6 +528,10 @@ impl FrameTransitionState {
     pub(crate) fn pending_displayed(&self) -> Option<&RgbaFrame> {
         self.pending_image.as_ref().map(|p| &p.transformed)
     }
+
+    pub(crate) fn clear_pending_image(&mut self) {
+        self.pending_image = None;
+    }
 }
 
 pub struct AppBoot {
@@ -579,13 +587,6 @@ pub(crate) struct PendingBoundaryNav {
     pub(crate) file_name: String,
     pub(crate) target_page: TargetPage,
     pub(crate) forward: bool,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct PendingDeleteConfirm {
-    pub(crate) file_name: String,
-    pub(crate) page_count: usize,
-    pub(crate) dont_ask_again: bool,
 }
 
 pub(crate) struct TiffRuntime {

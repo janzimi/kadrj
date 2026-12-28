@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use kadrj_resizer::resize_rgba_raw;
 use kadrj_resizer::tiff_io::{
     self, TiffDocumentIndex, TiffRgbaPage, decode_tiff_first_page, decode_tiff_page_indexed,
-    open_tiff_indexed_with_first_page,
+    index_tiff_document, open_tiff_indexed_with_first_page,
 };
 
 use crate::preloader::{DirectionTracker, build_priority_window};
@@ -115,6 +115,65 @@ impl LazyTiffDocument {
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
         self.first_page.estimated_bytes()
+    }
+
+    #[must_use]
+    pub fn make_page_thumb(frame: &RgbaFrame) -> RgbaFrame {
+        make_tiff_thumb(frame)
+    }
+
+    pub fn reindex_after_page_edit(
+        &self,
+        edited_page: usize,
+        updated_frame: Option<RgbaFrame>,
+    ) -> Result<Self, DecodeError> {
+        let index = index_tiff_document(&self.path).map_err(DecodeError::new)?;
+        let (first_page, first_thumb) = if edited_page == 0 {
+            let frame = if let Some(ready) = updated_frame {
+                ready
+            } else {
+                let raw =
+                    decode_tiff_page_indexed(&self.path, &index, 0).map_err(DecodeError::new)?;
+                into_rgba_frame(raw)?
+            };
+            let thumb = make_tiff_thumb(&frame);
+            (frame, thumb)
+        } else {
+            (self.first_page.clone(), self.first_thumb.clone())
+        };
+        Ok(Self {
+            path: self.path.clone(),
+            index: Arc::new(index),
+            first_page,
+            first_thumb,
+        })
+    }
+
+    pub fn reindex_after_page_delete(
+        &self,
+        deleted_page: usize,
+        replacement_first: Option<RgbaFrame>,
+    ) -> Result<Self, DecodeError> {
+        let index = index_tiff_document(&self.path).map_err(DecodeError::new)?;
+        let (first_page, first_thumb) = if deleted_page == 0 {
+            let frame = if let Some(ready) = replacement_first {
+                ready
+            } else {
+                let raw =
+                    decode_tiff_page_indexed(&self.path, &index, 0).map_err(DecodeError::new)?;
+                into_rgba_frame(raw)?
+            };
+            let thumb = make_tiff_thumb(&frame);
+            (frame, thumb)
+        } else {
+            (self.first_page.clone(), self.first_thumb.clone())
+        };
+        Ok(Self {
+            path: self.path.clone(),
+            index: Arc::new(index),
+            first_page,
+            first_thumb,
+        })
     }
 
     pub fn decode_page(&self, page_index: usize) -> Result<RgbaFrame, DecodeError> {
@@ -450,6 +509,78 @@ impl TiffPageCache {
             || guard.queue.iter().any(|job| job.page_index == page_index)
     }
 
+    pub fn update_document_after_page_edit(
+        &mut self,
+        generation: u64,
+        doc: LazyTiffDocument,
+        edited_page: usize,
+        updated_frame: Option<RgbaFrame>,
+        focus_page: usize,
+    ) {
+        let total = doc.page_count();
+        let target = focus_page.min(total.saturating_sub(1));
+        let mut guard = self.shared.lock_state();
+        if guard.generation != generation {
+            return;
+        }
+        guard.doc_seq = guard.doc_seq.saturating_add(1);
+        guard.doc = Some(doc);
+        guard.queue.clear();
+        guard.ready_events.clear();
+        if let Some(frame) = updated_frame {
+            guard.insert_cached(edited_page, frame);
+        } else if let Some(removed) = guard.cache.remove(&edited_page) {
+            guard.cached_bytes = guard.cached_bytes.saturating_sub(removed.bytes);
+        }
+        if guard.schedule_window(target, self.direction.reversed) {
+            self.shared.wake.notify_one();
+        }
+    }
+
+    pub fn update_document_after_page_delete(
+        &mut self,
+        generation: u64,
+        doc: LazyTiffDocument,
+        deleted_page: usize,
+        focus_page: usize,
+    ) {
+        let total = doc.page_count();
+        let target = focus_page.min(total.saturating_sub(1));
+        let first_frame = doc.first_page().clone();
+        self.direction.reset();
+        self.direction.record_focus(target, total, false);
+
+        let mut guard = self.shared.lock_state();
+        if guard.generation != generation {
+            return;
+        }
+        guard.doc_seq = guard.doc_seq.saturating_add(1);
+        guard.doc = Some(doc);
+        guard.queue.clear();
+        guard.ready_events.clear();
+
+        let old_cache = std::mem::take(&mut guard.cache);
+        let mut shifted = HashMap::with_capacity(old_cache.len());
+        let mut bytes_sum = 0usize;
+        for (idx, entry) in old_cache {
+            if idx < deleted_page {
+                bytes_sum = bytes_sum.saturating_add(entry.bytes);
+                shifted.insert(idx, entry);
+            } else if idx > deleted_page {
+                bytes_sum = bytes_sum.saturating_add(entry.bytes);
+                shifted.insert(idx - 1, entry);
+            }
+        }
+        guard.cache = shifted;
+        guard.cached_bytes = bytes_sum;
+        if !guard.cache.contains_key(&0) {
+            guard.insert_cached(0, first_frame);
+        }
+        if guard.schedule_window(target, self.direction.reversed) {
+            self.shared.wake.notify_one();
+        }
+    }
+
     pub fn close_document(&mut self) {
         self.direction.reset();
         let mut guard = self.shared.lock_state();
@@ -718,5 +849,61 @@ mod tests {
         assert_eq!(cache.cached_bytes(), 0);
         assert!(cache.get_cached(7, 4).is_none());
         assert!(!cache.is_page_scheduled(7, 4));
+    }
+
+    #[test]
+    fn selective_reindex_and_cache_update_preserve_untouched_pages_on_edit_and_delete() {
+        let dir = TempDir::new("selective_update");
+        let tiff_path = dir.path.join("three.tif");
+        {
+            let mut file = File::create(&tiff_path).unwrap();
+            let mut enc = TiffEncoder::new(&mut file).unwrap();
+            enc.write_image::<RGB8>(12, 8, &[220, 10, 10].repeat(12 * 8))
+                .unwrap();
+            enc.write_image::<RGB8>(16, 10, &[10, 220, 10].repeat(16 * 10))
+                .unwrap();
+            enc.write_image::<RGB8>(10, 14, &[10, 10, 220].repeat(10 * 14))
+                .unwrap();
+        }
+
+        let doc = LazyTiffDocument::open(&tiff_path).unwrap();
+        let mut cache = TiffPageCache::spawn(64 * 1024);
+        cache.open_document(9, doc.clone(), 1);
+        wait_until(Duration::from_secs(2), || {
+            let _ = cache.poll_events();
+            cache.get_cached(9, 1).is_some() && cache.get_cached(9, 2).is_some()
+        });
+        let orig_first_ptr = cache.get_cached(9, 0).unwrap().pixels.as_ptr();
+        let orig_third_ptr = cache.get_cached(9, 2).unwrap().pixels.as_ptr();
+
+        // Rotate page 1 on disk and selectively update without re-decoding page 0 or 2.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        kadrj_resizer::rotate_tiff_page_lossless(&tiff_path, 1, 1, None, &cancel, |_| {}).unwrap();
+        let edited_doc = doc.reindex_after_page_edit(1, None).unwrap();
+        assert_eq!(edited_doc.page_dimensions(1), Some((10, 16)));
+        let rotated_frame = edited_doc.decode_page(1).unwrap();
+        cache.update_document_after_page_edit(9, edited_doc.clone(), 1, Some(rotated_frame), 1);
+
+        assert_eq!(
+            cache.get_cached(9, 0).unwrap().pixels.as_ptr(),
+            orig_first_ptr
+        );
+        assert_eq!(
+            cache.get_cached(9, 2).unwrap().pixels.as_ptr(),
+            orig_third_ptr
+        );
+        assert_eq!(
+            cache.get_cached(9, 1).map(|f| (f.width, f.height)),
+            Some((10, 16))
+        );
+
+        // Delete page 1 on disk: cached page 2 shifts directly to index 1 with same buffer.
+        kadrj_resizer::delete_tiff_page(&tiff_path, 1, None, &cancel, |_| {}).unwrap();
+        let shrunk_doc = edited_doc.reindex_after_page_delete(1, None).unwrap();
+        assert_eq!(shrunk_doc.page_count(), 2);
+        cache.update_document_after_page_delete(9, shrunk_doc, 1, 1);
+        let shifted = cache.get_cached(9, 1).unwrap();
+        assert_eq!(shifted.pixels.as_ptr(), orig_third_ptr);
+        assert_eq!((shifted.width, shifted.height), (10, 14));
     }
 }

@@ -5,12 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use iced::Task;
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
 use kadrj_platform::{ResolvedLanguage, TrashError, move_to_trash, normalize_file_state_key};
-use kadrj_resizer::fs_ops::{remove_file_force, save_bytes_atomic, to_fs_path};
+use kadrj_resizer::fs_ops::{remove_file_force, to_fs_path};
 use kadrj_resizer::{
     DynamicImage, LiveCommitOutcome, LiveEncoded, MessageLocale, OutputFormat, commit_live_encoded,
     commit_live_encoded_with_backup, commit_live_to_path, decode_live_preview_rgba,
@@ -19,7 +20,7 @@ use kadrj_resizer::{
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CompressSession, CompressSourceInfo, DecodedMedia, FolderWatcher, ResizePreset,
-    ResizePresetAxis, ResizeUnits, RgbaFrame, SaveAsReason, SavePolicy, TargetPage,
+    ResizePresetAxis, ResizeUnits, RgbaFrame, SaveAsReason, SaveError, SavePolicy, TargetPage,
     TiffPdfExportSession, WatchPauseGuard, format_bytes_compact, format_delta_label,
     format_quick_badge, overwrite_policy, read_properties, rgba_frame_to_dynamic,
     with_file_save_lock,
@@ -30,13 +31,17 @@ use crate::app::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PendingImageZoom};
 use crate::edit_flow::{ActiveEditModeKind, PendingUnsavedAction, sanitize_numeric_input};
 use crate::pdf_compress_flow::PdfCompressPanelState;
 use crate::pdf_export_flow::PdfExportPanelState;
-use crate::progress::ActiveProgress;
+use crate::progress::{ActiveProgress, ProgressKind};
 use crate::rotate_flow::AfterRotateFlush;
+use crate::undo_snapshot::{
+    DiskReplaceUndo, UndoSnapshot, restore_snapshot_to_path_with_progress,
+    snapshot_original_for_undo,
+};
 
 const ESTIMATE_DEBOUNCE_FAST_MS: u64 = 90;
 const ESTIMATE_DEBOUNCE_AVIF_MS: u64 = 280;
-const MAX_DISK_UNDO_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_DISK_UNDO_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DISK_UNDO_RAM_BYTES: usize = 128 * 1024 * 1024;
+const MAX_DISK_UNDO_TEMP_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_DISK_UNDO_ENTRIES: usize = 16;
 
 pub(crate) type EncodeKey = (u32, u32, OutputFormat, u8);
@@ -126,20 +131,14 @@ impl CompressReopenSpec {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct DiskReplaceUndo {
-    pub(crate) active_path: PathBuf,
-    pub(crate) original_path: PathBuf,
-    pub(crate) original_bytes: Vec<u8>,
-    pub(crate) replaced_in_place: bool,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct CompressState {
     pub(crate) panel: Option<CompressPanelState>,
     pub(crate) pdf_panel: Option<PdfCompressPanelState>,
     pub(crate) pdf_export: Option<PdfExportPanelState>,
     disk_undos: Vec<DiskReplaceUndo>,
+    pub(crate) undo_restoring: bool,
+    pub(crate) undo_restore_progress: Option<ActiveProgress>,
     next_seq: u64,
 }
 
@@ -154,15 +153,17 @@ impl CompressState {
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        self.panel.as_ref().is_some_and(|p| {
-            p.committing
-                || p.save_as_generation.is_some()
-                || p.tiff_exporting
-                || p.tiff_save_as_generation.is_some()
-        }) || self
-            .pdf_panel
-            .as_ref()
-            .is_some_and(|p| p.committing || p.save_as_generation.is_some())
+        self.undo_restoring
+            || self.panel.as_ref().is_some_and(|p| {
+                p.committing
+                    || p.save_as_generation.is_some()
+                    || p.tiff_exporting
+                    || p.tiff_save_as_generation.is_some()
+            })
+            || self
+                .pdf_panel
+                .as_ref()
+                .is_some_and(|p| p.committing || p.save_as_generation.is_some())
             || self
                 .pdf_export
                 .as_ref()
@@ -170,24 +171,28 @@ impl CompressState {
     }
 
     pub(crate) fn has_pending_work(&self) -> bool {
-        self.panel.as_ref().is_some_and(|p| {
-            p.estimate_due.is_some()
-                || p.in_flight_seq.is_some()
-                || p.estimating
-                || p.committing
-                || p.tiff_exporting
-                || p.tiff_preview_in_flight.is_some()
-                || p.tiff_preview_progress.is_some()
-                || p.tiff_export_progress.is_some()
-        }) || self.pdf_panel.as_ref().is_some_and(|p| {
-            p.estimating
-                || p.committing
-                || p.estimate_progress.is_some()
-                || p.commit_progress.is_some()
-        }) || self
-            .pdf_export
-            .as_ref()
-            .is_some_and(|p| p.exporting || p.progress.is_some())
+        self.undo_restoring
+            || self.undo_restore_progress.is_some()
+            || self.panel.as_ref().is_some_and(|p| {
+                p.estimate_due.is_some()
+                    || p.in_flight_seq.is_some()
+                    || p.estimating
+                    || p.committing
+                    || p.tiff_exporting
+                    || p.tiff_preview_in_flight.is_some()
+                    || p.tiff_preview_progress.is_some()
+                    || p.tiff_export_progress.is_some()
+            })
+            || self.pdf_panel.as_ref().is_some_and(|p| {
+                p.estimating
+                    || p.committing
+                    || p.estimate_progress.is_some()
+                    || p.commit_progress.is_some()
+            })
+            || self
+                .pdf_export
+                .as_ref()
+                .is_some_and(|p| p.exporting || p.progress.is_some())
     }
 
     pub(crate) fn close_panel(&mut self) {
@@ -241,13 +246,19 @@ impl CompressState {
     pub(crate) fn push_disk_undo(&mut self, undo: DiskReplaceUndo) {
         self.disk_undos.push(undo);
         while self.disk_undos.len() > 1 {
-            let total_bytes: usize = self
+            let ram_bytes: usize = self
                 .disk_undos
                 .iter()
-                .map(|entry| entry.original_bytes.len())
+                .map(|entry| entry.snapshot.memory_bytes())
+                .sum();
+            let temp_bytes: u64 = self
+                .disk_undos
+                .iter()
+                .map(|entry| entry.snapshot.temp_file_bytes())
                 .sum();
             if self.disk_undos.len() <= MAX_DISK_UNDO_ENTRIES
-                && total_bytes <= MAX_DISK_UNDO_TOTAL_BYTES
+                && ram_bytes <= MAX_DISK_UNDO_RAM_BYTES
+                && temp_bytes <= MAX_DISK_UNDO_TEMP_BYTES
             {
                 break;
             }
@@ -286,6 +297,10 @@ impl CompressState {
         self.disk_undos
             .retain(|undo| to_fs_path(&undo.active_path).is_file());
     }
+
+    pub(crate) fn clear_all_disk_undos(&mut self) {
+        self.disk_undos.clear();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -305,8 +320,17 @@ pub struct LiveCompressResult {
     pub from_edit_flow: bool,
     pub source_path: Option<PathBuf>,
     pub outcome: Result<LiveCommitOutcome, String>,
-    pub undo_original_bytes: Option<Vec<u8>>,
+    pub undo_snapshot: Option<UndoSnapshot>,
     pub committed_frame: Option<RgbaFrame>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskUndoResult {
+    pub generation: u64,
+    pub restore_page: usize,
+    pub was_pdf: bool,
+    pub undo: DiskReplaceUndo,
+    pub outcome: Result<(), SaveError>,
 }
 
 struct LiveCommitJob {
@@ -326,7 +350,7 @@ struct LiveCommitJob {
 
 struct LiveCommitExec {
     outcome: Result<LiveCommitOutcome, String>,
-    undo_bytes: Option<Vec<u8>>,
+    undo_snapshot: Option<UndoSnapshot>,
     committed_frame: Option<RgbaFrame>,
 }
 
@@ -379,17 +403,8 @@ pub(crate) fn backup_path_to_trash(path: &Path) -> Result<bool, String> {
     }
 }
 
-pub(crate) fn snapshot_original_for_undo(source: &Path) -> Option<Vec<u8>> {
-    let fs_src = to_fs_path(source);
-    let meta = fs::metadata(&fs_src).ok()?;
-    if !meta.is_file() || meta.len() > MAX_DISK_UNDO_BYTES {
-        return None;
-    }
-    fs::read(&fs_src).ok()
-}
-
 fn execute_live_commit(job: LiveCommitJob) -> LiveCommitExec {
-    let mut undo_bytes = None;
+    let mut undo_snapshot = None;
     let encoded = if let Some(ready) = job.cached_encoded {
         ready
     } else {
@@ -404,7 +419,7 @@ fn execute_live_commit(job: LiveCommitJob) -> LiveCommitExec {
                     .locale
                     .pick("Некорректный буфер изображения", "Invalid image buffer")
                     .to_string()),
-                undo_bytes: None,
+                undo_snapshot: None,
                 committed_frame: None,
             };
         };
@@ -414,7 +429,7 @@ fn execute_live_commit(job: LiveCommitJob) -> LiveCommitExec {
                 drop(job.pause_guard);
                 return LiveCommitExec {
                     outcome: Err(err),
-                    undo_bytes: None,
+                    undo_snapshot: None,
                     committed_frame: None,
                 };
             }
@@ -437,7 +452,7 @@ fn execute_live_commit(job: LiveCommitJob) -> LiveCommitExec {
     } else if let Some(source) = &job.source_path {
         with_file_save_lock(source, || {
             if job.replace_original {
-                undo_bytes = snapshot_original_for_undo(source);
+                undo_snapshot = snapshot_original_for_undo(source);
             }
             if job.replace_original && job.backup_original_to_trash {
                 commit_live_encoded_with_backup(
@@ -466,7 +481,7 @@ fn execute_live_commit(job: LiveCommitJob) -> LiveCommitExec {
     drop(job.pause_guard);
     LiveCommitExec {
         outcome,
-        undo_bytes,
+        undo_snapshot,
         committed_frame,
     }
 }
@@ -474,16 +489,16 @@ fn execute_live_commit(job: LiveCommitJob) -> LiveCommitExec {
 fn build_disk_undo_and_note(
     outcome: &LiveCommitOutcome,
     source_path: Option<&Path>,
-    undo_original_bytes: Option<Vec<u8>>,
+    undo_snapshot: Option<UndoSnapshot>,
     show_hints: bool,
 ) -> (Option<DiskReplaceUndo>, ReplaceToastNote) {
     let disk_undo = if outcome.replaced_in_place || outcome.removed_original {
         source_path
-            .zip(undo_original_bytes)
-            .map(|(orig_path, original_bytes)| DiskReplaceUndo {
+            .zip(undo_snapshot)
+            .map(|(orig_path, snapshot)| DiskReplaceUndo {
                 active_path: outcome.output_path.clone(),
                 original_path: orig_path.to_path_buf(),
-                original_bytes,
+                snapshot,
                 replaced_in_place: outcome.replaced_in_place,
             })
     } else {
@@ -1320,6 +1335,7 @@ impl KadrjApp {
             }
             Message::CompressSaveAsPicked(path) => Some(self.handle_compress_save_as_picked(path)),
             Message::LiveCompressCompleted(res) => Some(self.handle_live_compress_completed(res)),
+            Message::DiskUndoCompleted(res) => Some(self.handle_disk_undo_completed(res)),
             other => {
                 *slot = Some(other);
                 self.try_update_pdf_and_tiff_message(slot)
@@ -1460,7 +1476,7 @@ impl KadrjApp {
                     from_edit_flow,
                     source_path,
                     outcome: exec.outcome,
-                    undo_original_bytes: exec.undo_bytes,
+                    undo_snapshot: exec.undo_snapshot,
                     committed_frame: exec.committed_frame,
                 }
             },
@@ -1662,7 +1678,7 @@ impl KadrjApp {
                 let (disk_undo, toast_note) = build_disk_undo_and_note(
                     &outcome,
                     result.source_path.as_deref(),
-                    result.undo_original_bytes,
+                    result.undo_snapshot,
                     self.config.show_hints,
                 );
                 if let Some(undo) = disk_undo {
@@ -1761,71 +1777,119 @@ impl KadrjApp {
     }
 
     pub(crate) fn undo_compress_disk_replace(&mut self) -> Option<Task<Message>> {
+        if self.compress.undo_restoring {
+            return Some(Task::none());
+        }
         let active = self.active_path.as_deref()?;
         if !to_fs_path(active).is_file() {
             self.compress.clear_disk_undo_for_path(active);
             return None;
         }
         let undo = self.compress.pop_disk_undo_for(active)?;
-        let locale = resizer_locale(self.config.resolved_language());
+        let generation = self.media_generation;
+        let restore_page = self.current_page;
         let was_pdf = self.is_pdf_active();
         if was_pdf {
             self.pdf_cache.close_document();
         }
         let pause_guard = self.watcher.as_ref().map(FolderWatcher::pause);
         self.edit.last_self_saved = Some((undo.original_path.clone(), Instant::now()));
-        let restore_res = with_file_save_lock(&undo.original_path, || {
-            save_bytes_atomic(&undo.original_bytes, &undo.original_path)
-                .map_err(|err| err.to_string())?;
-            if !undo.replaced_in_place {
-                let _ = remove_file_force(&undo.active_path);
-            }
-            Ok::<(), String>(())
-        });
-        drop(pause_guard);
-        match restore_res {
-            Ok(()) => {
-                self.preloader.invalidate_path(&undo.active_path);
-                self.preloader.invalidate_path(&undo.original_path);
-                if !undo.replaced_in_place || self.is_pdf_active() {
-                    self.file_thumbs.remove(&undo.active_path);
+        let progress = ActiveProgress::start(ProgressKind::Restoring);
+        let percent = Arc::clone(&progress.percent);
+        let cancel = Arc::clone(&progress.cancel_flag);
+        self.compress.undo_restoring = true;
+        self.compress.undo_restore_progress = Some(progress);
+
+        Some(Task::perform(
+            async move {
+                let outcome = restore_snapshot_to_path_with_progress(
+                    &undo.snapshot,
+                    &undo.original_path,
+                    &cancel,
+                    |pct| percent.store(pct, Ordering::Relaxed),
+                )
+                .map(|_| {
+                    if !undo.replaced_in_place
+                        && normalize_file_state_key(&undo.active_path)
+                            != normalize_file_state_key(&undo.original_path)
+                    {
+                        let _ = remove_file_force(&undo.active_path);
+                    }
+                });
+                drop(pause_guard);
+                DiskUndoResult {
+                    generation,
+                    restore_page,
+                    was_pdf,
+                    undo,
+                    outcome,
                 }
-                if self.is_pdf_active() {
-                    self.file_thumbs.remove(&undo.original_path);
+            },
+            Message::DiskUndoCompleted,
+        ))
+    }
+
+    pub(crate) fn handle_disk_undo_completed(&mut self, result: DiskUndoResult) -> Task<Message> {
+        self.compress.undo_restoring = false;
+        self.compress.undo_restore_progress = None;
+        let locale = resizer_locale(self.config.resolved_language());
+        match result.outcome {
+            Ok(()) => {
+                self.edit.last_self_saved =
+                    Some((result.undo.original_path.clone(), Instant::now()));
+                self.preloader.invalidate_path(&result.undo.active_path);
+                self.preloader.invalidate_path(&result.undo.original_path);
+                if !result.undo.replaced_in_place || result.was_pdf {
+                    self.file_thumbs.remove(&result.undo.active_path);
+                }
+                if result.was_pdf {
+                    self.file_thumbs.remove(&result.undo.original_path);
                 } else {
-                    self.file_thumb_worker.refresh(&undo.original_path);
+                    self.file_thumb_worker.refresh(&result.undo.original_path);
                 }
                 self.show_toast(
                     ToastTone::Info,
                     locale.pick("Оригинал восстановлен", "Original restored"),
                     None,
                 );
-                if undo.replaced_in_place {
-                    Some(
-                        self.begin_load_file(
-                            undo.original_path,
-                            TargetPage::Exact(self.current_page),
-                        ),
-                    )
-                } else {
-                    let preserve = self.take_edit_mode_for_file_switch();
-                    self.edit.active_tool = None;
-                    self.compress.close_panel();
-                    self.edit.pending_reopen_mode = preserve;
-                    Some(self.open_target_path(undo.original_path, true))
+                if result.generation != self.media_generation {
+                    if !result.undo.replaced_in_place
+                        && let Some(dir) = self.catalog.dir().map(Path::to_path_buf)
+                    {
+                        self.spawn_folder_scan(dir, self.active_path.clone());
+                    }
+                    return Task::none();
                 }
+                if result.undo.replaced_in_place {
+                    return self.begin_load_file(
+                        result.undo.original_path,
+                        TargetPage::Exact(result.restore_page),
+                    );
+                }
+                let preserve = self.take_edit_mode_for_file_switch();
+                self.edit.active_tool = None;
+                self.compress.close_panel();
+                self.edit.pending_reopen_mode = preserve;
+                self.open_target_path(result.undo.original_path, true)
             }
-            Err(err) => {
-                if was_pdf {
+            Err(SaveError::Cancelled) => {
+                if result.was_pdf && result.generation == self.media_generation {
                     self.reopen_pdf_handle_silently();
                 }
-                self.compress.push_disk_undo(undo);
+                self.compress.push_disk_undo(result.undo);
+                Task::none()
+            }
+            Err(err) => {
+                if result.was_pdf && result.generation == self.media_generation {
+                    self.reopen_pdf_handle_silently();
+                }
+                self.compress.push_disk_undo(result.undo);
                 self.show_toast(
                     ToastTone::Danger,
                     locale.pick("Не удалось вернуть оригинал", "Failed to restore original"),
-                    Some(err),
+                    Some(err.to_string()),
                 );
-                Some(Task::none())
+                Task::none()
             }
         }
     }

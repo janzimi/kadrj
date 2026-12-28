@@ -14,7 +14,9 @@ pub mod pipeline;
 pub mod preview_decode;
 pub mod resize;
 pub mod settings;
+pub mod tiff_export;
 pub mod tiff_io;
+pub mod tiff_write;
 pub mod transform;
 
 pub use image::DynamicImage;
@@ -36,12 +38,18 @@ pub use resize::resize_rgba_raw;
 pub use settings::{
     BatchMode, BatchOptions, BatchSummary, MessageLocale, OutputFormat, ResizeMode, ResizerSettings,
 };
+pub use tiff_export::{
+    TiffToImagesOutcome, TiffToImagesRequest, TiffToImagesTarget, TiffToPdfOutcome,
+    TiffToPdfRequest, export_tiff_to_images_with_progress, export_tiff_to_pdf_with_progress,
+};
 pub use tiff_io::{
-    TiffDocumentIndex, TiffPageInfo, TiffRgbaPage, TiffToImagesOutcome, TiffToImagesRequest,
-    TiffToImagesTarget, TiffToPdfOutcome, TiffToPdfRequest, decode_tiff_first_page,
-    decode_tiff_page, decode_tiff_page_indexed, export_tiff_to_images_with_progress,
-    export_tiff_to_pdf_with_progress, index_tiff_document, index_tiff_pages,
+    TiffDocumentIndex, TiffPageInfo, TiffRgbaPage, decode_tiff_first_page, decode_tiff_page,
+    decode_tiff_page_indexed, index_tiff_document, index_tiff_pages,
     open_tiff_indexed_with_first_page, probe_tiff_dimensions,
+};
+pub use tiff_write::{
+    TiffWriteError, TiffWriteOutcome, compose_exif_orientation, delete_tiff_page,
+    replace_tiff_page_rgba, rotate_tiff_page_lossless,
 };
 
 pub const CRATE_NAME: &str = "kadrj-resizer";

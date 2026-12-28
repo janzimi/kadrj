@@ -552,7 +552,7 @@ impl KadrjApp {
             }
             keyboard::key::Physical::Code(
                 keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
-            ) if self.held_modifiers == Modifiers::NONE => self.confirm_delete_to_trash(),
+            ) if self.held_modifiers == Modifiers::NONE => self.handle_delete_dialog_enter(),
             _ => Task::none(),
         }
     }
@@ -972,6 +972,8 @@ impl KadrjApp {
     fn flush_before_exit(&mut self) {
         self.timers.file_states_save = None;
         self.timers.window_placement_save = None;
+        self.rotate.reset();
+        self.compress.clear_all_disk_undos();
         self.record_active_file_state();
         let _ = self.file_states.flush_and_save();
         self.record_window_placement();

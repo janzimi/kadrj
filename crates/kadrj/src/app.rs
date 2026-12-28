@@ -9,9 +9,10 @@ mod types;
 mod view;
 mod window_input;
 
+pub(crate) use self::media::{TiffEditUpdate, reindex_tiff_after_edit_bg};
 pub use self::types::{AppBoot, FilmstripTab, Message, PopoverKind};
 pub(crate) use self::types::{
-    GPU_SYNC_UPLOAD_LIMIT, PDF_RESERVED, PendingBoundaryNav, PendingDeleteConfirm, PendingImageZoom,
+    GPU_SYNC_UPLOAD_LIMIT, PDF_RESERVED, PendingBoundaryNav, PendingImageZoom,
 };
 
 use self::types::{
@@ -46,6 +47,7 @@ use kadrj_viewer::{
 use rust_i18n::t;
 
 use crate::compress_flow::CompressState;
+use crate::delete_flow::{DeletePageState, PendingDeleteConfirm};
 use crate::edit_flow::EditState;
 use crate::rotate_flow::RotateState;
 use crate::settings_view::SettingsTab;
@@ -94,6 +96,7 @@ pub struct KadrjApp {
     pub(crate) edit: EditState,
     pub(crate) rotate: RotateState,
     pub(crate) compress: CompressState,
+    pub(crate) delete_page: DeletePageState,
     pub(crate) active_properties: Option<MediaProperties>,
     pub(crate) media_generation: u64,
     pub(crate) load_error: Option<String>,
@@ -328,6 +331,7 @@ impl KadrjApp {
             edit: EditState::default(),
             rotate: RotateState::default(),
             compress: CompressState::default(),
+            delete_page: DeletePageState::default(),
             active_properties: None,
             media_generation: 0,
             load_error: None,
@@ -776,7 +780,9 @@ impl KadrjApp {
         if let Some(task) = self.poll_compress_debounce(now) {
             tasks.push(task);
         }
-        if let Some(task) = self.poll_rotate_debounce(now) {
+        if self.pending_delete_confirm.is_none()
+            && let Some(task) = self.poll_rotate_debounce(now)
+        {
             tasks.push(task);
         }
         self.sync_progress_overlay(now);
@@ -928,12 +934,15 @@ impl KadrjApp {
                 Task::none()
             }
             Message::ToggleDeleteDontAskAgain => {
-                if let Some(pending) = self.pending_delete_confirm.as_mut() {
+                if let Some(pending) = self.pending_delete_confirm.as_mut()
+                    && pending.shows_dont_ask_checkbox()
+                {
                     pending.dont_ask_again = !pending.dont_ask_again;
                 }
                 Task::none()
             }
             Message::ConfirmDeleteToTrash => self.confirm_delete_to_trash(),
+            Message::ConfirmDeleteTiffPage => self.confirm_delete_tiff_page(),
             Message::CancelDeleteToTrash => {
                 self.pending_delete_confirm = None;
                 Task::none()

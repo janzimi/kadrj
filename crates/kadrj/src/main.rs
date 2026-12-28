@@ -6,6 +6,7 @@ mod app;
 mod bottom_bar;
 mod compress_flow;
 mod compress_panel;
+mod delete_flow;
 mod edit_canvas;
 mod edit_flow;
 mod edit_panels;
@@ -22,6 +23,7 @@ mod settings_view;
 mod sidebars;
 mod thumb_worker;
 mod top_bar;
+mod undo_snapshot;
 mod viewer_canvas;
 
 use std::path::PathBuf;
