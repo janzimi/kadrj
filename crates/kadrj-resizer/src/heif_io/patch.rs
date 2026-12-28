@@ -297,6 +297,7 @@ fn replace_or_append_ipma_irot(
                     .rev()
                     .find(|a| a.property_index == old_idx)
                 {
+                    assoc.essential = true;
                     assoc.property_index = new_prop_idx;
                     return Ok(());
                 }
@@ -309,7 +310,7 @@ fn replace_or_append_ipma_irot(
                 return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
             }
             entry.associations.push(IpmaAssoc {
-                essential: false,
+                essential: true,
                 property_index: new_prop_idx,
             });
             return Ok(());
@@ -332,7 +333,7 @@ fn replace_or_append_ipma_irot(
         last_ipma.entries.push(IpmaEntry {
             item_id,
             associations: vec![IpmaAssoc {
-                essential: false,
+                essential: true,
                 property_index: new_prop_idx,
             }],
         });
@@ -644,7 +645,11 @@ fn probe_primary_dimensions(bytes: &[u8]) -> Result<(u32, u32), HeifError> {
     Ok((handle.width(), handle.height()))
 }
 
-fn verify_heif_bytes(bytes: &[u8], expected_dims: (u32, u32)) -> Result<(), HeifError> {
+fn verify_heif_bytes(
+    bytes: &[u8],
+    expected_dims: (u32, u32),
+    full_decode: bool,
+) -> Result<(), HeifError> {
     let _ = inspect_heif_bytes(bytes)?;
     let probed_dims = probe_primary_dimensions(bytes)?;
     if probed_dims != expected_dims {
@@ -652,13 +657,15 @@ fn verify_heif_bytes(bytes: &[u8], expected_dims: (u32, u32)) -> Result<(), Heif
             "expected {expected_dims:?} from libheif header, got {probed_dims:?}"
         )));
     }
-    let decoded = decode_heif_bytes(bytes, MessageLocale::En)
-        .map_err(|err| HeifError::VerifyFailed(format!("libheif decode failed: {err}")))?;
-    let actual_dims = (decoded.width(), decoded.height());
-    if actual_dims != expected_dims {
-        return Err(HeifError::VerifyFailed(format!(
-            "expected {expected_dims:?} from libheif decode, got {actual_dims:?}"
-        )));
+    if full_decode {
+        let decoded = decode_heif_bytes(bytes, MessageLocale::En)
+            .map_err(|err| HeifError::VerifyFailed(format!("libheif decode failed: {err}")))?;
+        let actual_dims = (decoded.width(), decoded.height());
+        if actual_dims != expected_dims {
+            return Err(HeifError::VerifyFailed(format!(
+                "expected {expected_dims:?} from libheif decode, got {actual_dims:?}"
+            )));
+        }
     }
     Ok(())
 }
@@ -705,7 +712,7 @@ pub fn rotate_heif_file_lossless(
     if is_cancelled(cancel) {
         return Err(HeifError::Cancelled);
     }
-    verify_heif_bytes(&patched_bytes, expected_dims)?;
+    verify_heif_bytes(&patched_bytes, expected_dims, !used_fast_path)?;
     on_progress(75);
     if is_cancelled(cancel) {
         return Err(HeifError::Cancelled);
@@ -737,6 +744,13 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use image::{DynamicImage, Rgb, RgbImage};
+
+    use crate::encode::encode_image_to_vec;
+    use crate::heif_io::inspect_heif_file;
+    use crate::image_io::decode_heif_bytes;
+    use crate::settings::{MessageLocale, OutputFormat};
 
     use super::{
         HeifError, inspect_heif_bytes, rotate_heif_bytes_lossless, rotate_heif_file_lossless,
@@ -1037,5 +1051,51 @@ mod tests {
         assert_eq!(err, HeifError::Cancelled);
         assert_eq!(fs::read(&target).unwrap(), sentinel);
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn inspect_heif_file_matches_bytes_without_reading_mdat() {
+        let dir = TempDir::new("stream_inspect");
+        let irot = serialize_box(*b"irot", &[2]);
+        for mdat_before_meta in [false, true] {
+            let raw = build_synthetic_heic(&SyntheticSpec {
+                ipco_props: std::slice::from_ref(&irot),
+                ipma_entries: &[(1, &[(true, 1)])],
+                items: &[(1, *b"hvc1")],
+                refs: &[],
+                mdat_before_meta,
+                exif_payload: None,
+            });
+            let target = dir.path.join(if mdat_before_meta {
+                "mdat_first.heic"
+            } else {
+                "meta_first.heic"
+            });
+            fs::write(&target, &raw).unwrap();
+            assert_eq!(
+                inspect_heif_file(&target).unwrap(),
+                inspect_heif_bytes(&raw).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn rotate_static_avif_file_lossless_slow_and_fast_paths() {
+        let dir = TempDir::new("avif_rotate");
+        let target = dir.path.join("sample.avif");
+        let solid = DynamicImage::ImageRgb8(RgbImage::from_pixel(100, 60, Rgb([30, 140, 210])));
+        let raw = encode_image_to_vec(&solid, OutputFormat::Avif, 80, MessageLocale::En).unwrap();
+        fs::write(&target, &raw).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let first = rotate_heif_file_lossless(&target, 1, None, &cancel, |_| {}).unwrap();
+        assert!(!first.used_fast_path);
+        let img1 = decode_heif_bytes(&fs::read(&target).unwrap(), MessageLocale::En).unwrap();
+        assert_eq!((img1.width(), img1.height()), (60, 100));
+
+        let second = rotate_heif_file_lossless(&target, 1, None, &cancel, |_| {}).unwrap();
+        assert!(second.used_fast_path);
+        let img2 = decode_heif_bytes(&fs::read(&target).unwrap(), MessageLocale::En).unwrap();
+        assert_eq!((img2.width(), img2.height()), (100, 60));
     }
 }

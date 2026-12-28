@@ -147,7 +147,7 @@ struct SaveTaskMode {
 enum InPlaceWriteKind {
     Standard,
     Tiff,
-    Heif,
+    IsoBmffRotate,
 }
 
 #[derive(Debug, Default)]
@@ -250,7 +250,7 @@ fn execute_edit_save_bg(job: EditSaveBgJob) -> EditSaveResult {
                 .map(TiffPageSaveOutcome::into_save_outcome)
             };
             (undo, None, res)
-        } else if job.in_place_kind == InPlaceWriteKind::Heif
+        } else if job.in_place_kind == InPlaceWriteKind::IsoBmffRotate
             && let Some(turns) = job.mode.rotate_turns.filter(|&t| !t.is_multiple_of(4))
         {
             let res = rotate_heif_with_progress(
@@ -360,6 +360,30 @@ pub(crate) fn sanitize_numeric_input(raw: &str, allow_decimal: bool, max_len: us
         }
     }
     out
+}
+
+type SaveAsFilter = (&'static str, &'static [&'static str]);
+
+fn save_as_filters(suggested_name: &str, include_heic: bool) -> Vec<SaveAsFilter> {
+    let mut all: Vec<(SaveFormat, SaveAsFilter)> = vec![
+        (SaveFormat::Png, ("PNG", &["png"])),
+        (SaveFormat::Jpg, ("JPEG", &["jpg", "jpeg"])),
+        (SaveFormat::Webp, ("WebP", &["webp"])),
+        (SaveFormat::Avif, ("AVIF", &["avif"])),
+    ];
+    if include_heic {
+        all.push((SaveFormat::Heif, ("HEIC / HEIF", &["heic", "heif", "hif"])));
+    }
+    all.push((SaveFormat::Bmp, ("BMP", &["bmp"])));
+    all.push((SaveFormat::Tiff, ("TIFF", &["tif", "tiff"])));
+    all.push((SaveFormat::Qoi, ("QOI", &["qoi"])));
+    if let Some(preferred) = SaveFormat::from_path(Path::new(suggested_name))
+        && let Some(pos) = all.iter().position(|(fmt, _)| *fmt == preferred)
+    {
+        let entry = all.remove(pos);
+        all.insert(0, entry);
+    }
+    all.into_iter().map(|(_, filter)| filter).collect()
 }
 
 impl KadrjApp {
@@ -643,7 +667,11 @@ impl KadrjApp {
         let in_place_kind = if mode.in_place {
             match self.active_overwrite_policy_for(policy_op) {
                 Some(SavePolicy::Overwrite(SaveFormat::Tiff)) => InPlaceWriteKind::Tiff,
-                Some(SavePolicy::Overwrite(SaveFormat::Heif)) => InPlaceWriteKind::Heif,
+                Some(SavePolicy::Overwrite(SaveFormat::Heif | SaveFormat::Avif))
+                    if mode.rotate_turns.is_some() =>
+                {
+                    InPlaceWriteKind::IsoBmffRotate
+                }
                 _ => InPlaceWriteKind::Standard,
             }
         } else {
@@ -934,21 +962,13 @@ impl KadrjApp {
             .map(Path::to_path_buf);
         let suggested = suggest_save_as_filename(self.active_path.as_deref());
         let include_heic = has_hevc_encoder();
+        let filters = save_as_filters(&suggested, include_heic);
         let dialog_task = Task::perform(
             async move {
-                let mut dialog = rfd::AsyncFileDialog::new()
-                    .set_file_name(suggested)
-                    .add_filter("PNG", &["png"])
-                    .add_filter("JPEG", &["jpg", "jpeg"])
-                    .add_filter("WebP", &["webp"])
-                    .add_filter("AVIF", &["avif"]);
-                if include_heic {
-                    dialog = dialog.add_filter("HEIC / HEIF", &["heic", "heif", "hif"]);
+                let mut dialog = rfd::AsyncFileDialog::new().set_file_name(suggested);
+                for (label, exts) in filters {
+                    dialog = dialog.add_filter(label, exts);
                 }
-                dialog = dialog
-                    .add_filter("BMP", &["bmp"])
-                    .add_filter("TIFF", &["tif", "tiff"])
-                    .add_filter("QOI", &["qoi"]);
                 if let Some(dir) = start_dir {
                     dialog = dialog.set_directory(dir);
                 }
@@ -1303,7 +1323,7 @@ mod tests {
     use super::{
         ActiveEditModeKind, AutoPersistKind, ResolvedReopenAction, SwitchMediaTarget,
         filter_edit_mode_for_file_switch, resolve_reopen_action, rollback_auto_persist_history,
-        sanitize_numeric_input, should_mark_saved_after_save,
+        sanitize_numeric_input, save_as_filters, should_mark_saved_after_save,
     };
 
     #[test]
@@ -1406,5 +1426,20 @@ mod tests {
         ));
         assert_eq!(history.cursor(), 0);
         assert!(!history.is_dirty());
+    }
+
+    #[test]
+    fn save_as_filters_puts_suggested_format_first() {
+        let jpg_filters = save_as_filters("photo.jpg", false);
+        assert_eq!(jpg_filters[0].0, "JPEG");
+        assert!(jpg_filters.iter().any(|(name, _)| *name == "PNG"));
+        assert!(!jpg_filters.iter().any(|(name, _)| *name == "HEIC / HEIF"));
+
+        let png_filters = save_as_filters("vector.png", true);
+        assert_eq!(png_filters[0].0, "PNG");
+        assert!(png_filters.iter().any(|(name, _)| *name == "HEIC / HEIF"));
+
+        let avif_filters = save_as_filters("frame.avif", false);
+        assert_eq!(avif_filters[0].0, "AVIF");
     }
 }

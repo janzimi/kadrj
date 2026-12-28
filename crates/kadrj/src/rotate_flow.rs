@@ -105,7 +105,7 @@ pub struct RotateSaveResult {
 enum RotateWriteKind {
     Standard,
     Tiff,
-    Heif,
+    IsoBmff,
 }
 
 struct RotateBgJob {
@@ -155,7 +155,7 @@ fn execute_rotate_save_bg(bg: RotateBgJob) -> RotateSaveResult {
                     .map(TiffPageSaveOutcome::into_save_outcome);
                     (undo, res)
                 }
-                RotateWriteKind::Heif => {
+                RotateWriteKind::IsoBmff => {
                     let res = rotate_heif_with_progress(
                         &bg.target,
                         bg.delta_turns,
@@ -408,7 +408,9 @@ impl KadrjApp {
         let cancel = Arc::clone(&progress.cancel_flag);
         let write_kind = match self.active_overwrite_policy_for(OverwriteOp::RotationOnly) {
             Some(SavePolicy::Overwrite(SaveFormat::Tiff)) => RotateWriteKind::Tiff,
-            Some(SavePolicy::Overwrite(SaveFormat::Heif)) => RotateWriteKind::Heif,
+            Some(SavePolicy::Overwrite(SaveFormat::Heif | SaveFormat::Avif)) => {
+                RotateWriteKind::IsoBmff
+            }
             _ => RotateWriteKind::Standard,
         };
         let tiff_doc = (write_kind == RotateWriteKind::Tiff)

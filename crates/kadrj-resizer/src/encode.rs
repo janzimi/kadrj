@@ -3,7 +3,9 @@
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use image::DynamicImage;
 use image::codecs::avif::AvifEncoder;
@@ -15,7 +17,74 @@ use crate::jpeg_opt::encode_jpeg_rgb;
 use crate::settings::{MessageLocale, OutputFormat, ResizerSettings};
 
 pub const WEBP_MAX_DIMENSION: u32 = 16_383;
-const AVIF_ENCODE_SPEED: u8 = 8;
+const AVIF_ENCODE_SPEED: u8 = 10;
+
+const fn avif_threads_for_cores(cores: usize) -> usize {
+    if cores <= 2 {
+        1
+    } else {
+        let half = cores / 2;
+        if half > 6 { 6 } else { half }
+    }
+}
+
+static AVIF_ENCODE_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(2, NonZeroUsize::get);
+    let threads = avif_threads_for_cores(cores);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|idx| format!("kadrj-avif-{idx}"))
+        .build()
+        .ok()
+});
+
+fn encode_avif_with_pool<W: Write + Send>(
+    img: &DynamicImage,
+    writer: &mut W,
+    quality: u8,
+    has_alpha: bool,
+) -> Result<(), Box<dyn Error>> {
+    let run = || -> Result<(), String> {
+        let encoder = AvifEncoder::new_with_speed_quality(writer, AVIF_ENCODE_SPEED, quality);
+        let res = if has_alpha {
+            img.to_rgba8().write_with_encoder(encoder)
+        } else {
+            img.to_rgb8().write_with_encoder(encoder)
+        };
+        res.map_err(|err| err.to_string())
+    };
+    match AVIF_ENCODE_POOL.as_ref() {
+        Some(pool) => pool.install(run).map_err(Into::into),
+        None => run().map_err(Into::into),
+    }
+}
+
+fn image_has_transparency(img: &DynamicImage) -> bool {
+    if !img.color().has_alpha() {
+        return false;
+    }
+    match img {
+        DynamicImage::ImageRgba8(buf) => buf
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] != 255),
+        DynamicImage::ImageLumaA8(buf) => buf
+            .as_raw()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|px| px[1] != 255),
+        _ => img
+            .to_rgba8()
+            .as_raw()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] != 255),
+    }
+}
 
 fn encode_webp_bytes(
     img: &DynamicImage,
@@ -30,7 +99,7 @@ fn encode_webp_bytes(
             )
             .into());
     }
-    let webp_data = if img.color().has_alpha() {
+    let webp_data = if image_has_transparency(img) {
         let rgba = img.to_rgba8();
         webp::Encoder::from_rgba(rgba.as_raw(), rgba.width(), rgba.height())
             .encode(f32::from(quality))
@@ -57,7 +126,7 @@ pub fn encode_image_to_vec(
     locale: MessageLocale,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
     let clamped_q = quality.clamp(1, 100);
-    let has_alpha = img.color().has_alpha();
+    let has_alpha = image_has_transparency(img);
     let mut out = Vec::new();
 
     match format {
@@ -77,13 +146,7 @@ pub fn encode_image_to_vec(
             return encode_webp_bytes(img, clamped_q, locale);
         }
         OutputFormat::Avif => {
-            let encoder =
-                AvifEncoder::new_with_speed_quality(&mut out, AVIF_ENCODE_SPEED, clamped_q);
-            if has_alpha {
-                img.to_rgba8().write_with_encoder(encoder)?;
-            } else {
-                img.to_rgb8().write_with_encoder(encoder)?;
-            }
+            encode_avif_with_pool(img, &mut out, clamped_q, has_alpha)?;
         }
     }
 
@@ -98,7 +161,7 @@ pub fn encode_image_to_path(
 ) -> Result<(), Box<dyn Error>> {
     let fs_path = to_fs_path(path);
     let quality = settings.quality.clamp(1, 100);
-    let has_alpha = img.color().has_alpha();
+    let has_alpha = image_has_transparency(img);
 
     match settings.format {
         OutputFormat::Jpg => {
@@ -126,13 +189,7 @@ pub fn encode_image_to_path(
         OutputFormat::Avif => {
             let file = File::create(&fs_path)?;
             let mut writer = BufWriter::new(file);
-            let encoder =
-                AvifEncoder::new_with_speed_quality(&mut writer, AVIF_ENCODE_SPEED, quality);
-            if has_alpha {
-                img.to_rgba8().write_with_encoder(encoder)?;
-            } else {
-                img.to_rgb8().write_with_encoder(encoder)?;
-            }
+            encode_avif_with_pool(img, &mut writer, quality, has_alpha)?;
             writer.flush()?;
         }
     }
@@ -187,7 +244,10 @@ mod tests {
 
     use crate::settings::{MessageLocale, OutputFormat, ResizerSettings};
 
-    use super::{WEBP_MAX_DIMENSION, encode_image_to_path, encode_image_to_vec, save_image_atomic};
+    use super::{
+        WEBP_MAX_DIMENSION, avif_threads_for_cores, encode_image_to_path, encode_image_to_vec,
+        image_has_transparency, save_image_atomic,
+    };
 
     static ENCODE_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -311,5 +371,25 @@ mod tests {
         let err =
             encode_image_to_vec(&huge, OutputFormat::Webp, 80, MessageLocale::En).unwrap_err();
         assert!(err.to_string().contains("16383"));
+    }
+
+    #[test]
+    fn image_has_transparency_detects_opaque_rgba_buffers() {
+        let opaque = DynamicImage::ImageRgba8(RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255])));
+        assert!(!image_has_transparency(&opaque));
+
+        let mut semi = RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255]));
+        semi.put_pixel(2, 1, Rgba([10, 20, 30, 200]));
+        assert!(image_has_transparency(&DynamicImage::ImageRgba8(semi)));
+    }
+
+    #[test]
+    fn avif_threads_for_cores_leaves_cpu_headroom() {
+        assert_eq!(avif_threads_for_cores(1), 1);
+        assert_eq!(avif_threads_for_cores(2), 1);
+        assert_eq!(avif_threads_for_cores(4), 2);
+        assert_eq!(avif_threads_for_cores(6), 3);
+        assert_eq!(avif_threads_for_cores(8), 4);
+        assert_eq!(avif_threads_for_cores(16), 6);
     }
 }

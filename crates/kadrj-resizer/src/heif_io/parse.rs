@@ -1,10 +1,20 @@
-//! Strict `ISO BMFF` box parser for `HEIC`/`HEIF` (`ftyp`, `meta`, `hdlr`, `pitm`, `dinf`/`dref`,
-//! `iinf`, `iref`, `iprp`/`ipco`/`ipma`, and `iloc`).
+//! Strict `ISO BMFF` box parser for `HEIC`/`HEIF`/`AVIF` (`ftyp`, `meta`, `hdlr`, `pitm`,
+//! `dinf`/`dref`, `iinf`, `iref`, `iprp`/`ipco`/`ipma`, and `iloc`).
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::fs_ops::to_fs_path;
 
 use super::{
     BoxSpan, HeifError, HeifRefusalReason, IlocBox, IlocExtent, IlocItem, IpcoProperty, IpmaAssoc,
     IpmaBox, IpmaEntry,
 };
+
+const MAX_INSPECT_FTYP_BYTES: u64 = 1024 * 1024;
+const MAX_INSPECT_META_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TOP_LEVEL_BOXES: usize = 4096;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ParsedItemInfo {
@@ -170,32 +180,40 @@ pub(super) fn iter_child_boxes(
     Ok(boxes)
 }
 
-fn is_heic_family_brand(brand: [u8; 4]) -> bool {
+fn is_still_container_brand(brand: [u8; 4]) -> bool {
     matches!(
         &brand,
-        b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs"
+        b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"hevm" | b"hevs" | b"avif"
     )
 }
 
-fn validate_heif_ftyp(data: &[u8], span: BoxSpan) -> Result<(), HeifError> {
-    let payload = &data[span.data_start()..span.end];
+fn validate_heif_ftyp_payload(payload: &[u8]) -> Result<(), HeifError> {
     if payload.len() < 8 {
         return Err(parse_err("truncated ftyp box"));
     }
     let major = [payload[0], payload[1], payload[2], payload[3]];
-    let mut saw_heic = is_heic_family_brand(major);
+    if &major == b"avis" {
+        return Err(HeifError::Refused(HeifRefusalReason::HasMovieTrack));
+    }
+    if matches!(&major, b"crx " | b"jxl ") {
+        return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
+    }
+    let mut saw_supported = is_still_container_brand(major);
     let mut saw_generic = matches!(&major, b"mif1" | b"msf1" | b"miaf");
-    let mut saw_avif = matches!(&major, b"avif" | b"avis");
     for brand in payload[8..].as_chunks::<4>().0 {
-        if is_heic_family_brand(*brand) {
-            saw_heic = true;
+        if brand == b"avis" {
+            return Err(HeifError::Refused(HeifRefusalReason::HasMovieTrack));
+        }
+        if matches!(brand, b"crx " | b"jxl ") {
+            return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
+        }
+        if is_still_container_brand(*brand) {
+            saw_supported = true;
         } else if matches!(brand, b"mif1" | b"msf1" | b"miaf") {
             saw_generic = true;
-        } else if matches!(brand, b"avif" | b"avis") {
-            saw_avif = true;
         }
     }
-    if (!saw_generic || saw_avif) && !saw_heic {
+    if !saw_supported && !saw_generic {
         return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
     }
     Ok(())
@@ -315,9 +333,6 @@ fn parse_ipco(data: &[u8], span: BoxSpan) -> Result<Vec<IpcoProperty>, HeifError
     let children = iter_child_boxes(data, span.data_start(), span.end)?;
     let mut props = Vec::with_capacity(children.len());
     for (zero_idx, child) in children.into_iter().enumerate() {
-        if &child.box_type == b"clap" {
-            return Err(HeifError::Refused(HeifRefusalReason::HasCleanAperture));
-        }
         let index = u16::try_from(zero_idx + 1)
             .map_err(|_| HeifError::Refused(HeifRefusalReason::UnsupportedStructure))?;
         let angle_ccw = if &child.box_type == b"irot" {
@@ -454,6 +469,104 @@ fn parse_iloc(data: &[u8], span: BoxSpan, dref_entries: usize) -> Result<IlocBox
     })
 }
 
+fn shift_span(span: BoxSpan, offset: usize) -> Result<BoxSpan, HeifError> {
+    let start = span
+        .start
+        .checked_add(offset)
+        .ok_or_else(|| parse_err("box span start overflow"))?;
+    let end = span
+        .end
+        .checked_add(offset)
+        .ok_or_else(|| parse_err("box span end overflow"))?;
+    Ok(BoxSpan {
+        start,
+        header_len: span.header_len,
+        end,
+        box_type: span.box_type,
+    })
+}
+
+fn parse_meta_box(
+    meta_bytes: &[u8],
+    meta_header_len: usize,
+    file_offset: usize,
+) -> Result<ParsedHeif, HeifError> {
+    let local_meta = BoxSpan {
+        start: 0,
+        header_len: meta_header_len,
+        end: meta_bytes.len(),
+        box_type: *b"meta",
+    };
+    let (_, _, meta_children_start) = read_fullbox_header(meta_bytes, local_meta)?;
+    let meta_children = iter_child_boxes(meta_bytes, meta_children_start, local_meta.end)?;
+
+    let mut is_pict = false;
+    let mut primary_item_id = None;
+    let mut dref_entries = 0usize;
+    let mut items = Vec::new();
+    let mut refs = Vec::new();
+    let mut iprp_span = None;
+    let mut iloc_span = None;
+    let mut idat_span = None;
+
+    for child in meta_children {
+        match &child.box_type {
+            b"hdlr" => is_pict = parse_hdlr_is_pict(meta_bytes, child)?,
+            b"pitm" => primary_item_id = Some(parse_pitm(meta_bytes, child)?),
+            b"dinf" => dref_entries = validate_dinf(meta_bytes, child)?,
+            b"iinf" => items = parse_iinf(meta_bytes, child)?,
+            b"iref" => refs = parse_iref(meta_bytes, child)?,
+            b"iprp" => iprp_span = Some(child),
+            b"iloc" => iloc_span = Some(child),
+            b"idat" => idat_span = Some(child),
+            _ => {}
+        }
+    }
+    if !is_pict {
+        return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
+    }
+    let primary_id = primary_item_id.ok_or_else(|| parse_err("missing pitm box"))?;
+    let iprp = iprp_span.ok_or_else(|| parse_err("missing iprp box"))?;
+    let iloc_box_span = iloc_span.ok_or_else(|| parse_err("missing iloc box"))?;
+    let mut iloc = parse_iloc(meta_bytes, iloc_box_span, dref_entries)?;
+
+    let mut ipco_span = None;
+    let mut properties = Vec::new();
+    let mut ipma_boxes = Vec::new();
+    for child in iter_child_boxes(meta_bytes, iprp.data_start(), iprp.end)? {
+        match &child.box_type {
+            b"ipco" => {
+                ipco_span = Some(child);
+                properties = parse_ipco(meta_bytes, child)?;
+            }
+            b"ipma" => ipma_boxes.push(parse_ipma(meta_bytes, child)?),
+            _ => {}
+        }
+    }
+    let ipco = ipco_span.ok_or_else(|| parse_err("missing ipco box"))?;
+    if file_offset != 0 {
+        iloc.span = shift_span(iloc.span, file_offset)?;
+        for prop in &mut properties {
+            prop.span = shift_span(prop.span, file_offset)?;
+        }
+        for ipma in &mut ipma_boxes {
+            ipma.span = shift_span(ipma.span, file_offset)?;
+        }
+    }
+    Ok(ParsedHeif {
+        meta_span: shift_span(local_meta, file_offset)?,
+        iprp_span: shift_span(iprp, file_offset)?,
+        ipco_span: shift_span(ipco, file_offset)?,
+        idat_span: idat_span.map(|s| shift_span(s, file_offset)).transpose()?,
+        primary_item_id: primary_id,
+        items,
+        refs,
+        properties,
+        ipma_boxes,
+        iloc,
+    })
+}
+
 pub(super) fn parse_heif_container(data: &[u8]) -> Result<ParsedHeif, HeifError> {
     let top_boxes = iter_child_boxes(data, 0, data.len())?;
     let mut ftyp_span = None;
@@ -467,65 +580,117 @@ pub(super) fn parse_heif_container(data: &[u8]) -> Result<ParsedHeif, HeifError>
         }
     }
     let ftyp = ftyp_span.ok_or_else(|| parse_err("missing ftyp box"))?;
-    validate_heif_ftyp(data, ftyp)?;
+    validate_heif_ftyp_payload(&data[ftyp.data_start()..ftyp.end])?;
     let meta = meta_span.ok_or_else(|| parse_err("missing meta box"))?;
-    let (_, _, meta_children_start) = read_fullbox_header(data, meta)?;
-    let meta_children = iter_child_boxes(data, meta_children_start, meta.end)?;
+    parse_meta_box(&data[meta.start..meta.end], meta.header_len, meta.start)
+}
 
-    let mut is_pict = false;
-    let mut primary_item_id = None;
-    let mut dref_entries = 0usize;
-    let mut items = Vec::new();
-    let mut refs = Vec::new();
-    let mut iprp_span = None;
-    let mut iloc_span = None;
-    let mut idat_span = None;
+#[derive(Clone, Copy)]
+struct TopBoxBounds {
+    start: u64,
+    header_len: u64,
+    end: u64,
+    box_type: [u8; 4],
+}
 
-    for child in meta_children {
-        match &child.box_type {
-            b"hdlr" => is_pict = parse_hdlr_is_pict(data, child)?,
-            b"pitm" => primary_item_id = Some(parse_pitm(data, child)?),
-            b"dinf" => dref_entries = validate_dinf(data, child)?,
-            b"iinf" => items = parse_iinf(data, child)?,
-            b"iref" => refs = parse_iref(data, child)?,
-            b"iprp" => iprp_span = Some(child),
-            b"iloc" => iloc_span = Some(child),
-            b"idat" => idat_span = Some(child),
-            _ => {}
-        }
+fn read_top_box_header(
+    file: &mut File,
+    start: u64,
+    file_len: u64,
+) -> Result<TopBoxBounds, HeifError> {
+    if start.saturating_add(8) > file_len {
+        return Err(parse_err("truncated box header"));
     }
-    if !is_pict {
-        return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
-    }
-    let primary_id = primary_item_id.ok_or_else(|| parse_err("missing pitm box"))?;
-    let iprp = iprp_span.ok_or_else(|| parse_err("missing iprp box"))?;
-    let iloc_box_span = iloc_span.ok_or_else(|| parse_err("missing iloc box"))?;
-    let iloc = parse_iloc(data, iloc_box_span, dref_entries)?;
-
-    let mut ipco_span = None;
-    let mut properties = Vec::new();
-    let mut ipma_boxes = Vec::new();
-    for child in iter_child_boxes(data, iprp.data_start(), iprp.end)? {
-        match &child.box_type {
-            b"ipco" => {
-                ipco_span = Some(child);
-                properties = parse_ipco(data, child)?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut hdr = [0u8; 8];
+    file.read_exact(&mut hdr)?;
+    let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+    let mut header_len = 8u64;
+    let end = match raw_size {
+        0 => file_len,
+        1 => {
+            if start.saturating_add(16) > file_len {
+                return Err(parse_err("truncated 64-bit box header"));
             }
-            b"ipma" => ipma_boxes.push(parse_ipma(data, child)?),
+            let mut large_buf = [0u8; 8];
+            file.read_exact(&mut large_buf)?;
+            header_len = 16;
+            start
+                .checked_add(u64::from_be_bytes(large_buf))
+                .ok_or_else(|| parse_err("box end overflow"))?
+        }
+        n => start
+            .checked_add(u64::from(n))
+            .ok_or_else(|| parse_err("box end overflow"))?,
+    };
+    if &box_type == b"uuid" {
+        header_len = header_len
+            .checked_add(16)
+            .ok_or_else(|| parse_err("box header overflow"))?;
+    }
+    if end > file_len || end < start.saturating_add(header_len) {
+        return Err(parse_err("invalid ISO BMFF box bounds"));
+    }
+    Ok(TopBoxBounds {
+        start,
+        header_len,
+        end,
+        box_type,
+    })
+}
+
+pub(super) fn parse_heif_file(path: &Path) -> Result<ParsedHeif, HeifError> {
+    let mut file = File::open(to_fs_path(path))?;
+    let file_len = file.metadata()?.len();
+    let mut pos = 0u64;
+    let mut seen_boxes = 0usize;
+    let mut ftyp_payload: Option<Vec<u8>> = None;
+    let mut found_meta: Option<(Vec<u8>, usize, usize)> = None;
+
+    while pos < file_len {
+        seen_boxes += 1;
+        if seen_boxes > MAX_TOP_LEVEL_BOXES {
+            return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
+        }
+        let bounds = read_top_box_header(&mut file, pos, file_len)?;
+        match &bounds.box_type {
+            b"moov" => return Err(HeifError::Refused(HeifRefusalReason::HasMovieTrack)),
+            b"ftyp" => {
+                let payload_len = bounds.end.saturating_sub(bounds.start + bounds.header_len);
+                if payload_len > MAX_INSPECT_FTYP_BYTES {
+                    return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
+                }
+                let len = usize::try_from(payload_len)
+                    .map_err(|_| parse_err("ftyp size exceeds memory"))?;
+                let mut buf = vec![0u8; len];
+                file.read_exact(&mut buf)?;
+                ftyp_payload = Some(buf);
+            }
+            b"meta" => {
+                let box_len = bounds.end.saturating_sub(bounds.start);
+                if box_len > MAX_INSPECT_META_BYTES {
+                    return Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure));
+                }
+                let file_off = usize::try_from(bounds.start)
+                    .map_err(|_| parse_err("meta offset exceeds memory"))?;
+                let hdr_len = usize::try_from(bounds.header_len)
+                    .map_err(|_| parse_err("meta header exceeds memory"))?;
+                let len =
+                    usize::try_from(box_len).map_err(|_| parse_err("meta size exceeds memory"))?;
+                file.seek(SeekFrom::Start(bounds.start))?;
+                let mut buf = vec![0u8; len];
+                file.read_exact(&mut buf)?;
+                found_meta = Some((buf, hdr_len, file_off));
+            }
             _ => {}
         }
+        pos = bounds.end;
     }
-    let ipco = ipco_span.ok_or_else(|| parse_err("missing ipco box"))?;
-    Ok(ParsedHeif {
-        meta_span: meta,
-        iprp_span: iprp,
-        ipco_span: ipco,
-        idat_span,
-        primary_item_id: primary_id,
-        items,
-        refs,
-        properties,
-        ipma_boxes,
-        iloc,
-    })
+
+    let ftyp = ftyp_payload.ok_or_else(|| parse_err("missing ftyp box"))?;
+    validate_heif_ftyp_payload(&ftyp)?;
+    let (meta_bytes, meta_hdr_len, meta_file_off) =
+        found_meta.ok_or_else(|| parse_err("missing meta box"))?;
+    parse_meta_box(&meta_bytes, meta_hdr_len, meta_file_off)
 }

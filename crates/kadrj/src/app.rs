@@ -56,6 +56,7 @@ use crate::viewer_canvas::EdgeHoverZone;
 
 const POLL_TICK_MS: u64 = 16;
 const ACTIVE_POLL_MS: u64 = 33;
+const PROGRESS_POLL_MS: u64 = 100;
 const IDLE_WATCHER_POLL_MS: u64 = 500;
 const EDIT_RESERVED: ReservedSpace = ReservedSpace::new(24.0, 24.0, 24.0, 24.0);
 const FULLSCREEN_HIDE_SECS: u64 = 2;
@@ -498,12 +499,16 @@ impl KadrjApp {
             || self.tiff.cache.has_pending_work()
             || self.file_thumb_worker.has_pending_work()
             || self.compress.has_pending_work()
-            || self.is_saving()
+            || self.rotate.is_pending();
+        if has_fast_work {
+            return Some(ACTIVE_POLL_MS);
+        }
+        let has_progress_work = self.is_saving()
             || self.rotate.has_pending_work()
             || self.feedback.progress_tracker.needs_poll()
             || self.active_progress_source().is_some();
-        if has_fast_work {
-            return Some(ACTIVE_POLL_MS);
+        if has_progress_work {
+            return Some(PROGRESS_POLL_MS);
         }
         (self.watcher.is_some() || self.timers.has_pending()).then_some(IDLE_WATCHER_POLL_MS)
     }

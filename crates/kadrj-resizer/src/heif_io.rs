@@ -8,13 +8,10 @@ mod patch;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
-use std::fs;
 use std::path::Path;
 
-use crate::fs_ops::to_fs_path;
-
 pub use self::encode::{HeifRgbaInput, encode_heif_rgba, has_hevc_encoder, save_heif_rgba_atomic};
-use self::parse::{ParsedHeif, parse_heif_container};
+use self::parse::{ParsedHeif, parse_heif_container, parse_heif_file};
 pub use self::patch::{HeifWriteOutcome, rotate_heif_bytes_lossless, rotate_heif_file_lossless};
 
 /// Byte range and four-character type of an `ISO BMFF` box.
@@ -219,20 +216,15 @@ fn collect_target_ids(parsed: &ParsedHeif) -> Result<Vec<u32>, HeifError> {
         if &item.item_type != b"tmap" || item.item_id == parsed.primary_item_id {
             continue;
         }
-        let mut consumes_primary = false;
         for item_ref in &parsed.refs {
             if &item_ref.ref_type == b"dimg"
                 && item_ref.from_item_id == item.item_id
                 && item_ref.to_item_ids.contains(&parsed.primary_item_id)
             {
-                consumes_primary = true;
                 for &input_id in &item_ref.to_item_ids {
                     push_unique_id(&mut targets, input_id);
                 }
             }
-        }
-        if !consumes_primary {
-            push_unique_id(&mut targets, item.item_id);
         }
     }
     for item in &parsed.items {
@@ -262,44 +254,59 @@ fn collect_exif_ids(parsed: &ParsedHeif, targets: &[u32]) -> Vec<u32> {
     out
 }
 
+fn plan_for_target_item(
+    item_id: u32,
+    properties: &[IpcoProperty],
+    ipma_boxes: &[IpmaBox],
+) -> Result<HeifTargetPlan, HeifError> {
+    let mut last_irot: Option<(u16, u8)> = None;
+    let mut imir_after_irot = 0usize;
+    let mut clap_after_irot = false;
+    for ipma in ipma_boxes {
+        for entry in &ipma.entries {
+            if entry.item_id != item_id {
+                continue;
+            }
+            for assoc in &entry.associations {
+                let Some(prop_idx) = assoc.property_index.checked_sub(1) else {
+                    continue;
+                };
+                let Some(prop) = properties.get(usize::from(prop_idx)) else {
+                    continue;
+                };
+                if &prop.span.box_type == b"irot" {
+                    last_irot = Some((prop.index, prop.angle_ccw.unwrap_or(0)));
+                    imir_after_irot = 0;
+                    clap_after_irot = false;
+                } else if &prop.span.box_type == b"imir" && last_irot.is_some() {
+                    imir_after_irot += 1;
+                } else if &prop.span.box_type == b"clap" && last_irot.is_some() {
+                    clap_after_irot = true;
+                }
+            }
+        }
+    }
+    if clap_after_irot {
+        return Err(HeifError::Refused(HeifRefusalReason::HasCleanAperture));
+    }
+    Ok(HeifTargetPlan {
+        item_id,
+        irot_prop_index: last_irot.map(|(idx, _)| idx),
+        current_irot_ccw: last_irot.map_or(0, |(_, angle)| angle),
+        flip_parity_after_irot: !imir_after_irot.is_multiple_of(2),
+    })
+}
+
 fn build_target_plans(
     targets: &[u32],
     properties: &[IpcoProperty],
     ipma_boxes: &[IpmaBox],
-) -> Vec<HeifTargetPlan> {
+) -> Result<Vec<HeifTargetPlan>, HeifError> {
     let mut plans = Vec::with_capacity(targets.len());
     for &item_id in targets {
-        let mut last_irot: Option<(u16, u8)> = None;
-        let mut imir_after_irot = 0usize;
-        for ipma in ipma_boxes {
-            for entry in &ipma.entries {
-                if entry.item_id != item_id {
-                    continue;
-                }
-                for assoc in &entry.associations {
-                    let Some(prop_idx) = assoc.property_index.checked_sub(1) else {
-                        continue;
-                    };
-                    let Some(prop) = properties.get(usize::from(prop_idx)) else {
-                        continue;
-                    };
-                    if &prop.span.box_type == b"irot" {
-                        last_irot = Some((prop.index, prop.angle_ccw.unwrap_or(0)));
-                        imir_after_irot = 0;
-                    } else if &prop.span.box_type == b"imir" && last_irot.is_some() {
-                        imir_after_irot += 1;
-                    }
-                }
-            }
-        }
-        plans.push(HeifTargetPlan {
-            item_id,
-            irot_prop_index: last_irot.map(|(idx, _)| idx),
-            current_irot_ccw: last_irot.map_or(0, |(_, angle)| angle),
-            flip_parity_after_irot: !imir_after_irot.is_multiple_of(2),
-        });
+        plans.push(plan_for_target_item(item_id, properties, ipma_boxes)?);
     }
-    plans
+    Ok(plans)
 }
 
 fn check_fast_path_ready(target_items: &[HeifTargetPlan], ipma_boxes: &[IpmaBox]) -> bool {
@@ -337,13 +344,10 @@ fn check_fast_path_ready(target_items: &[HeifTargetPlan], ipma_boxes: &[IpmaBox]
     true
 }
 
-/// Inspects an in-memory `HEIC`/`HEIF` container and validates whether lossless `irot` rotation
-/// is supported.
-pub fn inspect_heif_bytes(data: &[u8]) -> Result<HeifInspection, HeifError> {
-    let parsed = parse_heif_container(data)?;
+fn finish_inspection(parsed: ParsedHeif) -> Result<HeifInspection, HeifError> {
     let target_ids = collect_target_ids(&parsed)?;
     let exif_item_ids = collect_exif_ids(&parsed, &target_ids);
-    let target_items = build_target_plans(&target_ids, &parsed.properties, &parsed.ipma_boxes);
+    let target_items = build_target_plans(&target_ids, &parsed.properties, &parsed.ipma_boxes)?;
     let fast_path_ready = check_fast_path_ready(&target_items, &parsed.ipma_boxes);
     Ok(HeifInspection {
         primary_item_id: parsed.primary_item_id,
@@ -360,10 +364,16 @@ pub fn inspect_heif_bytes(data: &[u8]) -> Result<HeifInspection, HeifError> {
     })
 }
 
-/// Reads a `HEIC`/`HEIF` file from disk and inspects it for lossless `irot` rotation support.
+/// Inspects an in-memory `HEIC`/`HEIF`/`AVIF` container and validates whether lossless `irot`
+/// rotation is supported.
+pub fn inspect_heif_bytes(data: &[u8]) -> Result<HeifInspection, HeifError> {
+    finish_inspection(parse_heif_container(data)?)
+}
+
+/// Inspects a `HEIC`/`HEIF`/`AVIF` file on disk by reading only container metadata (`ftyp`,
+/// `meta`, and top-level box headers) without loading `mdat` pixel payloads.
 pub fn inspect_heif_file(path: &Path) -> Result<HeifInspection, HeifError> {
-    let bytes = fs::read(to_fs_path(path))?;
-    inspect_heif_bytes(&bytes)
+    finish_inspection(parse_heif_file(path)?)
 }
 
 fn read_tiff_u16(buf: &[u8], pos: usize, little_endian: bool) -> Option<u16> {
@@ -595,9 +605,33 @@ mod tests {
         );
 
         let clap = make_box(*b"clap", &[0u8; 32]);
-        let clap_bytes = make_minimal_heic(*b"heic", None, &[clap], &[], &[]);
+        let clap_before_irot = make_minimal_heic(
+            *b"heic",
+            None,
+            &[clap.clone(), irot.clone()],
+            &[(1, &[(true, 1), (true, 2)])],
+            &[],
+        );
+        assert!(inspect_heif_bytes(&clap_before_irot).is_ok());
+
+        let clap_without_irot = make_minimal_heic(
+            *b"heic",
+            None,
+            std::slice::from_ref(&clap),
+            &[(1, &[(true, 1)])],
+            &[],
+        );
+        assert!(inspect_heif_bytes(&clap_without_irot).is_ok());
+
+        let clap_after_irot = make_minimal_heic(
+            *b"heic",
+            None,
+            &[irot.clone(), clap],
+            &[(1, &[(true, 1), (true, 2)])],
+            &[],
+        );
         assert_eq!(
-            inspect_heif_bytes(&clap_bytes),
+            inspect_heif_bytes(&clap_after_irot),
             Err(HeifError::Refused(HeifRefusalReason::HasCleanAperture))
         );
 
@@ -612,10 +646,48 @@ mod tests {
         );
 
         let avif_bytes = make_minimal_heic(*b"avif", None, &[], &[], &[]);
+        assert!(inspect_heif_bytes(&avif_bytes).is_ok());
+
+        let animated_avif = make_minimal_heic(*b"avis", None, &[], &[], &[]);
         assert_eq!(
-            inspect_heif_bytes(&avif_bytes),
+            inspect_heif_bytes(&animated_avif),
+            Err(HeifError::Refused(HeifRefusalReason::HasMovieTrack))
+        );
+
+        let mut mp4_bytes = make_box(*b"ftyp", b"mp42\0\0\0\0isommp42");
+        mp4_bytes.extend_from_slice(&make_box(*b"mdat", &[1, 2, 3, 4]));
+        assert_eq!(
+            inspect_heif_bytes(&mp4_bytes),
             Err(HeifError::Refused(HeifRefusalReason::UnsupportedStructure))
         );
+    }
+
+    #[test]
+    fn tmap_target_selection_ignores_unrelated_tone_maps() {
+        let make_infe = |id: u16, kind: [u8; 4]| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&id.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes());
+            body.extend_from_slice(&kind);
+            make_full_box(*b"infe", 2, 0, &body)
+        };
+        let mut iinf_body = 4u16.to_be_bytes().to_vec();
+        iinf_body.extend_from_slice(&make_infe(1, *b"hvc1"));
+        iinf_body.extend_from_slice(&make_infe(2, *b"hvc1"));
+        iinf_body.extend_from_slice(&make_infe(3, *b"tmap"));
+        iinf_body.extend_from_slice(&make_infe(4, *b"tmap"));
+        let iinf = make_full_box(*b"iinf", 0, 0, &iinf_body);
+
+        let mut dimg_body = 3u16.to_be_bytes().to_vec();
+        dimg_body.extend_from_slice(&2u16.to_be_bytes());
+        dimg_body.extend_from_slice(&1u16.to_be_bytes());
+        dimg_body.extend_from_slice(&2u16.to_be_bytes());
+        let iref = make_full_box(*b"iref", 0, 0, &make_box(*b"dimg", &dimg_body));
+
+        let raw = make_minimal_heic(*b"heic", None, &[], &[], &[iinf, iref]);
+        let info = inspect_heif_bytes(&raw).unwrap();
+        let ids: Vec<u32> = info.target_items.iter().map(|t| t.item_id).collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]

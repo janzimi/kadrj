@@ -8,7 +8,9 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use image::{DynamicImage, ImageFormat};
 use kadrj_platform::{TrashError, move_to_trash};
@@ -217,6 +219,8 @@ fn heif_overwrite_policy(path: &Path, op: OverwriteOp, file_exists: bool) -> Sav
     if file_exists {
         match inspect_heif_file(path) {
             Ok(_) => {}
+            Err(HeifError::Refused(HeifRefusalReason::HasCleanAperture))
+                if op == OverwriteOp::PixelEdit => {}
             Err(HeifError::Refused(reason)) => {
                 return SavePolicy::RequireSaveAs(map_heif_refusal(reason));
             }
@@ -233,6 +237,28 @@ fn heif_overwrite_policy(path: &Path, op: OverwriteOp, file_exists: bool) -> Sav
             }
         }
     }
+}
+
+fn avif_overwrite_policy(path: &Path, op: OverwriteOp, file_exists: bool) -> SavePolicy {
+    if file_exists {
+        match inspect_heif_file(path) {
+            Ok(_) => {}
+            Err(HeifError::Refused(HeifRefusalReason::HasMovieTrack)) => {
+                return protected_policy(op, SaveAsReason::Animated);
+            }
+            Err(HeifError::Refused(HeifRefusalReason::HasCleanAperture))
+                if op == OverwriteOp::PixelEdit => {}
+            Err(HeifError::Refused(reason)) => {
+                return SavePolicy::RequireSaveAs(map_heif_refusal(reason));
+            }
+            Err(_) => {
+                if op == OverwriteOp::RotationOnly {
+                    return SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat);
+                }
+            }
+        }
+    }
+    SavePolicy::Overwrite(SaveFormat::Avif)
 }
 
 #[must_use]
@@ -269,6 +295,9 @@ pub fn overwrite_policy_for(
         }
         if detected == DetectedFormat::Heif {
             return heif_overwrite_policy(path, op, true);
+        }
+        if detected == DetectedFormat::Avif {
+            return avif_overwrite_policy(path, op, true);
         }
         return SaveFormat::from_path(path).map_or(
             SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
@@ -419,6 +448,53 @@ fn is_cancelled(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Relaxed)
 }
 
+fn encode_temp_with_heartbeat(
+    img: &DynamicImage,
+    parent: &Path,
+    settings: &ResizerSettings,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<(PathBuf, u64), SaveError> {
+    if settings.format != OutputFormat::Avif {
+        return encode_to_temp_file(img, parent, settings, MessageLocale::En)
+            .map_err(|err| SaveError::EncodeFailed(err.to_string()));
+    }
+    let pixels = u64::from(img.width()).saturating_mul(u64::from(img.height()));
+    let est_ms = (pixels / 4_000).clamp(600, 15_000) as f64;
+    let started = Instant::now();
+    let (tx, rx) = mpsc::channel();
+    let encoded = thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let res = encode_to_temp_file(img, parent, settings, MessageLocale::En)
+                .map_err(|err| err.to_string());
+            let _ = tx.send(());
+            res
+        });
+        let mut last_pct = 15u8;
+        loop {
+            match rx.recv_timeout(Duration::from_millis(80)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if is_cancelled(cancel) {
+                        continue;
+                    }
+                    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+                    let frac = elapsed / (elapsed + est_ms);
+                    let pct = 15u8.saturating_add((frac * 63.0).round() as u8).min(78);
+                    if pct > last_pct {
+                        last_pct = pct;
+                        on_progress(pct);
+                    }
+                }
+            }
+        }
+        worker
+            .join()
+            .map_err(|_| "AVIF encoder thread panicked".to_string())?
+    });
+    encoded.map_err(SaveError::EncodeFailed)
+}
+
 fn write_temp_file_format(
     img: &DynamicImage,
     target_path: &Path,
@@ -437,8 +513,8 @@ fn write_temp_file_format(
         quality: spec.quality,
         ..ResizerSettings::default()
     };
-    let (tmp_path, out_bytes) = encode_to_temp_file(img, parent, &settings, MessageLocale::En)
-        .map_err(|err| SaveError::EncodeFailed(err.to_string()))?;
+    let (tmp_path, out_bytes) =
+        encode_temp_with_heartbeat(img, parent, &settings, cancel, on_progress)?;
     on_progress(80);
     if is_cancelled(cancel) {
         let _ = fs::remove_file(to_fs_path(&tmp_path));
@@ -759,7 +835,7 @@ fn map_heif_error(err: HeifError) -> SaveError {
     }
 }
 
-/// Losslessly rotates a `HEIC` / `HEIF` (`HIF`) file on disk by `quarter_turns_cw` clockwise
+/// Losslessly rotates a `HEIC` / `HEIF` (`HIF`) or static `AVIF` file on disk by `quarter_turns_cw` clockwise
 /// 90-degree increments under the per-file save lock.
 pub fn rotate_heif_with_progress(
     target_path: &Path,
@@ -785,9 +861,10 @@ pub fn rotate_heif_with_progress(
             &mut on_progress,
         )
         .map_err(map_heif_error)?;
+        let format = SaveFormat::from_path(target_path).unwrap_or(SaveFormat::Heif);
         Ok(SaveOutcome {
             path: target_path.to_path_buf(),
-            format: SaveFormat::Heif,
+            format,
             bytes_written: out.bytes_written,
             backed_up_original: out.backed_up_original,
         })
@@ -1127,5 +1204,44 @@ mod tests {
             let rotated = rotate_heif_with_progress(&heic_path, 1, false, &cancel, |_| {}).unwrap();
             assert_eq!(rotated.format, SaveFormat::Heif);
         }
+    }
+
+    #[test]
+    fn avif_policy_and_rotation_wrapper_cover_static_and_animated() {
+        let dir = TempDir::new("avif_policy");
+        let avif_path = dir.path.join("still.avif");
+        let frame = RgbaFrame::new(64, 40, [40, 110, 210, 255].repeat(64 * 40)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let saved = save_rgba_frame_with_progress(
+            &frame,
+            &avif_path,
+            SaveImageOptions::default(),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(saved.format, SaveFormat::Avif);
+        assert_eq!(
+            overwrite_policy_for(&avif_path, false, 1, OverwriteOp::RotationOnly),
+            SavePolicy::Overwrite(SaveFormat::Avif)
+        );
+        assert_eq!(
+            overwrite_policy_for(&avif_path, false, 1, OverwriteOp::PixelEdit),
+            SavePolicy::Overwrite(SaveFormat::Avif)
+        );
+        let rotated = rotate_heif_with_progress(&avif_path, 1, false, &cancel, |_| {}).unwrap();
+        assert_eq!(rotated.format, SaveFormat::Avif);
+
+        let animated_path = dir.path.join("clip.avif");
+        let anim_bytes = make_bmff_box(*b"ftyp", b"avis\0\0\0\0mif1avis");
+        fs::write(&animated_path, &anim_bytes).unwrap();
+        assert_eq!(
+            overwrite_policy_for(&animated_path, false, 1, OverwriteOp::RotationOnly),
+            SavePolicy::Blocked(SaveAsReason::Animated)
+        );
+        assert_eq!(
+            overwrite_policy_for(&animated_path, false, 1, OverwriteOp::PixelEdit),
+            SavePolicy::RequireSaveAs(SaveAsReason::Animated)
+        );
     }
 }
