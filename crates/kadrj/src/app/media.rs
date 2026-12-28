@@ -64,6 +64,9 @@ pub(crate) fn reindex_tiff_after_edit_bg(
 
 impl KadrjApp {
     pub(crate) fn open_target_path(&mut self, path: PathBuf, rescan_folder: bool) -> Task<Message> {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
         if let Some(task) = self.flush_rotation_before(AfterRotateFlush::OpenTarget {
             path: path.clone(),
             rescan_folder,
@@ -647,6 +650,9 @@ impl KadrjApp {
     }
 
     pub(super) fn open_file_dialog(&self) -> Task<Message> {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
         let start_dir = self.catalog.dir().map(Path::to_path_buf);
         Task::perform(
             async move {
@@ -678,6 +684,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn paste_clipboard_image(&mut self) -> Task<Message> {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
         if let Some(task) = self.flush_rotation_before(AfterRotateFlush::PasteClipboard) {
             return task;
         }

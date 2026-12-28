@@ -604,6 +604,12 @@ impl KadrjApp {
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
         self.held_modifiers = map_modifiers(modifiers);
+        if self.is_progress_overlay_visible() {
+            if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
+                self.cancel_active_progress();
+            }
+            return Task::none();
+        }
         if self.pending_delete_confirm.is_some() {
             return self.handle_delete_dialog_key(physical_key);
         }
@@ -675,7 +681,9 @@ impl KadrjApp {
                 Task::none()
             }
             Event::Window(window::Event::FileHovered(_)) => {
-                self.drop_hovered = true;
+                if !self.is_non_rotate_save_busy() {
+                    self.drop_hovered = true;
+                }
                 Task::none()
             }
             Event::Window(window::Event::FilesHoveredLeft) => {

@@ -781,6 +781,7 @@ impl KadrjApp {
             tasks.push(task);
         }
         if self.pending_delete_confirm.is_none()
+            && !self.delete_page.active
             && let Some(task) = self.poll_rotate_debounce(now)
         {
             tasks.push(task);

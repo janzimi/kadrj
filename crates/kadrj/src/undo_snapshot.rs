@@ -76,8 +76,37 @@ pub(crate) struct DiskReplaceUndo {
     pub(crate) replaced_in_place: bool,
 }
 
+#[cfg(any(not(windows), test))]
+fn sanitize_undo_user_tag(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "user".to_string()
+    } else {
+        out
+    }
+}
+
 fn undo_temp_dir() -> PathBuf {
-    std::env::temp_dir().join("kadrj-undo")
+    #[cfg(windows)]
+    {
+        std::env::temp_dir().join("kadrj-undo")
+    }
+    #[cfg(not(windows))]
+    {
+        let raw = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_default();
+        let tag = sanitize_undo_user_tag(&raw);
+        std::env::temp_dir().join(format!("kadrj-undo-{tag}"))
+    }
 }
 
 fn next_undo_temp_path(dir: &Path) -> PathBuf {
@@ -342,7 +371,7 @@ mod tests {
 
     use super::{
         UndoSnapshot, cleanup_stale_files_in_dir, restore_snapshot_to_path_with_progress,
-        snapshot_original_in_dir,
+        sanitize_undo_user_tag, snapshot_original_in_dir,
     };
 
     fn make_test_dir(tag: &str) -> PathBuf {
@@ -443,5 +472,13 @@ mod tests {
         cleanup_stale_files_in_dir(&undo_dir, Duration::ZERO);
         assert!(!leftover.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_user_tag_keeps_safe_ascii_and_falls_back() {
+        assert_eq!(sanitize_undo_user_tag("teacher_01"), "teacher_01");
+        assert_eq!(sanitize_undo_user_tag("../root/a b"), "rootab");
+        assert_eq!(sanitize_undo_user_tag("учитель"), "user");
+        assert_eq!(sanitize_undo_user_tag(""), "user");
     }
 }

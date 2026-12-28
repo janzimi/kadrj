@@ -312,12 +312,6 @@ impl KadrjApp {
         {
             return task;
         }
-        self.edit.active_tool = None;
-        self.compress.close_panel();
-        self.edit.pending_reopen_mode = None;
-        self.maybe_restore_sidebar_after_edit();
-        self.edit.history.clear();
-        self.rotate.reset();
 
         let replacement_first = if page_index == 0 {
             self.tiff.cache.get_cached(self.media_generation, 1)
@@ -400,6 +394,7 @@ impl KadrjApp {
                 self.file_thumb_worker.reset_tiff_pages();
                 self.active_media = Some(Arc::new(DecodedMedia::Static(remaining_frame.clone())));
                 self.apply_filmstrip_auto_visibility(false);
+                let scroll_task = self.ensure_filmstrip_item_visible(true);
                 let frame_task = self.schedule_frame_commit(
                     remaining_frame.clone(),
                     remaining_frame,
@@ -407,7 +402,7 @@ impl KadrjApp {
                     false,
                     false,
                 );
-                Task::batch([frame_task, props_task])
+                Task::batch([scroll_task, frame_task, props_task])
             }
             TiffPostDelete::FallbackReload => {
                 let next_page = next_page_after_delete(deleted_page, save_out.page_count.max(1));
@@ -440,6 +435,8 @@ impl KadrjApp {
                         save_out.path.clone(),
                         ImageHandle::from_rgba(thumb.width, thumb.height, thumb.into_pixels_vec()),
                     );
+                } else if result.deleted_page == 0 {
+                    self.file_thumb_worker.refresh(&save_out.path);
                 }
                 let body = format_page_deleted_body(
                     result.deleted_page,
@@ -456,6 +453,12 @@ impl KadrjApp {
                 if result.generation != self.media_generation {
                     return Task::none();
                 }
+                self.edit.active_tool = None;
+                self.compress.close_panel();
+                self.edit.pending_reopen_mode = None;
+                self.maybe_restore_sidebar_after_edit();
+                self.edit.history.clear();
+                self.rotate.reset();
                 self.apply_tiff_page_delete_ok(
                     save_out,
                     result.deleted_page,
@@ -463,25 +466,13 @@ impl KadrjApp {
                     result.post_delete,
                 )
             }
-            Err(SaveError::Cancelled) => {
-                if result.generation == self.media_generation {
-                    return self
-                        .render_history_and_commit()
-                        .map_or_else(Task::none, |(_, task)| task);
-                }
-                Task::none()
-            }
+            Err(SaveError::Cancelled) => Task::none(),
             Err(err) => {
                 self.show_toast(
                     ToastTone::Danger,
                     t!("delete.page_delete_failed"),
                     Some(err.to_string()),
                 );
-                if result.generation == self.media_generation {
-                    return self
-                        .render_history_and_commit()
-                        .map_or_else(Task::none, |(_, task)| task);
-                }
                 Task::none()
             }
         }

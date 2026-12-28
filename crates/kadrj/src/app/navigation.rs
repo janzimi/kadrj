@@ -422,6 +422,9 @@ impl KadrjApp {
         index: usize,
         target_page: TargetPage,
     ) -> Task<Message> {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
         if self.catalog.current_index() == Some(index) {
             return Task::none();
         }
@@ -490,6 +493,9 @@ impl KadrjApp {
     }
 
     pub(super) fn step_navigation(&mut self, delta: isize, files_only: bool) -> Task<Message> {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
         if files_only {
             return self
                 .find_adjacent_catalog_index(delta, false)
@@ -537,6 +543,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn select_page(&mut self, page_index: usize) -> Task<Message> {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
         let total = self.total_pages();
         if page_index >= total {
             return Task::none();
