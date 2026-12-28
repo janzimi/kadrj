@@ -13,7 +13,8 @@ use kadrj_viewer::{
     RotateCompleteOutcome, RotateFailOutcome, RotateQueue, RotateSaveJob, SaveAsReason, SaveError,
     SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, TargetPage, TiffPageSaveOutcome,
     WatchPauseGuard, apply_edit_ops_rgba, edit_op_from_quarter_turns, quarter_turns_from_op,
-    read_properties, rotate_tiff_page_with_progress, save_rgba_frame_with_progress,
+    read_properties, rotate_heif_with_progress, rotate_tiff_page_with_progress,
+    save_rgba_frame_with_progress,
 };
 use rust_i18n::t;
 
@@ -100,13 +101,20 @@ pub struct RotateSaveResult {
     pub tiff_update: Option<TiffEditUpdate>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RotateWriteKind {
+    Standard,
+    Tiff,
+    Heif,
+}
+
 struct RotateBgJob {
     save_id: u64,
     generation: u64,
     target: PathBuf,
     page_index: usize,
     delta_turns: u8,
-    is_tiff: bool,
+    write_kind: RotateWriteKind,
     tiff_doc: Option<LazyTiffDocument>,
     frame: RgbaFrame,
     restore_snapshot: Option<UndoSnapshot>,
@@ -133,28 +141,41 @@ fn execute_rotate_save_bg(bg: RotateBgJob) -> RotateSaveResult {
         };
         if bg.cancel.load(Ordering::Relaxed) {
             (None, Err(SaveError::Cancelled))
-        } else if bg.is_tiff {
-            let res = rotate_tiff_page_with_progress(
-                &bg.target,
-                bg.page_index,
-                bg.delta_turns,
-                bg.options.backup_original_to_trash,
-                &bg.cancel,
-                |pct| bg.percent.store(pct, Ordering::Relaxed),
-            )
-            .map(TiffPageSaveOutcome::into_save_outcome);
-            (undo, res)
         } else {
-            let res = save_rgba_frame_with_progress(
-                &bg.frame,
-                &bg.target,
-                bg.options,
-                &bg.cancel,
-                |pct| {
-                    bg.percent.store(pct, Ordering::Relaxed);
-                },
-            );
-            (undo, res)
+            match bg.write_kind {
+                RotateWriteKind::Tiff => {
+                    let res = rotate_tiff_page_with_progress(
+                        &bg.target,
+                        bg.page_index,
+                        bg.delta_turns,
+                        bg.options.backup_original_to_trash,
+                        &bg.cancel,
+                        |pct| bg.percent.store(pct, Ordering::Relaxed),
+                    )
+                    .map(TiffPageSaveOutcome::into_save_outcome);
+                    (undo, res)
+                }
+                RotateWriteKind::Heif => {
+                    let res = rotate_heif_with_progress(
+                        &bg.target,
+                        bg.delta_turns,
+                        bg.options.backup_original_to_trash,
+                        &bg.cancel,
+                        |pct| bg.percent.store(pct, Ordering::Relaxed),
+                    );
+                    (undo, res)
+                }
+                RotateWriteKind::Standard => {
+                    let res = save_rgba_frame_with_progress(
+                        &bg.frame,
+                        &bg.target,
+                        bg.options,
+                        &bg.cancel,
+                        |pct| bg.percent.store(pct, Ordering::Relaxed),
+                    );
+                    (undo, res)
+                }
+            }
         }
     };
     let tiff_update = if outcome.is_ok() {
@@ -182,6 +203,10 @@ const fn rotate_blocked_reason_key(reason: SaveAsReason) -> &'static str {
         SaveAsReason::Animated => "edit.rotate_blocked_animated",
         SaveAsReason::MultiPageContainer => "edit.protect_multipage",
         SaveAsReason::ExtensionMismatch => "edit.protect_mismatch",
+        SaveAsReason::HeifLivePhoto => "edit.protect_heif_live",
+        SaveAsReason::HeifCleanAperture => "edit.protect_heif_clap",
+        SaveAsReason::HeifExternalRef => "edit.protect_heif_dref",
+        SaveAsReason::HeifEncoderUnavailable => "edit.protect_heif_no_encoder",
         SaveAsReason::Document | SaveAsReason::UnsupportedFormat => "edit.protect_format",
     }
 }
@@ -250,7 +275,8 @@ impl KadrjApp {
         self.fitter
             .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
 
-        let can_auto_persist = !self.edit.history.is_dirty()
+        let was_dirty = self.edit.history.is_dirty();
+        let can_auto_persist = !was_dirty
             && self.active_path.is_some()
             && matches!(policy, Some(SavePolicy::Overwrite(_)));
         if !can_auto_persist {
@@ -259,6 +285,9 @@ impl KadrjApp {
                 return Task::none();
             };
             self.show_osd(edit_op_osd(op));
+            if !was_dirty && let Some(SavePolicy::RequireSaveAs(reason)) = policy {
+                self.show_toast(ToastTone::Info, t!(rotate_blocked_reason_key(reason)), None);
+            }
             return commit_task;
         }
         let Some(delta) = quarter_turns_from_op(op) else {
@@ -377,11 +406,14 @@ impl KadrjApp {
         let progress = ActiveProgress::start(progress_kind);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
-        let is_tiff = matches!(
-            self.active_overwrite_policy_for(OverwriteOp::RotationOnly),
-            Some(SavePolicy::Overwrite(SaveFormat::Tiff))
-        );
-        let tiff_doc = self.active_tiff_doc();
+        let write_kind = match self.active_overwrite_policy_for(OverwriteOp::RotationOnly) {
+            Some(SavePolicy::Overwrite(SaveFormat::Tiff)) => RotateWriteKind::Tiff,
+            Some(SavePolicy::Overwrite(SaveFormat::Heif)) => RotateWriteKind::Heif,
+            _ => RotateWriteKind::Standard,
+        };
+        let tiff_doc = (write_kind == RotateWriteKind::Tiff)
+            .then(|| self.active_tiff_doc())
+            .flatten();
         let page_index = if tiff_doc.is_some() {
             self.current_page
         } else {
@@ -394,7 +426,7 @@ impl KadrjApp {
             target,
             page_index,
             delta_turns: job.delta_turns,
-            is_tiff,
+            write_kind,
             tiff_doc,
             frame,
             restore_snapshot,
@@ -546,7 +578,9 @@ impl KadrjApp {
                 self.rotate.save_progress = None;
                 self.rotate.after_flush = None;
                 self.record_failed_rotation_in_history(fail);
-                if !matches!(err, SaveError::Cancelled) {
+                if let SaveError::RequiresSaveAs(reason) = err {
+                    self.show_toast(ToastTone::Info, t!(rotate_blocked_reason_key(reason)), None);
+                } else if !matches!(err, SaveError::Cancelled) {
                     self.show_toast(
                         ToastTone::Danger,
                         t!("edit.save_failed"),

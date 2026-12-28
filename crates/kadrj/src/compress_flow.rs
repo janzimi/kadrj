@@ -355,6 +355,8 @@ fn is_protected_source(policy: SavePolicy) -> bool {
                 | SaveAsReason::Animated
                 | SaveAsReason::MultiPageContainer
                 | SaveAsReason::Document
+                | SaveAsReason::HeifLivePhoto
+                | SaveAsReason::HeifExternalRef
         )
     )
 }

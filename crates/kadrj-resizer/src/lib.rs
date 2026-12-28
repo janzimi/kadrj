@@ -3,6 +3,7 @@
 pub mod crop;
 pub mod encode;
 pub mod fs_ops;
+pub mod heif_io;
 pub mod horizon;
 pub mod image_io;
 pub mod jpeg_opt;
@@ -19,6 +20,12 @@ pub mod tiff_io;
 pub mod tiff_write;
 pub mod transform;
 
+pub use heif_io::{
+    HeifError, HeifInspection, HeifRefusalReason, HeifRgbaInput, HeifTargetPlan, HeifWriteOutcome,
+    compose_irot_angle, encode_heif_rgba, has_hevc_encoder, inspect_heif_bytes, inspect_heif_file,
+    reset_exif_orientation_payload, rotate_heif_bytes_lossless, rotate_heif_file_lossless,
+    save_heif_rgba_atomic,
+};
 pub use image::DynamicImage;
 pub use live::{
     LiveCommitOutcome, LiveEncoded, QuickCompressOutcome, commit_live_encoded,

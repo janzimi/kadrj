@@ -16,6 +16,11 @@ use kadrj_resizer::encode::encode_to_temp_file;
 use kadrj_resizer::fs_ops::{
     commit_temp_file, next_temp_path, normalize_key, save_bytes_atomic, to_fs_path,
 };
+pub use kadrj_resizer::heif_io::has_hevc_encoder;
+use kadrj_resizer::heif_io::{
+    HeifError, HeifRefusalReason, HeifRgbaInput, inspect_heif_file, rotate_heif_file_lossless,
+    save_heif_rgba_atomic,
+};
 use kadrj_resizer::image_io::flatten_to_rgb_white;
 use kadrj_resizer::jpeg_opt::{encode_jpeg_rgb_to_vec, estimate_jpeg_quality};
 use kadrj_resizer::settings::{MessageLocale, OutputFormat, ResizerSettings};
@@ -33,6 +38,7 @@ use super::rgba_frame_to_dynamic;
 pub const DEFAULT_EDIT_JPEG_QUALITY: u8 = 92;
 const DEFAULT_EDIT_WEBP_QUALITY: u8 = 92;
 const DEFAULT_EDIT_AVIF_QUALITY: u8 = 85;
+const DEFAULT_EDIT_HEIF_QUALITY: u8 = 88;
 
 static FILE_SAVE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -43,6 +49,7 @@ pub enum SaveFormat {
     Png,
     Webp,
     Avif,
+    Heif,
     Bmp,
     Tiff,
     Qoi,
@@ -57,6 +64,7 @@ impl SaveFormat {
             "png" => Some(Self::Png),
             "webp" => Some(Self::Webp),
             "avif" => Some(Self::Avif),
+            "heic" | "heif" | "hif" => Some(Self::Heif),
             "bmp" | "dib" | "rle" => Some(Self::Bmp),
             "tif" | "tiff" | "btf" | "tf8" => Some(Self::Tiff),
             "qoi" => Some(Self::Qoi),
@@ -71,6 +79,7 @@ impl SaveFormat {
             DetectedFormat::Png => Some(Self::Png),
             DetectedFormat::Webp => Some(Self::Webp),
             DetectedFormat::Avif => Some(Self::Avif),
+            DetectedFormat::Heif => Some(Self::Heif),
             DetectedFormat::Bmp => Some(Self::Bmp),
             DetectedFormat::Tiff => Some(Self::Tiff),
             DetectedFormat::Qoi => Some(Self::Qoi),
@@ -85,6 +94,7 @@ impl SaveFormat {
             Self::Png => "png",
             Self::Webp => "webp",
             Self::Avif => "avif",
+            Self::Heif => "heic",
             Self::Bmp => "bmp",
             Self::Tiff => "tiff",
             Self::Qoi => "qoi",
@@ -101,6 +111,10 @@ pub enum SaveAsReason {
     Document,
     ExtensionMismatch,
     UnsupportedFormat,
+    HeifLivePhoto,
+    HeifCleanAperture,
+    HeifExternalRef,
+    HeifEncoderUnavailable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +204,37 @@ const fn protected_policy(op: OverwriteOp, reason: SaveAsReason) -> SavePolicy {
     }
 }
 
+const fn map_heif_refusal(reason: HeifRefusalReason) -> SaveAsReason {
+    match reason {
+        HeifRefusalReason::HasMovieTrack => SaveAsReason::HeifLivePhoto,
+        HeifRefusalReason::HasCleanAperture => SaveAsReason::HeifCleanAperture,
+        HeifRefusalReason::ExternalDataReference => SaveAsReason::HeifExternalRef,
+        HeifRefusalReason::UnsupportedStructure => SaveAsReason::UnsupportedFormat,
+    }
+}
+
+fn heif_overwrite_policy(path: &Path, op: OverwriteOp, file_exists: bool) -> SavePolicy {
+    if file_exists {
+        match inspect_heif_file(path) {
+            Ok(_) => {}
+            Err(HeifError::Refused(reason)) => {
+                return SavePolicy::RequireSaveAs(map_heif_refusal(reason));
+            }
+            Err(_) => return SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
+        }
+    }
+    match op {
+        OverwriteOp::RotationOnly => SavePolicy::Overwrite(SaveFormat::Heif),
+        OverwriteOp::PixelEdit => {
+            if has_hevc_encoder() {
+                SavePolicy::Overwrite(SaveFormat::Heif)
+            } else {
+                SavePolicy::RequireSaveAs(SaveAsReason::HeifEncoderUnavailable)
+            }
+        }
+    }
+}
+
 #[must_use]
 pub fn overwrite_policy(path: &Path, is_animated: bool, page_count: usize) -> SavePolicy {
     overwrite_policy_for(path, is_animated, page_count, OverwriteOp::PixelEdit)
@@ -222,6 +267,9 @@ pub fn overwrite_policy_for(
         if page_count > 1 && detected != DetectedFormat::Tiff {
             return SavePolicy::RequireSaveAs(SaveAsReason::MultiPageContainer);
         }
+        if detected == DetectedFormat::Heif {
+            return heif_overwrite_policy(path, op, true);
+        }
         return SaveFormat::from_path(path).map_or(
             SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
             SavePolicy::Overwrite,
@@ -231,6 +279,11 @@ pub fn overwrite_policy_for(
         Some(MediaKind::VectorSvg) => protected_policy(op, SaveAsReason::VectorSvg),
         Some(MediaKind::Raw) => protected_policy(op, SaveAsReason::CameraRaw),
         Some(MediaKind::Pdf) => SavePolicy::RequireSaveAs(SaveAsReason::Document),
+        Some(MediaKind::Heif) => match SaveFormat::from_path(path) {
+            Some(SaveFormat::Heif) => heif_overwrite_policy(path, op, false),
+            Some(fmt) => SavePolicy::Overwrite(fmt),
+            None => SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
+        },
         Some(MediaKind::MultiPageTiff) => SaveFormat::from_path(path).map_or(
             SavePolicy::RequireSaveAs(SaveAsReason::UnsupportedFormat),
             SavePolicy::Overwrite,
@@ -258,16 +311,18 @@ pub fn suggest_save_as_filename(source_path: Option<&Path>) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "image".to_string());
     let detected = detect_file_format(path);
-    let ext = if let Some(fmt) = detected.and_then(SaveFormat::from_detected) {
-        fmt.extension()
-    } else if detected == Some(DetectedFormat::Raw) {
+    let ext = if matches!(detected, Some(DetectedFormat::Heif | DetectedFormat::Raw)) {
         "jpg"
+    } else if let Some(fmt) = detected.and_then(SaveFormat::from_detected) {
+        fmt.extension()
     } else if detected.is_some() {
         "png"
+    } else if SaveFormat::from_path(path) == Some(SaveFormat::Heif)
+        || classify_path(path) == Some(MediaKind::Raw)
+    {
+        "jpg"
     } else if let Some(fmt) = SaveFormat::from_path(path) {
         fmt.extension()
-    } else if classify_path(path) == Some(MediaKind::Raw) {
-        "jpg"
     } else {
         "png"
     };
@@ -304,6 +359,7 @@ fn resolve_quality(format: SaveFormat, target_path: &Path, override_q: Option<u8
         }
         SaveFormat::Webp => DEFAULT_EDIT_WEBP_QUALITY,
         SaveFormat::Avif => DEFAULT_EDIT_AVIF_QUALITY,
+        SaveFormat::Heif => DEFAULT_EDIT_HEIF_QUALITY,
         SaveFormat::Png | SaveFormat::Bmp | SaveFormat::Tiff | SaveFormat::Qoi => 100,
     }
 }
@@ -331,9 +387,9 @@ fn encode_in_memory(
                 .map_err(|err| SaveError::EncodeFailed(err.to_string()))?;
             Ok(buf)
         }
-        SaveFormat::Png | SaveFormat::Webp | SaveFormat::Avif => Err(SaveError::EncodeFailed(
-            "format uses temp-file encoder".to_string(),
-        )),
+        SaveFormat::Png | SaveFormat::Webp | SaveFormat::Avif | SaveFormat::Heif => Err(
+            SaveError::EncodeFailed("format uses dedicated encoder".to_string()),
+        ),
     }
 }
 
@@ -452,6 +508,31 @@ fn write_memory_format(
     Ok((out_bytes, false))
 }
 
+fn write_heif_format(
+    img: &DynamicImage,
+    target_path: &Path,
+    spec: EncodeWriteSpec,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u8),
+) -> Result<(u64, bool), SaveError> {
+    let rgba = img.to_rgba8();
+    let input = HeifRgbaInput {
+        width: rgba.width(),
+        height: rgba.height(),
+        rgba: rgba.as_raw(),
+        quality: spec.quality,
+    };
+    let mut backup_cb = backup_existing_to_trash_raw;
+    let backup = spec
+        .backup_original_to_trash
+        .then_some(&mut backup_cb as BackupCallback<'_>);
+    let out = save_heif_rgba_atomic(target_path, input, backup, cancel, |pct| {
+        on_progress(pct);
+    })
+    .map_err(map_heif_error)?;
+    Ok((out.bytes_written, out.backed_up_original))
+}
+
 fn write_encoded_to_target(
     img: &DynamicImage,
     target_path: &Path,
@@ -465,11 +546,18 @@ fn write_encoded_to_target(
         quality: resolve_quality(format, target_path, options.quality_override),
         backup_original_to_trash: options.backup_original_to_trash,
     };
+    if format == SaveFormat::Heif {
+        return write_heif_format(img, target_path, spec, cancel, on_progress);
+    }
     let resizer_fmt = match format {
         SaveFormat::Png => Some(OutputFormat::Png),
         SaveFormat::Webp => Some(OutputFormat::Webp),
         SaveFormat::Avif => Some(OutputFormat::Avif),
-        SaveFormat::Jpg | SaveFormat::Bmp | SaveFormat::Tiff | SaveFormat::Qoi => None,
+        SaveFormat::Jpg
+        | SaveFormat::Bmp
+        | SaveFormat::Tiff
+        | SaveFormat::Qoi
+        | SaveFormat::Heif => None,
     };
     if let Some(out_fmt) = resizer_fmt {
         write_temp_file_format(img, target_path, out_fmt, spec, cancel, on_progress)
@@ -656,6 +744,56 @@ pub fn delete_tiff_page_with_progress(
     })
 }
 
+fn map_heif_error(err: HeifError) -> SaveError {
+    match err {
+        HeifError::Cancelled => SaveError::Cancelled,
+        HeifError::Refused(reason) => SaveError::RequiresSaveAs(map_heif_refusal(reason)),
+        HeifError::EncodeUnavailable => {
+            SaveError::RequiresSaveAs(SaveAsReason::HeifEncoderUnavailable)
+        }
+        HeifError::BackupFailed(msg) => SaveError::BackupFailed(msg),
+        HeifError::IoFailed(msg) => SaveError::IoFailed(msg),
+        HeifError::ParseFailed(_) | HeifError::VerifyFailed(_) | HeifError::EncodeFailed(_) => {
+            SaveError::EncodeFailed(err.to_string())
+        }
+    }
+}
+
+/// Losslessly rotates a `HEIC` / `HEIF` (`HIF`) file on disk by `quarter_turns_cw` clockwise
+/// 90-degree increments under the per-file save lock.
+pub fn rotate_heif_with_progress(
+    target_path: &Path,
+    quarter_turns_cw: u8,
+    backup_original_to_trash: bool,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(u8),
+) -> Result<SaveOutcome, SaveError> {
+    if is_cancelled(cancel) {
+        return Err(SaveError::Cancelled);
+    }
+    with_file_save_lock(target_path, || {
+        if is_cancelled(cancel) {
+            return Err(SaveError::Cancelled);
+        }
+        let mut backup_cb = backup_existing_to_trash_raw;
+        let backup = backup_original_to_trash.then_some(&mut backup_cb as BackupCallback<'_>);
+        let out = rotate_heif_file_lossless(
+            target_path,
+            quarter_turns_cw,
+            backup,
+            cancel,
+            &mut on_progress,
+        )
+        .map_err(map_heif_error)?;
+        Ok(SaveOutcome {
+            path: target_path.to_path_buf(),
+            format: SaveFormat::Heif,
+            bytes_written: out.bytes_written,
+            backed_up_original: out.backed_up_original,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -668,9 +806,9 @@ mod tests {
 
     use super::{
         OverwriteOp, SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SavePolicy,
-        delete_tiff_page_with_progress, overwrite_policy, overwrite_policy_for,
-        replace_tiff_page_with_progress, rotate_tiff_page_with_progress, save_edited_image,
-        save_rgba_frame_with_progress, suggest_save_as_filename,
+        delete_tiff_page_with_progress, has_hevc_encoder, overwrite_policy, overwrite_policy_for,
+        replace_tiff_page_with_progress, rotate_heif_with_progress, rotate_tiff_page_with_progress,
+        save_edited_image, save_rgba_frame_with_progress, suggest_save_as_filename,
     };
     use crate::decode::{LazyTiffDocument, RgbaFrame};
 
@@ -919,5 +1057,75 @@ mod tests {
         assert_eq!(after_del.page_dimensions(0), Some((6, 4)));
         let save_out = del.into_save_outcome();
         assert_eq!(save_out.format, SaveFormat::Tiff);
+    }
+
+    fn make_bmff_box(box_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(&box_type);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn heif_policy_suggest_filename_and_rotation_wrapper_cover_refusals_and_encoder() {
+        assert_eq!(
+            suggest_save_as_filename(Some(Path::new("shot.heic"))),
+            "shot.jpg"
+        );
+        assert_eq!(
+            suggest_save_as_filename(Some(Path::new("camera.hif"))),
+            "camera.jpg"
+        );
+        assert_eq!(
+            overwrite_policy_for(Path::new("shot.heic"), false, 1, OverwriteOp::RotationOnly),
+            SavePolicy::Overwrite(SaveFormat::Heif)
+        );
+        let expected_pixel = if has_hevc_encoder() {
+            SavePolicy::Overwrite(SaveFormat::Heif)
+        } else {
+            SavePolicy::RequireSaveAs(SaveAsReason::HeifEncoderUnavailable)
+        };
+        assert_eq!(
+            overwrite_policy_for(Path::new("shot.heic"), false, 1, OverwriteOp::PixelEdit),
+            expected_pixel
+        );
+
+        let dir = TempDir::new("heif_policy");
+        let live_path = dir.path.join("live.heic");
+        let mut live_bytes = make_bmff_box(*b"ftyp", b"heic\0\0\0\0mif1heic");
+        live_bytes.extend_from_slice(&make_bmff_box(*b"moov", &[]));
+        fs::write(&live_path, &live_bytes).unwrap();
+        assert_eq!(
+            overwrite_policy_for(&live_path, false, 1, OverwriteOp::RotationOnly),
+            SavePolicy::RequireSaveAs(SaveAsReason::HeifLivePhoto)
+        );
+        assert_eq!(
+            overwrite_policy_for(&live_path, false, 1, OverwriteOp::PixelEdit),
+            SavePolicy::RequireSaveAs(SaveAsReason::HeifLivePhoto)
+        );
+
+        let pre_cancel = AtomicBool::new(true);
+        assert_eq!(
+            rotate_heif_with_progress(&live_path, 1, false, &pre_cancel, |_| {}),
+            Err(SaveError::Cancelled)
+        );
+
+        if has_hevc_encoder() {
+            let heic_path = dir.path.join("real.heic");
+            let frame = RgbaFrame::new(128, 64, [60, 120, 200, 255].repeat(128 * 64)).unwrap();
+            let cancel = AtomicBool::new(false);
+            let saved = save_rgba_frame_with_progress(
+                &frame,
+                &heic_path,
+                SaveImageOptions::default(),
+                &cancel,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(saved.format, SaveFormat::Heif);
+            let rotated = rotate_heif_with_progress(&heic_path, 1, false, &cancel, |_| {}).unwrap();
+            assert_eq!(rotated.format, SaveFormat::Heif);
+        }
     }
 }

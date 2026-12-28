@@ -17,9 +17,10 @@ use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     DecodedMedia, EditHistory, EditOp, FolderWatcher, LazyTiffDocument, OverwriteOp, RgbaFrame,
     SaveAsReason, SaveError, SaveFormat, SaveImageOptions, SaveOutcome, SavePolicy, TargetPage,
-    TiffPageSaveOutcome, WatchPauseGuard, apply_edit_ops_rgba, overwrite_policy_for,
-    quarter_turns_from_op, read_properties, replace_tiff_page_with_progress,
-    rotate_tiff_page_with_progress, save_rgba_frame_with_progress, suggest_save_as_filename,
+    TiffPageSaveOutcome, WatchPauseGuard, apply_edit_ops_rgba, has_hevc_encoder,
+    overwrite_policy_for, quarter_turns_from_op, read_properties, replace_tiff_page_with_progress,
+    rotate_heif_with_progress, rotate_tiff_page_with_progress, save_rgba_frame_with_progress,
+    suggest_save_as_filename,
 };
 use rust_i18n::t;
 
@@ -139,7 +140,14 @@ struct SaveTaskMode {
     auto_persist: AutoPersistKind,
     record_disk_undo: bool,
     backup_to_trash: bool,
-    tiff_rotate_turns: Option<u8>,
+    rotate_turns: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InPlaceWriteKind {
+    Standard,
+    Tiff,
+    Heif,
 }
 
 #[derive(Debug, Default)]
@@ -178,7 +186,7 @@ struct EditSaveBgJob {
     saved_revision: u64,
     target: PathBuf,
     page_index: usize,
-    is_tiff_in_place: bool,
+    in_place_kind: InPlaceWriteKind,
     tiff_doc: Option<LazyTiffDocument>,
     frame: RgbaFrame,
     mode: SaveTaskMode,
@@ -219,8 +227,8 @@ fn execute_edit_save_bg(job: EditSaveBgJob) -> EditSaveResult {
         };
         if job.cancel.load(Ordering::Relaxed) {
             (None, None, Err(SaveError::Cancelled))
-        } else if job.is_tiff_in_place {
-            let res = if let Some(turns) = job.mode.tiff_rotate_turns.filter(|&t| t % 4 != 0) {
+        } else if job.in_place_kind == InPlaceWriteKind::Tiff {
+            let res = if let Some(turns) = job.mode.rotate_turns.filter(|&t| !t.is_multiple_of(4)) {
                 rotate_tiff_page_with_progress(
                     &job.target,
                     job.page_index,
@@ -241,6 +249,17 @@ fn execute_edit_save_bg(job: EditSaveBgJob) -> EditSaveResult {
                 )
                 .map(TiffPageSaveOutcome::into_save_outcome)
             };
+            (undo, None, res)
+        } else if job.in_place_kind == InPlaceWriteKind::Heif
+            && let Some(turns) = job.mode.rotate_turns.filter(|&t| !t.is_multiple_of(4))
+        {
+            let res = rotate_heif_with_progress(
+                &job.target,
+                turns,
+                job.options.backup_original_to_trash,
+                &job.cancel,
+                |pct| job.percent.store(pct, Ordering::Relaxed),
+            );
             (undo, None, res)
         } else {
             let res = save_rgba_frame_with_progress(
@@ -282,6 +301,10 @@ const fn save_as_reason_key(reason: SaveAsReason) -> &'static str {
         SaveAsReason::Animated => "edit.protect_animated",
         SaveAsReason::MultiPageContainer => "edit.protect_multipage",
         SaveAsReason::ExtensionMismatch => "edit.protect_mismatch",
+        SaveAsReason::HeifLivePhoto => "edit.protect_heif_live",
+        SaveAsReason::HeifCleanAperture => "edit.protect_heif_clap",
+        SaveAsReason::HeifExternalRef => "edit.protect_heif_dref",
+        SaveAsReason::HeifEncoderUnavailable => "edit.protect_heif_no_encoder",
         SaveAsReason::Document | SaveAsReason::UnsupportedFormat => "edit.protect_format",
     }
 }
@@ -552,6 +575,13 @@ impl KadrjApp {
         )
     }
 
+    fn can_auto_persist_rotation(&self) -> bool {
+        matches!(
+            self.active_overwrite_policy_for(OverwriteOp::RotationOnly),
+            Some(SavePolicy::Overwrite(_))
+        )
+    }
+
     pub(crate) fn render_history_and_commit(&mut self) -> Option<(RgbaFrame, Task<Message>)> {
         self.render_history_and_commit_with_zoom(PendingImageZoom::KeepIfSameDims)
     }
@@ -605,12 +635,23 @@ impl KadrjApp {
         let progress = ActiveProgress::start(progress_kind);
         let percent = Arc::clone(&progress.percent);
         let cancel = Arc::clone(&progress.cancel_flag);
-        let is_tiff_in_place = mode.in_place
-            && matches!(
-                self.active_overwrite_policy_for(OverwriteOp::PixelEdit),
-                Some(SavePolicy::Overwrite(SaveFormat::Tiff))
-            );
-        let tiff_doc = mode.in_place.then(|| self.active_tiff_doc()).flatten();
+        let policy_op = if mode.rotate_turns.is_some() {
+            OverwriteOp::RotationOnly
+        } else {
+            OverwriteOp::PixelEdit
+        };
+        let in_place_kind = if mode.in_place {
+            match self.active_overwrite_policy_for(policy_op) {
+                Some(SavePolicy::Overwrite(SaveFormat::Tiff)) => InPlaceWriteKind::Tiff,
+                Some(SavePolicy::Overwrite(SaveFormat::Heif)) => InPlaceWriteKind::Heif,
+                _ => InPlaceWriteKind::Standard,
+            }
+        } else {
+            InPlaceWriteKind::Standard
+        };
+        let tiff_doc = (in_place_kind == InPlaceWriteKind::Tiff)
+            .then(|| self.active_tiff_doc())
+            .flatten();
         let page_index = if tiff_doc.is_some() {
             self.current_page
         } else {
@@ -627,7 +668,7 @@ impl KadrjApp {
             saved_revision,
             target,
             page_index,
-            is_tiff_in_place,
+            in_place_kind,
             tiff_doc,
             frame,
             mode,
@@ -705,7 +746,7 @@ impl KadrjApp {
         self.edit.active_tool = None;
         self.compress.close_panel();
         let auto_revert =
-            self.edit.history.is_undo_of_auto_persisted(undone) && self.can_overwrite_in_place();
+            self.edit.history.is_undo_of_auto_persisted(undone) && self.can_auto_persist_rotation();
         let Some((displayed, commit_task)) = self.render_history_and_commit() else {
             return Task::none();
         };
@@ -732,7 +773,7 @@ impl KadrjApp {
                     auto_persist: AutoPersistKind::Undo,
                     record_disk_undo: false,
                     backup_to_trash: false,
-                    tiff_rotate_turns: inverse_turns,
+                    rotate_turns: inverse_turns,
                 },
                 restore_snapshot,
             );
@@ -753,7 +794,7 @@ impl KadrjApp {
         self.edit.active_tool = None;
         self.compress.close_panel();
         let auto_reapply =
-            self.edit.history.is_redo_of_auto_persisted(redone) && self.can_overwrite_in_place();
+            self.edit.history.is_redo_of_auto_persisted(redone) && self.can_auto_persist_rotation();
         let Some((displayed, commit_task)) = self.render_history_and_commit() else {
             return Task::none();
         };
@@ -780,7 +821,7 @@ impl KadrjApp {
                     auto_persist: AutoPersistKind::Redo,
                     record_disk_undo: true,
                     backup_to_trash: true,
-                    tiff_rotate_turns: redo_turns,
+                    rotate_turns: redo_turns,
                 },
                 None,
             );
@@ -856,7 +897,7 @@ impl KadrjApp {
                     auto_persist: AutoPersistKind::None,
                     record_disk_undo: true,
                     backup_to_trash: true,
-                    tiff_rotate_turns: None,
+                    rotate_turns: None,
                 },
                 None,
             ),
@@ -892,6 +933,7 @@ impl KadrjApp {
             .or_else(|| self.catalog.dir())
             .map(Path::to_path_buf);
         let suggested = suggest_save_as_filename(self.active_path.as_deref());
+        let include_heic = has_hevc_encoder();
         let dialog_task = Task::perform(
             async move {
                 let mut dialog = rfd::AsyncFileDialog::new()
@@ -899,7 +941,11 @@ impl KadrjApp {
                     .add_filter("PNG", &["png"])
                     .add_filter("JPEG", &["jpg", "jpeg"])
                     .add_filter("WebP", &["webp"])
-                    .add_filter("AVIF", &["avif"])
+                    .add_filter("AVIF", &["avif"]);
+                if include_heic {
+                    dialog = dialog.add_filter("HEIC / HEIF", &["heic", "heif", "hif"]);
+                }
+                dialog = dialog
                     .add_filter("BMP", &["bmp"])
                     .add_filter("TIFF", &["tif", "tiff"])
                     .add_filter("QOI", &["qoi"]);
@@ -946,7 +992,7 @@ impl KadrjApp {
                 auto_persist: AutoPersistKind::None,
                 record_disk_undo: in_place,
                 backup_to_trash: true,
-                tiff_rotate_turns: None,
+                rotate_turns: None,
             },
             None,
         )
@@ -1103,11 +1149,15 @@ impl KadrjApp {
             }
             Err(err) => {
                 self.restore_failed_disk_undo(result.restore_fallback);
-                self.show_toast(
-                    ToastTone::Danger,
-                    t!("edit.save_failed"),
-                    Some(err.to_string()),
-                );
+                if let SaveError::RequiresSaveAs(reason) = err {
+                    self.show_toast(ToastTone::Info, t!(save_as_reason_key(reason)), None);
+                } else {
+                    self.show_toast(
+                        ToastTone::Danger,
+                        t!("edit.save_failed"),
+                        Some(err.to_string()),
+                    );
+                }
                 if result.generation == self.media_generation {
                     self.edit.after_save_action = None;
                     self.edit.pending_reopen_mode = None;
