@@ -14,6 +14,7 @@ use serde_json::{Map, Value};
 
 use crate::locale::{LanguageMode, ResolvedLanguage};
 use crate::migrate_legacy::{import_legacy_file, legacy_imageresizerj_config_path};
+use crate::notification_config::NotificationConfig;
 use crate::system_prefs::{DarkVariant, ThemePreference};
 use crate::viewer_config::{KeymapConfig, UiLayoutConfig, ViewerConfig};
 use crate::window_place::SavedWindowPlacement;
@@ -167,6 +168,7 @@ pub struct KadrjConfig {
     pub ui_layout: UiLayoutConfig,
     pub keymap: KeymapConfig,
     pub resizer: ResizerConfig,
+    pub notifications: NotificationConfig,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -189,6 +191,7 @@ impl Default for KadrjConfig {
             ui_layout: UiLayoutConfig::default(),
             keymap: KeymapConfig::default(),
             resizer: ResizerConfig::default(),
+            notifications: NotificationConfig::default(),
             other: BTreeMap::new(),
         }
     }
@@ -316,6 +319,15 @@ pub fn parse_config_str(raw_text: &str) -> Result<(KadrjConfig, Option<(u32, u32
             Value::String("auto_fit_image".to_string()),
         );
     }
+    if !map.contains_key("notifications")
+        && map.get("show_notifications").and_then(Value::as_bool) == Some(false)
+    {
+        let mut notif = Map::new();
+        notif.insert("in_app_enabled".to_string(), Value::Bool(false));
+        notif.insert("native_background_enabled".to_string(), Value::Bool(false));
+        notif.insert("os_context_menu_enabled".to_string(), Value::Bool(false));
+        map.insert("notifications".to_string(), Value::Object(notif));
+    }
     let config = serde_json::from_value::<KadrjConfig>(Value::Object(map))
         .map(KadrjConfig::normalized)
         .map_err(|err| err.to_string())?;
@@ -346,6 +358,8 @@ impl KadrjConfig {
         self.ui_layout = self.ui_layout.normalized();
         self.keymap = self.keymap.normalized();
         self.resizer = self.resizer.normalized();
+        self.notifications = self.notifications.normalized();
+        self.show_notifications = self.notifications.any_enabled();
         self
     }
 
@@ -738,5 +752,18 @@ mod tests {
             crate::viewer_config::WindowBehaviorMode::AutoFitImage
         );
         assert!(cfg.viewer.auto_fit_window);
+    }
+
+    #[test]
+    fn legacy_show_notifications_false_upgrades_to_notifications_config() {
+        let raw = r#"{
+            "version": 2,
+            "show_notifications": false
+        }"#;
+        let (cfg, _) = super::parse_config_str(raw).unwrap();
+        assert!(!cfg.show_notifications);
+        assert!(!cfg.notifications.in_app_enabled);
+        assert!(!cfg.notifications.native_background_enabled);
+        assert!(!cfg.notifications.os_context_menu_enabled);
     }
 }

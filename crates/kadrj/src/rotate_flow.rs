@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use iced::Task;
 use iced::widget::image::Handle as ImageHandle;
+use kadrj_platform::NotificationCategory;
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     DecodedMedia, EditOp, FolderWatcher, LazyTiffDocument, OverwriteOp, RgbaFrame,
@@ -21,6 +22,7 @@ use rust_i18n::t;
 use crate::app::{KadrjApp, Message, PendingImageZoom, TiffEditUpdate, reindex_tiff_after_edit_bg};
 use crate::compress_flow::CompressReopenSpec;
 use crate::edit_flow::{PendingUnsavedAction, edit_op_osd};
+use crate::notifications::ToastNotice;
 use crate::progress::{ActiveProgress, ProgressKind};
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
 use crate::undo_snapshot::{
@@ -262,7 +264,11 @@ impl KadrjApp {
         }
         let policy = self.active_overwrite_policy_for(OverwriteOp::RotationOnly);
         if let Some(SavePolicy::Blocked(reason)) = policy {
-            self.show_toast(ToastTone::Info, t!(rotate_blocked_reason_key(reason)), None);
+            self.notify_toast(ToastNotice::new(
+                NotificationCategory::Editing,
+                ToastTone::Info,
+                t!(rotate_blocked_reason_key(reason)),
+            ));
             return Task::none();
         }
         if self.has_pending_tool_changes() || self.has_pending_compress_changes() {
@@ -286,7 +292,11 @@ impl KadrjApp {
             };
             self.show_osd(edit_op_osd(op));
             if !was_dirty && let Some(SavePolicy::RequireSaveAs(reason)) = policy {
-                self.show_toast(ToastTone::Info, t!(rotate_blocked_reason_key(reason)), None);
+                self.notify_toast(ToastNotice::new(
+                    NotificationCategory::Editing,
+                    ToastTone::Info,
+                    t!(rotate_blocked_reason_key(reason)),
+                ));
             }
             return commit_task;
         }
@@ -353,7 +363,15 @@ impl KadrjApp {
                 let name = saved_path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned());
-                self.show_toast(ToastTone::Success, t!("edit.saved"), name);
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Editing,
+                        ToastTone::Success,
+                        t!("edit.saved"),
+                    )
+                    .with_body_opt(name)
+                    .background(),
+                );
                 Task::none()
             }
             AfterRotateFlush::SaveAsDialog => self.handle_save_as_dialog(),
@@ -581,12 +599,20 @@ impl KadrjApp {
                 self.rotate.after_flush = None;
                 self.record_failed_rotation_in_history(fail);
                 if let SaveError::RequiresSaveAs(reason) = err {
-                    self.show_toast(ToastTone::Info, t!(rotate_blocked_reason_key(reason)), None);
+                    self.notify_toast(ToastNotice::new(
+                        NotificationCategory::Editing,
+                        ToastTone::Info,
+                        t!(rotate_blocked_reason_key(reason)),
+                    ));
                 } else if !matches!(err, SaveError::Cancelled) {
-                    self.show_toast(
-                        ToastTone::Danger,
-                        t!("edit.save_failed"),
-                        Some(err.to_string()),
+                    self.notify_toast(
+                        ToastNotice::new(
+                            NotificationCategory::Alerts,
+                            ToastTone::Danger,
+                            t!("edit.save_failed"),
+                        )
+                        .with_body(err.to_string())
+                        .background(),
                     );
                 }
                 Task::none()

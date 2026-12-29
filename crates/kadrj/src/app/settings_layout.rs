@@ -7,10 +7,10 @@ use iced::{Point, Task};
 use kadrj_platform::{
     DEFAULT_TITLE_TEMPLATE, DarkVariant, EdgeNavMode, FloatingBarOrientation, KadrjConfig,
     KeymapConfig, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH,
-    MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
-    MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfModeSwitcherStyle,
-    SidebarDefaultTab, SidebarDocAutoOpen, ThemePreference, WindowBehaviorMode, open_allowed_url,
-    open_local_path,
+    MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX, MAX_TOAST_DURATION_SECS,
+    MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX,
+    MIN_TOAST_DURATION_SECS, NotificationCategory, PdfModeSwitcherStyle, SidebarDefaultTab,
+    SidebarDocAutoOpen, ThemePreference, WindowBehaviorMode, open_allowed_url, open_local_path,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, DEFAULT_ACCENT, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, ThemeVariant,
@@ -23,6 +23,7 @@ use kadrj_viewer::{
 };
 use rust_i18n::t;
 
+use crate::notifications::ToastSample;
 use crate::overlays::{
     floating_toolbar_bounds_size, floating_toolbar_origin, px_to_floating_rel,
     rel_permille_from_ratio,
@@ -46,6 +47,7 @@ impl KadrjApp {
         self.edge_nav_hover = EdgeHoverZone::None;
         self.edge_nav_btn_hover = EdgeHoverZone::None;
         self.settings_open = true;
+        self.settings_notif_duration = self.config.notifications.duration_secs.to_string();
         if let Some(target) = tab {
             self.settings_tab = target;
         }
@@ -531,6 +533,12 @@ impl KadrjApp {
                 self.page_input_value = raw.chars().filter(char::is_ascii_digit).take(5).collect();
             }
             Message::DismissToast => self.feedback.toast = None,
+            Message::ToastHover(hovered) => {
+                if let Some(toast) = self.feedback.toast.as_mut() {
+                    toast.hovered = *hovered;
+                    toast.last_updated = Instant::now();
+                }
+            }
             _ => return false,
         }
         true
@@ -1057,12 +1065,124 @@ impl KadrjApp {
         true
     }
 
+    fn update_settings_notifications(&mut self, message: &Message) -> bool {
+        match message {
+            Message::SetNotifAppMode(mode) => {
+                self.config.notifications.set_app_mode(*mode);
+                self.config.show_notifications = self.config.notifications.any_enabled();
+                if !self.config.notifications.in_app_enabled {
+                    self.feedback.toast = None;
+                }
+                self.persist();
+            }
+            Message::ToggleNotifNativeBackground => {
+                if !self.config.notifications.native_bg_locked() {
+                    self.config.notifications.native_background_enabled =
+                        !self.config.notifications.native_background_enabled;
+                    self.config.show_notifications = self.config.notifications.any_enabled();
+                    self.persist();
+                }
+            }
+            Message::ToggleNotifOsContextMenu => {
+                self.config.notifications.os_context_menu_enabled =
+                    !self.config.notifications.os_context_menu_enabled;
+                self.config.show_notifications = self.config.notifications.any_enabled();
+                self.persist();
+            }
+            Message::ToggleNotifOsShowDelta => {
+                self.config.notifications.os_context_menu_show_delta =
+                    !self.config.notifications.os_context_menu_show_delta;
+                self.persist();
+            }
+            Message::SetNotifPosition(pos) => {
+                self.config.notifications.position = *pos;
+                self.persist();
+            }
+            Message::SetNotifNativePosition(pos) => {
+                self.config.notifications.native_position = *pos;
+                self.persist();
+            }
+            Message::SetNotifSize(size) => {
+                self.config.notifications.size = *size;
+                self.persist();
+            }
+            Message::SetNotifCardPreset(preset) => {
+                self.config.notifications.card_preset = *preset;
+                self.persist();
+            }
+            Message::SetNotifTextWrap(wrap) => {
+                self.config.notifications.text_wrap = *wrap;
+                self.persist();
+            }
+            Message::SetNotifTextSize(text_size) => {
+                self.config.notifications.text_size = *text_size;
+                self.persist();
+            }
+            Message::SetNotifTextStyle(text_style) => {
+                self.config.notifications.text_style = *text_style;
+                self.persist();
+            }
+            Message::SetNotifDurationSecs(secs) => {
+                self.config.notifications.duration_secs =
+                    (*secs).clamp(MIN_TOAST_DURATION_SECS, MAX_TOAST_DURATION_SECS);
+                self.settings_notif_duration = self.config.notifications.duration_secs.to_string();
+                self.persist();
+            }
+            Message::SetNotifDurationInput(raw) => {
+                let digits: String = raw.chars().filter(char::is_ascii_digit).take(2).collect();
+                self.settings_notif_duration.clone_from(&digits);
+                if let Ok(val) = digits.parse::<u8>()
+                    && (MIN_TOAST_DURATION_SECS..=MAX_TOAST_DURATION_SECS).contains(&val)
+                {
+                    self.config.notifications.duration_secs = val;
+                    self.persist();
+                }
+            }
+            Message::ToggleNotifPauseOnHover => {
+                self.config.notifications.pause_on_hover =
+                    !self.config.notifications.pause_on_hover;
+                self.persist();
+            }
+            Message::ToggleNotifCategory(category) => {
+                self.config.notifications.categories.toggle(*category);
+                self.persist();
+            }
+            Message::SetNotifPreviewCategory(category) => {
+                self.settings_notif_preview_category = *category;
+            }
+            Message::TestInAppToast => {
+                self.show_toast_preview(self.settings_notif_preview_category);
+            }
+            Message::TestNativeToast => {
+                self.flush_config_before_native_toast();
+                if let Err(err) = crate::notifications::dispatch_sample_native_toast(
+                    self.settings_notif_preview_category,
+                    &self.config.notifications,
+                ) {
+                    self.push_active_toast(
+                        NotificationCategory::Alerts,
+                        ToastSample {
+                            tone: ToastTone::Warning,
+                            icon: None,
+                            title: err,
+                            body: None,
+                            delta: None,
+                        },
+                    );
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn update_settings_message(&mut self, message: &Message) -> bool {
         if self.update_settings_general(message)
             || self.update_settings_zoom_and_nav(message)
             || self.update_settings_appearance_and_viewer(message)
             || self.update_settings_sidebar(message)
             || self.update_settings_resizer(message)
+            || self.update_settings_notifications(message)
             || self.update_settings_input_and_about(message)
         {
             return true;
@@ -1094,6 +1214,7 @@ impl KadrjApp {
                 self.settings_resizer_width = self.config.resizer.target_width.to_string();
                 self.settings_pdf_dpi = self.config.resizer.pdf_compress_dpi.to_string();
                 self.settings_pdf_export_dpi = self.config.resizer.pdf_export_dpi.to_string();
+                self.settings_notif_duration = self.config.notifications.duration_secs.to_string();
                 if *tab == SettingsTab::Sidebar {
                     self.filmstrip_last_revealed = None;
                     self.apply_filmstrip_auto_visibility(self.is_multipage_active());
@@ -1124,6 +1245,7 @@ impl KadrjApp {
                 self.settings_resizer_width = self.config.resizer.target_width.to_string();
                 self.settings_pdf_dpi = self.config.resizer.pdf_compress_dpi.to_string();
                 self.settings_pdf_export_dpi = self.config.resizer.pdf_export_dpi.to_string();
+                self.settings_notif_duration = self.config.notifications.duration_secs.to_string();
                 self.settings_accent_picker_open = false;
                 self.settings_reset_confirm = false;
                 self.filmstrip_last_revealed = None;

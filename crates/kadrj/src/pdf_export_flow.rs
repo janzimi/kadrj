@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use iced::Task;
 use kadrj_pdf::{MAX_RENDER_DIM, MIN_RENDER_DIM};
+use kadrj_platform::NotificationCategory;
 use kadrj_resizer::{
     OutputFormat, TiffToImagesRequest, TiffToImagesTarget, export_tiff_to_images_with_progress,
 };
@@ -21,6 +22,7 @@ use kadrj_viewer::{
 use crate::app::{KadrjApp, Message};
 use crate::compress_flow::{format_filter_spec, resizer_locale};
 use crate::edit_flow::sanitize_numeric_input;
+use crate::notifications::ToastNotice;
 use crate::progress::{ActiveProgress, ProgressKind};
 use crate::rotate_flow::AfterRotateFlush;
 
@@ -181,13 +183,16 @@ impl KadrjApp {
             format_quick_badge(&self.config.resizer)
         };
         self.persist();
-        self.show_toast(
-            ToastTone::Success,
-            locale.pick(
-                "Параметры PDF/TIFF → IMG сохранены",
-                "PDF/TIFF → IMG defaults saved",
-            ),
-            Some(badge),
+        self.notify_toast(
+            ToastNotice::new(
+                NotificationCategory::Compression,
+                ToastTone::Success,
+                locale.pick(
+                    "Параметры PDF/TIFF → IMG сохранены",
+                    "PDF/TIFF → IMG defaults saved",
+                ),
+            )
+            .with_body(badge),
         );
     }
 
@@ -473,7 +478,11 @@ impl KadrjApp {
                         locale.pick("Страницы TIFF экспортированы", "TIFF pages exported")
                     }
                 };
-                self.show_toast(ToastTone::Success, title, Some(body));
+                self.notify_toast(
+                    ToastNotice::new(NotificationCategory::Compression, ToastTone::Success, title)
+                        .with_body(body)
+                        .background(),
+                );
                 if let Some(dir) = self.catalog.dir().map(Path::to_path_buf) {
                     self.spawn_folder_scan(dir, self.active_path.clone());
                 }
@@ -486,7 +495,11 @@ impl KadrjApp {
                         locale.pick("Ошибка экспорта TIFF", "TIFF export failed")
                     }
                 };
-                self.show_toast(ToastTone::Danger, title, Some(err));
+                self.notify_toast(
+                    ToastNotice::new(NotificationCategory::Alerts, ToastTone::Danger, title)
+                        .with_body(err)
+                        .background(),
+                );
             }
         }
     }

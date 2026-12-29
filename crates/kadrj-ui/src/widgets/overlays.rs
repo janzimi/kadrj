@@ -1,8 +1,10 @@
 //! Overlay widgets: toast notifications, modal dialogs, and tooltips.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Column, Space, button, column, container, opaque, row, text, tooltip};
-use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector};
+use iced::widget::{
+    Column, Row, Space, button, column, container, mouse_area, opaque, row, text, tooltip,
+};
+use iced::{Background, Border, Color, Element, Font, Length, Padding, Shadow, Vector};
 
 use crate::icons::{IconName, icon};
 use crate::widgets::UiTheme;
@@ -37,6 +39,147 @@ impl ToastTone {
             Self::Danger => ui.palette.overlay_danger.to_iced(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastSizeMode {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastLayoutPreset {
+    #[default]
+    Full,
+    Compact,
+    Minimal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastWrapMode {
+    #[default]
+    Wrap,
+    Truncate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastFontSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastFontStyle {
+    #[default]
+    Standard,
+    Bold,
+    Calm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToastStyle {
+    pub size: ToastSizeMode,
+    pub preset: ToastLayoutPreset,
+    pub wrap: ToastWrapMode,
+    pub text_size: ToastFontSize,
+    pub text_style: ToastFontStyle,
+    pub frameless: bool,
+}
+
+impl ToastStyle {
+    #[must_use]
+    pub fn width_px(self, ui: &UiTheme) -> f32 {
+        match self.size {
+            ToastSizeMode::Compact => ui.tokens.scaled(280.0),
+            ToastSizeMode::Standard => ui.tokens.control.toast_width,
+            ToastSizeMode::Large => ui.tokens.scaled(420.0),
+        }
+    }
+
+    fn padding(self, ui: &UiTheme) -> Padding {
+        let sp = ui.tokens.spacing;
+        match self.size {
+            ToastSizeMode::Compact => Padding::from([sp.xs, sp.sm]),
+            ToastSizeMode::Standard => Padding::from([sp.sm, sp.md]),
+            ToastSizeMode::Large => Padding::from([sp.md, sp.lg]),
+        }
+    }
+
+    fn icon_px(self, ui: &UiTheme) -> f32 {
+        match self.size {
+            ToastSizeMode::Compact => ui.tokens.control.icon_sm,
+            ToastSizeMode::Standard => ui.tokens.control.icon_md,
+            ToastSizeMode::Large => ui.tokens.control.icon_lg,
+        }
+    }
+
+    fn font_sizes(self, ui: &UiTheme) -> (f32, f32) {
+        match self.text_size {
+            ToastFontSize::Small => (ui.tokens.text.caption, ui.tokens.text.micro),
+            ToastFontSize::Normal => (ui.tokens.text.body, ui.tokens.text.caption),
+            ToastFontSize::Large => (ui.tokens.scaled(16.0), ui.tokens.text.body),
+        }
+    }
+
+    fn fonts(self, ui: &UiTheme) -> (Font, Font) {
+        match self.text_style {
+            ToastFontStyle::Standard => (ui.tokens.fonts.semibold, ui.tokens.fonts.regular),
+            ToastFontStyle::Bold => (ui.tokens.fonts.semibold, ui.tokens.fonts.semibold),
+            ToastFontStyle::Calm => (ui.tokens.fonts.regular, ui.tokens.fonts.regular),
+        }
+    }
+
+    const fn char_limits(self) -> (usize, usize) {
+        match self.size {
+            ToastSizeMode::Compact => (30, 40),
+            ToastSizeMode::Standard => (42, 56),
+            ToastSizeMode::Large => (56, 74),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastDelta {
+    pub label: String,
+    pub positive_saving: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastAction<Message> {
+    pub label: String,
+    pub on_press: Message,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastCardData<Message> {
+    pub tone: ToastTone,
+    pub icon: Option<IconName>,
+    pub title: String,
+    pub body: Option<String>,
+    pub delta: Option<ToastDelta>,
+    pub action: Option<ToastAction<Message>>,
+    pub on_dismiss: Option<Message>,
+    pub on_card_press: Option<Message>,
+    pub on_hover_enter: Option<Message>,
+    pub on_hover_exit: Option<Message>,
+}
+
+fn truncate_toast_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if max_chars == 0 || trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let take_len = max_chars.saturating_sub(1);
+    let mut out: String = trimmed.chars().take(take_len).collect();
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    out.push('\u{2026}');
+    out
 }
 
 fn overlay_close_button<'a, Message: Clone + 'a>(
@@ -88,42 +231,180 @@ fn overlay_close_button<'a, Message: Clone + 'a>(
     .into()
 }
 
-#[must_use]
-pub fn toast_card<'a, Message: Clone + 'a>(
+fn toast_delta_badge<'a, Message: 'a>(
     ui: &UiTheme,
-    tone: ToastTone,
-    title: impl Into<String>,
-    body: Option<String>,
-    on_dismiss: Option<Message>,
+    delta: ToastDelta,
+    font_px: f32,
+) -> Element<'a, Message> {
+    let accent = if delta.positive_saving {
+        ui.palette.overlay_success
+    } else {
+        ui.palette.overlay_danger
+    };
+    let fg = accent.to_iced();
+    let bg = accent.to_iced_alpha(0.16);
+    let border_color = accent.to_iced_alpha(0.42);
+    let radius = ui.tokens.radius.sm;
+
+    container(
+        text(delta.label)
+            .size(font_px)
+            .font(ui.tokens.fonts.tabular)
+            .color(fg),
+    )
+    .padding(Padding::from([2.0, 6.0]))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: radius.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn toast_action_button<'a, Message: Clone + 'a>(
+    ui: &UiTheme,
+    action: ToastAction<Message>,
+    font_px: f32,
 ) -> Element<'a, Message> {
     let pal = ui.palette;
-    let elev = ui.tokens.elevation;
-    let tone_color = tone.accent_color(ui);
+    let fg = pal.overlay_text.to_iced();
+    let border_color = pal.overlay_border.to_iced();
+    let (idle_bg, hover_bg, pressed_bg) = if pal.variant.is_light() {
+        (
+            pal.surface_hover.to_iced(),
+            pal.surface_pressed.to_iced(),
+            pal.border.to_iced(),
+        )
+    } else {
+        (
+            pal.overlay_border.to_iced_alpha(0.6),
+            pal.overlay_border.to_iced(),
+            pal.overlay_border
+                .mix_toward(pal.overlay_text, 0.16)
+                .to_iced(),
+        )
+    };
+    let radius = ui.tokens.radius.sm;
 
-    let mut copy = Column::new().spacing(ui.tokens.spacing.xxs).push(
-        text(title.into())
-            .size(ui.tokens.text.body)
+    button(
+        text(action.label)
+            .size(font_px)
             .font(ui.tokens.fonts.semibold)
+            .color(fg),
+    )
+    .padding(Padding::from([4.0, 8.0]))
+    .on_press(action.on_press)
+    .style(move |_theme, status| {
+        let bg = match status {
+            button::Status::Hovered => hover_bg,
+            button::Status::Pressed => pressed_bg,
+            _ => idle_bg,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
+fn build_toast_copy<'a, Message: 'a>(
+    ui: &UiTheme,
+    style: ToastStyle,
+    title: String,
+    body: Option<String>,
+) -> Element<'a, Message> {
+    let pal = ui.palette;
+    let (title_px, body_px) = style.font_sizes(ui);
+    let (title_font, body_font) = style.fonts(ui);
+    let (title_limit, body_limit) = style.char_limits();
+
+    if style.preset == ToastLayoutPreset::Compact {
+        let combined = match body.filter(|detail| !detail.trim().is_empty()) {
+            Some(detail) => format!("{title} \u{00b7} {}", detail.trim()),
+            None => title,
+        };
+        let shown = if style.wrap == ToastWrapMode::Truncate {
+            truncate_toast_text(&combined, title_limit.saturating_add(16))
+        } else {
+            combined
+        };
+        return text(shown)
+            .size(title_px)
+            .font(title_font)
+            .color(pal.overlay_text.to_iced())
+            .into();
+    }
+
+    let shown_title = if style.wrap == ToastWrapMode::Truncate {
+        truncate_toast_text(&title, title_limit)
+    } else {
+        title
+    };
+    let mut copy = Column::new().spacing(ui.tokens.spacing.xxs).push(
+        text(shown_title)
+            .size(title_px)
+            .font(title_font)
             .color(pal.overlay_text.to_iced()),
     );
-    if let Some(detail) = body
-        && !detail.is_empty()
-    {
+    if let Some(detail) = body.filter(|val| !val.trim().is_empty()) {
+        let shown_detail = if style.wrap == ToastWrapMode::Truncate {
+            truncate_toast_text(&detail, body_limit)
+        } else {
+            detail
+        };
         copy = copy.push(
-            text(detail)
-                .size(ui.tokens.text.caption)
+            text(shown_detail)
+                .size(body_px)
+                .font(body_font)
                 .color(pal.overlay_text_muted.to_iced()),
         );
     }
+    copy.into()
+}
 
-    let mut line = row![
-        icon(tone.icon_name(), ui.tokens.control.icon_md, tone_color),
-        container(copy).width(Length::Fill),
-    ]
-    .spacing(ui.tokens.spacing.sm)
-    .align_y(Vertical::Center);
+#[must_use]
+pub fn toast_card_styled<'a, Message: Clone + 'a>(
+    ui: &UiTheme,
+    style: ToastStyle,
+    data: ToastCardData<Message>,
+) -> Element<'a, Message> {
+    let pal = ui.palette;
+    let elev = ui.tokens.elevation;
+    let tone_color = data.tone.accent_color(ui);
+    let (_, body_px) = style.font_sizes(ui);
 
-    if let Some(dismiss_msg) = on_dismiss {
+    let mut line = Row::new()
+        .spacing(ui.tokens.spacing.sm)
+        .align_y(Vertical::Center);
+
+    if style.preset != ToastLayoutPreset::Minimal {
+        let icon_name = data.icon.unwrap_or_else(|| data.tone.icon_name());
+        line = line.push(icon(icon_name, style.icon_px(ui), tone_color));
+    }
+
+    let copy = build_toast_copy(ui, style, data.title, data.body);
+    line = line.push(container(copy).width(Length::Fill));
+
+    if let Some(delta) = data.delta {
+        line = line.push(toast_delta_badge(ui, delta, body_px));
+    }
+    if let Some(action) = data.action {
+        line = line.push(toast_action_button(ui, action, body_px));
+    }
+    if style.preset != ToastLayoutPreset::Minimal
+        && let Some(dismiss_msg) = data.on_dismiss
+    {
         line = line.push(overlay_close_button(ui, dismiss_msg));
     }
 
@@ -133,24 +414,78 @@ pub fn toast_card<'a, Message: Clone + 'a>(
     let radius = ui.tokens.radius.lg;
     let shadow_color = pal.shadow_color.to_iced_alpha(pal.toast_shadow_alpha);
 
-    container(line)
-        .width(Length::Fixed(ui.tokens.control.toast_width))
-        .padding(Padding::from([ui.tokens.spacing.sm, ui.tokens.spacing.md]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: Border {
-                color: border_color,
-                width: border_width,
-                radius: radius.into(),
-            },
-            shadow: Shadow {
-                color: shadow_color,
-                offset: Vector::new(0.0, elev.toast_offset_y),
-                blur_radius: elev.toast_blur,
-            },
-            ..container::Style::default()
-        })
-        .into()
+    let card_box = if style.frameless {
+        container(line)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Vertical::Center)
+            .padding(style.padding(ui))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bg)),
+                ..container::Style::default()
+            })
+    } else {
+        container(line)
+            .width(Length::Fixed(style.width_px(ui)))
+            .padding(style.padding(ui))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bg)),
+                border: Border {
+                    color: border_color,
+                    width: border_width,
+                    radius: radius.into(),
+                },
+                shadow: Shadow {
+                    color: shadow_color,
+                    offset: Vector::new(0.0, elev.toast_offset_y),
+                    blur_radius: elev.toast_blur,
+                },
+                ..container::Style::default()
+            })
+    };
+
+    let mut card_el: Element<'a, Message> = card_box.into();
+    if data.on_hover_enter.is_some() || data.on_hover_exit.is_some() || data.on_card_press.is_some()
+    {
+        let mut area = mouse_area(card_el);
+        if let Some(msg) = data.on_hover_enter {
+            area = area.on_enter(msg);
+        }
+        if let Some(msg) = data.on_hover_exit {
+            area = area.on_exit(msg);
+        }
+        if let Some(msg) = data.on_card_press {
+            area = area.on_press(msg);
+        }
+        card_el = area.into();
+    }
+    card_el
+}
+
+#[must_use]
+pub fn toast_card<'a, Message: Clone + 'a>(
+    ui: &UiTheme,
+    tone: ToastTone,
+    title: impl Into<String>,
+    body: Option<String>,
+    on_dismiss: Option<Message>,
+) -> Element<'a, Message> {
+    toast_card_styled(
+        ui,
+        ToastStyle::default(),
+        ToastCardData {
+            tone,
+            icon: None,
+            title: title.into(),
+            body,
+            delta: None,
+            action: None,
+            on_dismiss,
+            on_card_press: None,
+            on_hover_enter: None,
+            on_hover_exit: None,
+        },
+    )
 }
 
 fn dialog_close_button<'a, Message: Clone + 'a>(
@@ -324,7 +659,7 @@ mod tests {
     use crate::tokens::UiTokens;
     use crate::widgets::UiTheme;
 
-    use super::ToastTone;
+    use super::{ToastSizeMode, ToastStyle, ToastTone, truncate_toast_text};
 
     #[test]
     fn toast_tones_map_to_distinct_semantic_colors() {
@@ -342,5 +677,36 @@ mod tests {
             assert_ne!(success, warning);
             assert_ne!(warning, danger);
         }
+    }
+
+    #[test]
+    fn toast_style_widths_scale_monotonically() {
+        let ui = UiTheme::new(
+            ThemePalette::build(ThemeVariant::Dark, DEFAULT_ACCENT, 0),
+            UiTokens::default(),
+        );
+        let compact = ToastStyle {
+            size: ToastSizeMode::Compact,
+            ..ToastStyle::default()
+        }
+        .width_px(&ui);
+        let standard = ToastStyle::default().width_px(&ui);
+        let large = ToastStyle {
+            size: ToastSizeMode::Large,
+            ..ToastStyle::default()
+        }
+        .width_px(&ui);
+        assert!(compact < standard);
+        assert!(standard < large);
+    }
+
+    #[test]
+    fn truncate_toast_text_respects_utf8_boundaries() {
+        assert_eq!(truncate_toast_text("Сохранено", 20), "Сохранено");
+        assert_eq!(
+            truncate_toast_text("Сохранено на диск", 10),
+            "Сохранено\u{2026}"
+        );
+        assert_eq!(truncate_toast_text("abcdefgh", 5), "abcd\u{2026}");
     }
 }

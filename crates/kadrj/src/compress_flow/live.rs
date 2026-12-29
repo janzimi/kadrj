@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use iced::Task;
-use kadrj_platform::normalize_file_state_key;
+use kadrj_platform::{NotificationCategory, normalize_file_state_key};
 use kadrj_resizer::fs_ops::{remove_file_force, to_fs_path};
 use kadrj_resizer::{
     DynamicImage, LiveCommitOutcome, LiveEncoded, MessageLocale, OutputFormat, commit_live_encoded,
@@ -17,12 +17,13 @@ use kadrj_resizer::{
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CompressSession, CompressSourceInfo, DecodedMedia, FolderWatcher, RgbaFrame, SaveError,
-    TargetPage, WatchPauseGuard, format_bytes_compact, format_delta_label, read_properties,
-    rgba_frame_to_dynamic, with_file_save_lock,
+    TargetPage, WatchPauseGuard, format_bytes_compact, read_properties, rgba_frame_to_dynamic,
+    with_file_save_lock,
 };
 
 use crate::app::{KadrjApp, Message, PendingImageZoom};
 use crate::edit_flow::{ActiveEditModeKind, PendingUnsavedAction};
+use crate::notifications::{ToastNotice, toast_delta_from_bytes};
 use crate::progress::{ActiveProgress, ProgressKind};
 use crate::undo_snapshot::{
     DiskReplaceUndo, UndoSnapshot, restore_snapshot_to_path_with_progress,
@@ -187,10 +188,7 @@ fn format_compressed_toast_body(
     let after_str = format_bytes_compact(bytes_after, locale);
     let mut summary = if bytes_before > 0 {
         let before_str = format_bytes_compact(bytes_before, locale);
-        match format_delta_label(bytes_before, bytes_after) {
-            Some(delta) => format!("{name} · {before_str} → {after_str} ({delta})"),
-            None => format!("{name} · {before_str} → {after_str}"),
-        }
+        format!("{name} · {before_str} → {after_str}")
     } else {
         format!("{name} · {after_str}")
     };
@@ -362,10 +360,10 @@ impl KadrjApp {
         toast_note: ReplaceToastNote,
         locale: MessageLocale,
     ) {
-        let tone = if outcome.warning.is_some() {
-            ToastTone::Warning
+        let (category, tone) = if outcome.warning.is_some() {
+            (NotificationCategory::Alerts, ToastTone::Warning)
         } else {
-            ToastTone::Success
+            (NotificationCategory::Compression, ToastTone::Success)
         };
         let body = format_compressed_toast_body(
             &outcome.output_path,
@@ -375,10 +373,16 @@ impl KadrjApp {
             outcome.warning.as_deref(),
             locale,
         );
-        self.show_toast(
-            tone,
-            locale.pick("Сжатие завершено", "Compression complete"),
-            Some(body),
+        let delta = toast_delta_from_bytes(outcome.original_bytes, outcome.output_bytes);
+        self.notify_toast(
+            ToastNotice::new(
+                category,
+                tone,
+                locale.pick("Сжатие завершено", "Compression complete"),
+            )
+            .with_body(body)
+            .with_delta(delta)
+            .background(),
         );
     }
 
@@ -638,10 +642,11 @@ impl KadrjApp {
                     self.edit.after_save_action = None;
                     self.edit.pending_reopen_mode = None;
                 }
-                self.show_toast(
-                    ToastTone::Danger,
-                    locale.pick("Ошибка сжатия", "Compression failed"),
-                    Some(err),
+                let err_title = locale.pick("Ошибка сжатия", "Compression failed");
+                self.notify_toast(
+                    ToastNotice::new(NotificationCategory::Alerts, ToastTone::Danger, err_title)
+                        .with_body(err)
+                        .background(),
                 );
                 Task::none()
             }
@@ -719,10 +724,13 @@ impl KadrjApp {
                 } else {
                     self.file_thumb_worker.refresh(&result.undo.original_path);
                 }
-                self.show_toast(
-                    ToastTone::Info,
-                    locale.pick("Оригинал восстановлен", "Original restored"),
-                    None,
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Editing,
+                        ToastTone::Info,
+                        locale.pick("Оригинал восстановлен", "Original restored"),
+                    )
+                    .background(),
                 );
                 if result.generation != self.media_generation {
                     if !result.undo.replaced_in_place
@@ -756,10 +764,14 @@ impl KadrjApp {
                     self.reopen_pdf_handle_silently();
                 }
                 self.compress.push_disk_undo(result.undo);
-                self.show_toast(
-                    ToastTone::Danger,
-                    locale.pick("Не удалось вернуть оригинал", "Failed to restore original"),
-                    Some(err.to_string()),
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        locale.pick("Не удалось вернуть оригинал", "Failed to restore original"),
+                    )
+                    .with_body(err.to_string())
+                    .background(),
                 );
                 Task::none()
             }

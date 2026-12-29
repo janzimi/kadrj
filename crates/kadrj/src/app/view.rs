@@ -4,7 +4,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Canvas, Row, Space, column, container, row, stack, text};
 use iced::{Background, Border, Element, Length, Padding};
 use kadrj_platform::{BackdropMode, BottomBarStyle, EdgeNavMode, EditPanelPosition};
-use kadrj_ui::{ButtonTone, IconName, UiTheme, action_button, icon, toast_card};
+use kadrj_ui::{ButtonTone, IconName, UiTheme, action_button, icon};
 use kadrj_viewer::{FitResult, OrientedRect};
 use rust_i18n::t;
 
@@ -14,6 +14,7 @@ use crate::delete_flow::view_delete_confirm_dialog;
 use crate::edit_canvas::{EditOverlay, EditOverlayCanvas};
 use crate::edit_flow::ActiveEditModeKind;
 use crate::edit_panels::view_active_edit_panel;
+use crate::notifications::view_in_app_toast;
 use crate::overlays::{
     view_active_popover, view_boundary_nav_confirm_dialog, view_edge_nav_buttons,
     view_floating_toolbar, view_unsaved_edits_dialog,
@@ -560,19 +561,13 @@ impl KadrjApp {
             layers = layers.push(view_unsaved_edits_dialog(self, &ui));
         }
         if let Some(toast) = &self.feedback.toast {
-            let toast_el = container(toast_card(
+            layers = layers.push(view_in_app_toast(
                 &ui,
-                toast.tone,
-                toast.title.clone(),
-                toast.body.clone(),
-                Some(Message::DismissToast),
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Horizontal::Right)
-            .align_y(Vertical::Bottom)
-            .padding(ui.tokens.spacing.lg);
-            layers = layers.push(toast_el);
+                &self.config.notifications,
+                self.fullscreen,
+                self.settings_open,
+                toast,
+            ));
         }
         if let Some(resize_frame) = view_window_resize_border(self) {
             layers = layers.push(resize_frame);

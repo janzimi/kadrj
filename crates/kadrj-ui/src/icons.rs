@@ -67,6 +67,8 @@ const SVG_REDO: &[u8] = include_bytes!("../assets/icons/redo.svg");
 const SVG_ARROWS_HORIZONTAL: &[u8] = include_bytes!("../assets/icons/arrows-horizontal.svg");
 const SVG_ARROWS_VERTICAL: &[u8] = include_bytes!("../assets/icons/arrows-vertical.svg");
 const SVG_COMPRESS: &[u8] = include_bytes!("../assets/icons/compress.svg");
+const SVG_BELL: &[u8] = include_bytes!("../assets/icons/bell.svg");
+const SVG_TYPE: &[u8] = include_bytes!("../assets/icons/type.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -132,6 +134,8 @@ pub enum IconName {
     ArrowsHorizontal,
     ArrowsVertical,
     Compress,
+    Bell,
+    Type,
 }
 
 impl IconName {
@@ -197,6 +201,8 @@ impl IconName {
         Self::ArrowsHorizontal,
         Self::ArrowsVertical,
         Self::Compress,
+        Self::Bell,
+        Self::Type,
     ];
 
     #[must_use]
@@ -263,6 +269,8 @@ impl IconName {
             Self::ArrowsHorizontal => SVG_ARROWS_HORIZONTAL,
             Self::ArrowsVertical => SVG_ARROWS_VERTICAL,
             Self::Compress => SVG_COMPRESS,
+            Self::Bell => SVG_BELL,
+            Self::Type => SVG_TYPE,
         }
     }
 

@@ -51,6 +51,7 @@ fn filter_global_event(
         Event::Window(
             window::Event::Resized(_)
             | window::Event::Moved(_)
+            | window::Event::Focused
             | window::Event::Unfocused
             | window::Event::FileHovered(_)
             | window::Event::FilesHoveredLeft
@@ -582,6 +583,12 @@ impl KadrjApp {
             self.floating_bar_hovered = false;
             self.schedule_floating_bar_hide();
         }
+        if let Some(toast) = self.feedback.toast.as_mut()
+            && toast.hovered
+        {
+            toast.hovered = false;
+            toast.last_updated = Instant::now();
+        }
         self.hover_menus.top_menu_hovered = false;
         self.hover_menus.top_popover_hovered = false;
         self.hover_menus.top_menu_open_due = None;
@@ -707,7 +714,12 @@ impl KadrjApp {
                 self.update_floating_bar_drag(position);
                 Task::none()
             }
+            Event::Window(window::Event::Focused) => {
+                self.window_focused = true;
+                Task::none()
+            }
             Event::Window(window::Event::Unfocused) => {
+                self.window_focused = false;
                 self.win_chrome.clear_max_hover();
                 self.win_max_hovered = false;
                 self.space_held = false;
@@ -716,6 +728,12 @@ impl KadrjApp {
                 if self.floating_bar_hovered {
                     self.floating_bar_hovered = false;
                     self.schedule_floating_bar_hide();
+                }
+                if let Some(toast) = self.feedback.toast.as_mut()
+                    && toast.hovered
+                {
+                    toast.hovered = false;
+                    toast.last_updated = Instant::now();
                 }
                 self.matrix_drag_action = None;
                 self.finish_floating_bar_drag();

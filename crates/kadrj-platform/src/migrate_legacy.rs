@@ -12,6 +12,7 @@ use crate::config::{
     deserialize_lenient_enum,
 };
 use crate::locale::LanguageMode;
+use crate::notification_config::NotificationConfig;
 use crate::system_prefs::ThemePreference;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +100,7 @@ pub fn parse_legacy_json(raw_text: &str) -> Result<KadrjConfig, String> {
             enable_tiff_to_pdf: true,
             other: BTreeMap::new(),
         },
+        notifications: NotificationConfig::from_legacy_enabled(legacy.show_notifications),
         ..KadrjConfig::default()
     };
 
@@ -203,6 +205,9 @@ mod tests {
         assert_eq!(cfg.theme, ThemePreference::Dark);
         assert_eq!(cfg.language, LanguageMode::Ru);
         assert!(!cfg.show_notifications);
+        assert!(!cfg.notifications.in_app_enabled);
+        assert!(!cfg.notifications.native_background_enabled);
+        assert!(!cfg.notifications.os_context_menu_enabled);
         assert!(cfg.hint_dismissed);
 
         // Source file must remain completely untouched.

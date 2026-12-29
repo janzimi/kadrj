@@ -6,7 +6,10 @@ use iced::widget::{
     Column, Space, column, container, mouse_area, opaque, row, scrollable, stack, text, text_input,
 };
 use iced::{Background, Border, Color, Element, Length, Padding};
-use kadrj_platform::{KadrjConfig, always_on_top_supported, detect_display_backend};
+use kadrj_platform::{
+    AppNotificationMode, KadrjConfig, NotificationCategory, always_on_top_supported,
+    detect_display_backend, native_toast_position_supported,
+};
 use kadrj_ui::{
     ButtonTone, IconName, TooltipPosition, UiTheme, action_button, card, divider, hairline_h,
     hairline_v, icon, icon_button, modal_dialog, nav_item, setting_row_item, settings_group,
@@ -17,7 +20,8 @@ use rust_i18n::t;
 use crate::app::{KadrjApp, Message};
 use crate::settings_sections::{
     view_about_section, view_actions_section, view_appearance_section, view_compression_section,
-    view_general_section, view_input_section, view_sidebar_section, view_viewer_section,
+    view_general_section, view_input_section, view_notifications_section, view_sidebar_section,
+    view_viewer_section,
 };
 
 const SETTINGS_HEADER_HEIGHT: f32 = 44.0;
@@ -31,6 +35,7 @@ pub enum SettingsTab {
     Sidebar,
     Actions,
     Compression,
+    Notifications,
     Input,
     About,
 }
@@ -43,6 +48,7 @@ impl SettingsTab {
         Self::Sidebar,
         Self::Actions,
         Self::Compression,
+        Self::Notifications,
         Self::Input,
         Self::About,
     ];
@@ -56,6 +62,7 @@ impl SettingsTab {
             Self::Sidebar => "nav.sidebar",
             Self::Actions => "nav.actions",
             Self::Compression => "nav.compression",
+            Self::Notifications => "nav.notifications",
             Self::Input => "nav.input",
             Self::About => "nav.about",
         }
@@ -70,6 +77,7 @@ impl SettingsTab {
             Self::Sidebar => IconName::SidebarLeft,
             Self::Actions => IconName::LayoutOrientation,
             Self::Compression => IconName::Compress,
+            Self::Notifications => IconName::Bell,
             Self::Input => IconName::Monitor,
             Self::About => IconName::Info,
         }
@@ -384,6 +392,63 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         keywords: "office documents docx odt xlsx ods pptx odp pdf офис документы",
     },
     SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.notif_in_app",
+        desc_key: Some("settings.notif_in_app_desc"),
+        keywords: "notifications toast popup in-app system уведомления тосты всплывающие системные",
+    },
+    SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.notif_native_bg",
+        desc_key: Some("settings.notif_native_bg_desc"),
+        keywords: "native system background dbus windows уведомления системные фон",
+    },
+    SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.notif_position",
+        desc_key: Some("settings.notif_position_desc"),
+        keywords: "toast position corner in-app позиция угол приложение",
+    },
+    SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.notif_native_position",
+        #[cfg(windows)]
+        desc_key: Some("settings.notif_native_position_desc_win"),
+        #[cfg(not(windows))]
+        desc_key: Some("settings.notif_native_position_desc_linux"),
+        keywords: "native system toast position corner screen системный позиция угол экран",
+    },
+    SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.notif_size",
+        desc_key: Some("settings.notif_card_preset_desc"),
+        keywords: "toast size preset compact minimal размер вид компактный минимальный",
+    },
+    SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.notif_text_size",
+        desc_key: Some("settings.notif_text_style_desc"),
+        keywords: "toast text font wrap truncate текст шрифт перенос обрезка стиль",
+    },
+    SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.notif_duration",
+        desc_key: Some("settings.notif_duration_desc"),
+        keywords: "toast duration seconds hover pause длительность секунды пауза наведение",
+    },
+    SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.group_notif_categories",
+        desc_key: Some("notif.cat_alerts_desc"),
+        keywords: "categories clipboard editing compression deletion alerts log категории буфер сжатие удаление ошибки лог",
+    },
+    SearchEntry {
+        tab: SettingsTab::Notifications,
+        title_key: "settings.notif_os_menu",
+        desc_key: Some("settings.notif_os_menu_desc"),
+        keywords: "context menu explorer dolphin delta контекстное меню проводник дельта вес",
+    },
+    SearchEntry {
         tab: SettingsTab::Input,
         title_key: "settings.group_wheel_image",
         desc_key: None,
@@ -547,6 +612,37 @@ fn compression_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.resizer.enable_tiff_to_pdf != def.resizer.enable_tiff_to_pdf)
 }
 
+fn notifications_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    let cur = &cfg.notifications;
+    let base = &def.notifications;
+    let cat_changes = NotificationCategory::ALL
+        .iter()
+        .filter(|&&cat| cur.is_category_enabled(cat) != base.is_category_enabled(cat))
+        .count();
+    let native_bg_changed = usize::from(
+        !cur.native_bg_locked() && cur.native_background_enabled != base.native_background_enabled,
+    );
+    let in_app_pos_changed =
+        usize::from(cur.app_mode == AppNotificationMode::InApp && cur.position != base.position);
+    let native_pos_changed = usize::from(
+        native_toast_position_supported() && cur.native_position != base.native_position,
+    );
+    usize::from(cur.app_mode != base.app_mode)
+        + native_bg_changed
+        + usize::from(cur.os_context_menu_enabled != base.os_context_menu_enabled)
+        + usize::from(cur.os_context_menu_show_delta != base.os_context_menu_show_delta)
+        + in_app_pos_changed
+        + native_pos_changed
+        + usize::from(cur.size != base.size)
+        + usize::from(cur.card_preset != base.card_preset)
+        + usize::from(cur.text_wrap != base.text_wrap)
+        + usize::from(cur.text_size != base.text_size)
+        + usize::from(cur.text_style != base.text_style)
+        + usize::from(cur.duration_secs != base.duration_secs)
+        + usize::from(cur.pause_on_hover != base.pause_on_hover)
+        + cat_changes
+}
+
 fn input_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
     usize::from(cfg.viewer.wheel_image != def.viewer.wheel_image)
         + usize::from(cfg.viewer.ctrl_wheel_image != def.viewer.ctrl_wheel_image)
@@ -566,6 +662,7 @@ pub fn changed_count_for_tab(cfg: &KadrjConfig, tab: SettingsTab) -> usize {
         SettingsTab::Sidebar => sidebar_changed_count(cfg, &def),
         SettingsTab::Actions => actions_changed_count(cfg, &def),
         SettingsTab::Compression => compression_changed_count(cfg, &def),
+        SettingsTab::Notifications => notifications_changed_count(cfg, &def),
         SettingsTab::Input => input_changed_count(cfg, &def),
         SettingsTab::About => 0,
     }
@@ -579,35 +676,38 @@ pub fn total_changed_count(cfg: &KadrjConfig) -> usize {
         + changed_count_for_tab(cfg, SettingsTab::Sidebar)
         + changed_count_for_tab(cfg, SettingsTab::Actions)
         + changed_count_for_tab(cfg, SettingsTab::Compression)
+        + changed_count_for_tab(cfg, SettingsTab::Notifications)
         + changed_count_for_tab(cfg, SettingsTab::Input)
+}
+
+fn reset_general_tab(cfg: &mut KadrjConfig, def: &KadrjConfig) {
+    cfg.language = def.language;
+    cfg.viewer.auto_fit_window = def.viewer.auto_fit_window;
+    cfg.viewer.window_behavior = def.viewer.window_behavior;
+    cfg.viewer.fixed_window_width = def.viewer.fixed_window_width;
+    cfg.viewer.fixed_window_height = def.viewer.fixed_window_height;
+    cfg.viewer.reset_zoom_on_window_shrink = def.viewer.reset_zoom_on_window_shrink;
+    cfg.viewer.remember_file_state = def.viewer.remember_file_state;
+    cfg.viewer.backup_original_to_trash = def.viewer.backup_original_to_trash;
+    cfg.show_hints = def.show_hints;
+    cfg.viewer.nav_boundary_images = def.viewer.nav_boundary_images;
+    cfg.viewer.nav_boundary_tiff = def.viewer.nav_boundary_tiff;
+    cfg.viewer.nav_boundary_pdf = def.viewer.nav_boundary_pdf;
+    cfg.viewer.single_instance = def.viewer.single_instance;
+    cfg.viewer.linux_system_decorations = def.viewer.linux_system_decorations;
+    cfg.viewer.taskbar_progress = def.viewer.taskbar_progress;
+    cfg.viewer.follow_file_manager_sort = def.viewer.follow_file_manager_sort;
+    cfg.viewer.fallback_sort_field = def.viewer.fallback_sort_field;
+    cfg.viewer.fallback_sort_descending = def.viewer.fallback_sort_descending;
+    cfg.viewer.loop_folder = def.viewer.loop_folder;
+    cfg.viewer.slideshow_interval_secs = def.viewer.slideshow_interval_secs;
+    cfg.viewer.slideshow_loop = def.viewer.slideshow_loop;
 }
 
 pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
     let def = KadrjConfig::default();
     match tab {
-        SettingsTab::General => {
-            cfg.language = def.language;
-            cfg.viewer.auto_fit_window = def.viewer.auto_fit_window;
-            cfg.viewer.window_behavior = def.viewer.window_behavior;
-            cfg.viewer.fixed_window_width = def.viewer.fixed_window_width;
-            cfg.viewer.fixed_window_height = def.viewer.fixed_window_height;
-            cfg.viewer.reset_zoom_on_window_shrink = def.viewer.reset_zoom_on_window_shrink;
-            cfg.viewer.remember_file_state = def.viewer.remember_file_state;
-            cfg.viewer.backup_original_to_trash = def.viewer.backup_original_to_trash;
-            cfg.show_hints = def.show_hints;
-            cfg.viewer.nav_boundary_images = def.viewer.nav_boundary_images;
-            cfg.viewer.nav_boundary_tiff = def.viewer.nav_boundary_tiff;
-            cfg.viewer.nav_boundary_pdf = def.viewer.nav_boundary_pdf;
-            cfg.viewer.single_instance = def.viewer.single_instance;
-            cfg.viewer.linux_system_decorations = def.viewer.linux_system_decorations;
-            cfg.viewer.taskbar_progress = def.viewer.taskbar_progress;
-            cfg.viewer.follow_file_manager_sort = def.viewer.follow_file_manager_sort;
-            cfg.viewer.fallback_sort_field = def.viewer.fallback_sort_field;
-            cfg.viewer.fallback_sort_descending = def.viewer.fallback_sort_descending;
-            cfg.viewer.loop_folder = def.viewer.loop_folder;
-            cfg.viewer.slideshow_interval_secs = def.viewer.slideshow_interval_secs;
-            cfg.viewer.slideshow_loop = def.viewer.slideshow_loop;
-        }
+        SettingsTab::General => reset_general_tab(cfg, &def),
         SettingsTab::Appearance => {
             cfg.theme = def.theme;
             cfg.dark_variant = def.dark_variant;
@@ -681,6 +781,10 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.resizer.enable_images_to_pdf = def.resizer.enable_images_to_pdf;
             cfg.resizer.images_to_pdf_use_originals = def.resizer.images_to_pdf_use_originals;
             cfg.resizer.enable_tiff_to_pdf = def.resizer.enable_tiff_to_pdf;
+        }
+        SettingsTab::Notifications => {
+            cfg.notifications = def.notifications;
+            cfg.show_notifications = cfg.notifications.any_enabled();
         }
         SettingsTab::Input => {
             cfg.viewer.wheel_image = def.viewer.wheel_image;
@@ -849,6 +953,7 @@ fn view_settings_sidebar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mes
         SettingsTab::Sidebar,
         SettingsTab::Actions,
         SettingsTab::Compression,
+        SettingsTab::Notifications,
         SettingsTab::Input,
     ] {
         nav = nav.push(nav_item(
@@ -1033,6 +1138,7 @@ pub fn view_settings_overlay<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a,
             SettingsTab::Sidebar => view_sidebar_section(app, ui),
             SettingsTab::Actions => view_actions_section(app, ui),
             SettingsTab::Compression => view_compression_section(app, ui),
+            SettingsTab::Notifications => view_notifications_section(app, ui),
             SettingsTab::Input => view_input_section(app, ui),
             SettingsTab::About => view_about_section(app, ui),
         }
@@ -1075,7 +1181,9 @@ pub fn view_settings_overlay<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a,
 
 #[cfg(test)]
 mod tests {
-    use kadrj_platform::{KadrjConfig, LanguageMode, ThemePreference};
+    use kadrj_platform::{
+        AppNotificationMode, KadrjConfig, LanguageMode, ThemePreference, ToastPosition,
+    };
 
     use crate::app::apply_locale;
 
@@ -1097,13 +1205,22 @@ mod tests {
         cfg.resizer.enable_tiff_to_pdf = false;
         cfg.resizer.pdf_multipage_folder = false;
         cfg.resizer.delete_pdf_originals = true;
+        cfg.notifications.duration_secs = 8;
+        cfg.notifications.categories.clipboard = false;
 
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 2);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 7);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Notifications), 2);
 
         reset_tab_defaults(&mut cfg, SettingsTab::Compression);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 0);
+        reset_tab_defaults(&mut cfg, SettingsTab::Notifications);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Notifications), 0);
+        cfg.notifications.set_app_mode(AppNotificationMode::Os);
+        cfg.notifications.position = ToastPosition::TopLeft;
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Notifications), 1);
+        reset_tab_defaults(&mut cfg, SettingsTab::Notifications);
         reset_tab_defaults(&mut cfg, SettingsTab::General);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 0);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
@@ -1114,6 +1231,12 @@ mod tests {
         apply_locale(LanguageMode::Ru);
         let accent_hits = filter_search_entries("акцент");
         assert!(accent_hits.iter().any(|e| e.tab == SettingsTab::Appearance));
+        let notif_hits = filter_search_entries("уведомления");
+        assert!(
+            notif_hits
+                .iter()
+                .any(|e| e.tab == SettingsTab::Notifications)
+        );
 
         apply_locale(LanguageMode::En);
         let pdf_hits = filter_search_entries("pdf");
@@ -1123,6 +1246,12 @@ mod tests {
             folder_hits
                 .iter()
                 .any(|e| e.tab == SettingsTab::Compression)
+        );
+        let toast_hits = filter_search_entries("toast");
+        assert!(
+            toast_hits
+                .iter()
+                .any(|e| e.tab == SettingsTab::Notifications)
         );
         assert!(filter_search_entries("   ").is_empty());
     }

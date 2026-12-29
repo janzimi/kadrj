@@ -11,6 +11,7 @@ mod edit_canvas;
 mod edit_flow;
 mod edit_panels;
 mod input;
+mod notifications;
 mod overlays;
 mod pdf_compress_flow;
 mod pdf_compress_panel;
@@ -22,6 +23,7 @@ mod settings_sections;
 mod settings_view;
 mod sidebars;
 mod thumb_worker;
+mod toast_window;
 mod top_bar;
 mod undo_snapshot;
 mod viewer_canvas;
@@ -78,6 +80,12 @@ fn startup_window_geometry(
 }
 
 fn main() -> iced::Result {
+    if let Some(toast_arg) = kadrj_platform::take_toast_cli_args() {
+        return match toast_arg {
+            Ok(payload) => toast_window::run_toast_window(payload),
+            Err(_) => Ok(()),
+        };
+    }
     let cli_target = parse_cli_target();
 
     let mut loader = StartupConfigLoader::spawn();

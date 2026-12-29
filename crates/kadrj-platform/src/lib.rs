@@ -8,6 +8,8 @@ pub mod fm_sort;
 pub mod fs_open;
 pub mod locale;
 pub mod migrate_legacy;
+pub mod native_notify;
+pub mod notification_config;
 pub mod sys_mem;
 pub mod system_prefs;
 pub mod taskbar;
@@ -40,6 +42,18 @@ pub use fs_open::{
 };
 pub use locale::{LanguageMode, ResolvedLanguage, detect_system_language};
 pub use migrate_legacy::{import_legacy_file, legacy_imageresizerj_config_path, parse_legacy_json};
+pub use native_notify::{
+    NativeToastDelta, NativeToastPayload, NativeToastTone, TOAST_CLI_FLAG, ToastWindowPlacement,
+    append_app_log, apply_toast_window_styles, compute_rect_anchor, compute_toast_window_placement,
+    default_app_log_path, dispatch_native_toast, native_toast_position_supported,
+    parse_toast_cli_args, resolve_toast_binary, take_toast_cli_args,
+};
+pub use notification_config::{
+    AppNotificationMode, DEFAULT_TOAST_DURATION_SECS, MAX_TOAST_DURATION_SECS,
+    MIN_ALERT_TOAST_DURATION_SECS, MIN_TOAST_DURATION_SECS, NotificationCategories,
+    NotificationCategory, NotificationConfig, ToastCardPreset, ToastPosition, ToastSize,
+    ToastTextSize, ToastTextStyle, ToastTextWrap,
+};
 pub use sys_mem::{
     BUDGET_HIGH_RAM_BYTES, BUDGET_LOW_RAM_BYTES, BUDGET_MID_RAM_BYTES, BUDGET_UNKNOWN_RAM_BYTES,
     detect_preloader_budget_bytes, parse_proc_meminfo_mib, recommended_preloader_budget_bytes,

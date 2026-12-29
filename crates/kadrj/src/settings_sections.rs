@@ -1,8 +1,9 @@
-//! Settings page sections (`General`, `Appearance`, `Viewer`, `Sidebar`, `Actions`, `Input`, `About`)
-//! styled with `kadrj-ui` widgets.
+//! Settings page sections (`General`, `Appearance`, `Viewer`, `Sidebar`, `Actions`, `Compression`,
+//! `Notifications`, `Input`, `About`) styled with `kadrj-ui` widgets.
 
 mod actions_compression;
 mod input_about;
+mod notifications;
 mod viewer_sidebar;
 
 use iced::alignment::{Horizontal, Vertical};
@@ -25,6 +26,7 @@ use crate::settings_view::{total_changed_count, view_page_header};
 
 pub use self::actions_compression::{view_actions_section, view_compression_section};
 pub use self::input_about::{view_about_section, view_input_section};
+pub use self::notifications::view_notifications_section;
 pub use self::viewer_sidebar::{view_sidebar_section, view_viewer_section};
 
 const SCALE_PRESETS: &[u16] = &[80, 90, 95, 100, 105, 110, 115, 120, 125, 135, 150];

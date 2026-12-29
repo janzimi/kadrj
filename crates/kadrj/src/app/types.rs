@@ -3,23 +3,24 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use iced::widget::image::{Allocation, Handle as ImageHandle};
 use iced::widget::scrollable::Viewport as ScrollViewport;
 use iced::{Event, Point, Size, window};
 use kadrj_pdf::{PdfDocumentLayout, PdfRegionKey, PdfRenderKey};
 use kadrj_platform::{
-    ActionPlacement, BackdropMode, BottomBarStyle, ConfigStore, DarkVariant, EdgeNavIconStyle,
-    EdgeNavMode, EditPanelPosition, FallbackSortField, FileManagerSort, FileNavBoundaryMode,
-    FileStateStore, FileViewState, FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav,
-    ImageDefaultZoom, KadrjConfig, KeymapPreset, LanguageMode, PdfDefaultZoom,
-    PdfModeSwitcherStyle, PdfViewMode, ResizerFormat, ResizerResizeMode, SidebarDefaultTab,
-    SidebarDocAutoOpen, StartupConfigLoader, ThemePreference, UiShadowLevel, WheelAction,
-    WindowBehaviorMode,
+    ActionPlacement, AppNotificationMode, BackdropMode, BottomBarStyle, ConfigStore, DarkVariant,
+    EdgeNavIconStyle, EdgeNavMode, EditPanelPosition, FallbackSortField, FileManagerSort,
+    FileNavBoundaryMode, FileStateStore, FileViewState, FilmstripThumbSize, FloatingBarOrientation,
+    FullscreenClickNav, ImageDefaultZoom, KadrjConfig, KeymapPreset, LanguageMode,
+    NotificationCategory, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, ResizerFormat,
+    ResizerResizeMode, SidebarDefaultTab, SidebarDocAutoOpen, StartupConfigLoader, ThemePreference,
+    ToastCardPreset, ToastPosition, ToastSize, ToastTextSize, ToastTextStyle, ToastTextWrap,
+    UiShadowLevel, WheelAction, WindowBehaviorMode,
 };
 use kadrj_resizer::{OutputFormat, ResizeMode};
-use kadrj_ui::ToastTone;
+use kadrj_ui::{IconName, ToastDelta, ToastTone};
 use kadrj_viewer::{
     ActionId, CropPreset, CropUnits, FitResult, FolderCatalog, ImageFitter, MediaProperties,
     PdfExportScope, PdfExportSizeMode, PdfQualityProfile, PdfSaveMode, QatActionId, ReservedSpace,
@@ -136,6 +137,7 @@ pub enum Message {
     WindowToggleMaximize,
     WindowClose,
     DismissToast,
+    ToastHover(bool),
     CancelActiveProgress,
     OpenSettings,
     OpenSettingsTab(SettingsTab),
@@ -182,6 +184,24 @@ pub enum Message {
     ToggleResizerEnableImagesToPdf,
     ToggleResizerImagesToPdfUseOriginals,
     ToggleResizerEnableTiffToPdf,
+    SetNotifAppMode(AppNotificationMode),
+    ToggleNotifNativeBackground,
+    ToggleNotifOsContextMenu,
+    ToggleNotifOsShowDelta,
+    SetNotifPosition(ToastPosition),
+    SetNotifNativePosition(ToastPosition),
+    SetNotifSize(ToastSize),
+    SetNotifCardPreset(ToastCardPreset),
+    SetNotifTextWrap(ToastTextWrap),
+    SetNotifTextSize(ToastTextSize),
+    SetNotifTextStyle(ToastTextStyle),
+    SetNotifDurationSecs(u8),
+    SetNotifDurationInput(String),
+    ToggleNotifPauseOnHover,
+    ToggleNotifCategory(NotificationCategory),
+    SetNotifPreviewCategory(NotificationCategory),
+    TestInAppToast,
+    TestNativeToast,
     OpenResetAllConfirm,
     CancelResetAllConfirm,
     ConfirmResetAllSettings,
@@ -365,11 +385,15 @@ pub(super) struct BgScanResult {
     pub(super) catalog: FolderCatalog,
 }
 
-pub(super) struct ActiveToast {
-    pub(super) tone: ToastTone,
-    pub(super) title: String,
-    pub(super) body: Option<String>,
-    pub(super) created_at: Instant,
+pub(crate) struct ActiveToast {
+    pub(crate) tone: ToastTone,
+    pub(crate) icon: Option<IconName>,
+    pub(crate) title: String,
+    pub(crate) body: Option<String>,
+    pub(crate) delta: Option<ToastDelta>,
+    pub(super) remaining: Duration,
+    pub(super) last_updated: Instant,
+    pub(super) hovered: bool,
 }
 
 pub(super) struct BgChannels {

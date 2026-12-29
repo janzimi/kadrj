@@ -12,8 +12,8 @@ use iced::Task;
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
 use kadrj_pdf::DEFAULT_THUMB_WIDTH;
 use kadrj_platform::{
-    ClipboardRgba, TaskbarState, copy_rgba_image, folder_position_state, paste_rgba_image,
-    query_folder_sort_async,
+    ClipboardRgba, NotificationCategory, TaskbarState, copy_rgba_image, folder_position_state,
+    paste_rgba_image, query_folder_sort_async,
 };
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
@@ -24,6 +24,7 @@ use kadrj_viewer::{
 use rust_i18n::t;
 
 use crate::edit_flow::{PendingUnsavedAction, filter_edit_mode_for_file_switch};
+use crate::notifications::ToastNotice;
 use crate::rotate_flow::AfterRotateFlush;
 
 use super::types::{
@@ -679,7 +680,11 @@ impl KadrjApp {
             frame.into_pixels_vec(),
         ) && copy_rgba_image(&clip).is_ok()
         {
-            self.show_toast(ToastTone::Success, t!("msg.copied_image"), None);
+            self.notify_toast(ToastNotice::new(
+                NotificationCategory::Clipboard,
+                ToastTone::Success,
+                t!("msg.copied_image"),
+            ));
         }
     }
 
@@ -713,7 +718,11 @@ impl KadrjApp {
         self.maybe_restore_sidebar_after_edit();
         self.apply_filmstrip_auto_visibility(false);
         self.active_media = Some(Arc::new(DecodedMedia::Static(frame.clone())));
-        self.show_toast(ToastTone::Info, t!("msg.pasted_image"), None);
+        self.notify_toast(ToastNotice::new(
+            NotificationCategory::Clipboard,
+            ToastTone::Info,
+            t!("msg.pasted_image"),
+        ));
         self.schedule_frame_commit(
             frame.clone(),
             frame,

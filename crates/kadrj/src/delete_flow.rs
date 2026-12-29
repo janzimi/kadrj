@@ -10,7 +10,7 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::image::Handle as ImageHandle;
 use iced::widget::{Column, Space, button, container, row, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Task};
-use kadrj_platform::move_to_trash;
+use kadrj_platform::{NotificationCategory, move_to_trash};
 use kadrj_ui::{ButtonTone, IconName, ToastTone, UiTheme, action_button, icon, modal_dialog};
 use kadrj_viewer::{
     DecodedMedia, FolderWatcher, LazyTiffDocument, RgbaFrame, SaveError, TargetPage,
@@ -19,6 +19,7 @@ use kadrj_viewer::{
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PendingImageZoom};
+use crate::notifications::ToastNotice;
 use crate::progress::{ActiveProgress, ProgressKind};
 use crate::rotate_flow::AfterRotateFlush;
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
@@ -445,10 +446,14 @@ impl KadrjApp {
                     save_out.backed_up_original,
                     self.config.show_hints,
                 );
-                self.show_toast(
-                    ToastTone::Success,
-                    t!("delete.page_deleted_title"),
-                    Some(body),
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Deletion,
+                        ToastTone::Danger,
+                        t!("delete.page_deleted_title"),
+                    )
+                    .with_body(body)
+                    .background(),
                 );
                 if result.generation != self.media_generation {
                     return Task::none();
@@ -468,10 +473,14 @@ impl KadrjApp {
             }
             Err(SaveError::Cancelled) => Task::none(),
             Err(err) => {
-                self.show_toast(
-                    ToastTone::Danger,
-                    t!("delete.page_delete_failed"),
-                    Some(err.to_string()),
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        t!("delete.page_delete_failed"),
+                    )
+                    .with_body(err.to_string())
+                    .background(),
                 );
                 Task::none()
             }
@@ -509,7 +518,17 @@ impl KadrjApp {
         self.compress.clear_disk_undo_for_path(&path);
         self.preloader.invalidate_path(&path);
         let _ = self.catalog.remove_current();
-        self.show_toast(ToastTone::Info, t!("msg.moved_to_trash"), None);
+        let deleted_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        self.notify_toast(
+            ToastNotice::new(
+                NotificationCategory::Deletion,
+                ToastTone::Danger,
+                t!("msg.moved_to_trash"),
+            )
+            .with_body_opt(deleted_name),
+        );
         if let Some(next_entry) = self.catalog.current() {
             let next_path = next_entry.path.clone();
             return self.begin_load_file(next_path, TargetPage::First);

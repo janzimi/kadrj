@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use iced::Task;
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
-use kadrj_platform::{ResolvedLanguage, TrashError, move_to_trash, normalize_file_state_key};
+use kadrj_platform::{
+    NotificationCategory, ResolvedLanguage, TrashError, move_to_trash, normalize_file_state_key,
+};
 use kadrj_resizer::fs_ops::to_fs_path;
 use kadrj_resizer::{
     DynamicImage, LiveCommitOutcome, LiveEncoded, MessageLocale, OutputFormat,
@@ -27,6 +29,7 @@ use rust_i18n::t;
 
 use crate::app::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message};
 use crate::edit_flow::{PendingUnsavedAction, sanitize_numeric_input};
+use crate::notifications::ToastNotice;
 use crate::pdf_compress_flow::PdfCompressPanelState;
 use crate::pdf_export_flow::PdfExportPanelState;
 use crate::progress::ActiveProgress;
@@ -1065,7 +1068,14 @@ impl KadrjApp {
         self.settings_resizer_width = self.config.resizer.target_width.to_string();
         let badge = format_quick_badge(&self.config.resizer);
         self.persist();
-        self.show_toast(ToastTone::Success, os_menu_saved_title(), Some(badge));
+        self.notify_toast(
+            ToastNotice::new(
+                NotificationCategory::Compression,
+                ToastTone::Success,
+                os_menu_saved_title(),
+            )
+            .with_body(badge),
+        );
     }
 
     pub(crate) fn open_tiff_pdf_export_panel(&mut self) -> Task<Message> {

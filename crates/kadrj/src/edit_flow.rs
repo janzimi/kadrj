@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use iced::Task;
 use iced::widget::image::Handle as ImageHandle;
-use kadrj_platform::normalize_file_state_key;
+use kadrj_platform::{NotificationCategory, normalize_file_state_key};
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     DecodedMedia, EditHistory, EditOp, FolderWatcher, LazyTiffDocument, OverwriteOp, RgbaFrame,
@@ -26,6 +26,7 @@ use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message, PendingImageZoom, TiffEditUpdate, reindex_tiff_after_edit_bg};
 use crate::compress_flow::{CompressPanelState, CompressReopenSpec};
+use crate::notifications::ToastNotice;
 use crate::progress::{ActiveProgress, ProgressKind};
 use crate::rotate_flow::{AfterRotateFlush, write_restored_snapshot_with_progress};
 use crate::thumb_worker::{MAX_FILE_THUMB_SIDE, downscale_rgba};
@@ -930,7 +931,11 @@ impl KadrjApp {
                 None,
             ),
             Some(SavePolicy::RequireSaveAs(reason) | SavePolicy::Blocked(reason)) => {
-                self.show_toast(ToastTone::Info, t!(save_as_reason_key(reason)), None);
+                self.notify_toast(ToastNotice::new(
+                    NotificationCategory::Editing,
+                    ToastTone::Info,
+                    t!(save_as_reason_key(reason)),
+                ));
                 self.handle_save_as_dialog()
             }
             None => self.handle_save_as_dialog(),
@@ -1100,7 +1105,15 @@ impl KadrjApp {
                 .path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned());
-            self.show_toast(ToastTone::Success, t!("edit.saved"), name);
+            self.notify_toast(
+                ToastNotice::new(
+                    NotificationCategory::Editing,
+                    ToastTone::Success,
+                    t!("edit.saved"),
+                )
+                .with_body_opt(name)
+                .background(),
+            );
         }
         if tiff_reindex_failed {
             return self.begin_load_file(done.outcome.path, TargetPage::Exact(self.current_page));
@@ -1170,12 +1183,20 @@ impl KadrjApp {
             Err(err) => {
                 self.restore_failed_disk_undo(result.restore_fallback);
                 if let SaveError::RequiresSaveAs(reason) = err {
-                    self.show_toast(ToastTone::Info, t!(save_as_reason_key(reason)), None);
+                    self.notify_toast(ToastNotice::new(
+                        NotificationCategory::Editing,
+                        ToastTone::Info,
+                        t!(save_as_reason_key(reason)),
+                    ));
                 } else {
-                    self.show_toast(
-                        ToastTone::Danger,
-                        t!("edit.save_failed"),
-                        Some(err.to_string()),
+                    self.notify_toast(
+                        ToastNotice::new(
+                            NotificationCategory::Alerts,
+                            ToastTone::Danger,
+                            t!("edit.save_failed"),
+                        )
+                        .with_body(err.to_string())
+                        .background(),
                     );
                 }
                 if result.generation == self.media_generation {

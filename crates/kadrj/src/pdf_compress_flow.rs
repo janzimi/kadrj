@@ -11,7 +11,7 @@ use std::time::Instant;
 use iced::Task;
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
 use kadrj_pdf::PdfRgbaPage;
-use kadrj_platform::normalize_file_state_key;
+use kadrj_platform::{NotificationCategory, normalize_file_state_key};
 use kadrj_resizer::fs_ops::{commit_temp_file, next_temp_path, save_bytes_atomic, to_fs_path};
 use kadrj_resizer::{
     LiveEncoded, MessageLocale, OutputFormat, PdfCompressOptions, PdfCompressOutcome,
@@ -22,13 +22,14 @@ use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     DecodedMedia, FolderWatcher, MAX_PDF_COMPRESS_DPI, MIN_PDF_COMPRESS_DPI, PdfCompressSession,
     PdfCompressSourceInfo, PdfQualityProfile, PdfSaveMode, RgbaFrame, TargetPage,
-    TiffPdfExportOutcome, WatchPauseGuard, format_bytes_compact, format_delta_label,
-    rgba_frame_to_dynamic, with_file_save_lock,
+    TiffPdfExportOutcome, WatchPauseGuard, format_bytes_compact, rgba_frame_to_dynamic,
+    with_file_save_lock,
 };
 
 use crate::app::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PDF_RESERVED};
 use crate::compress_flow::{backup_path_to_trash, resizer_locale};
 use crate::edit_flow::sanitize_numeric_input;
+use crate::notifications::{ToastNotice, toast_delta_from_bytes};
 use crate::progress::{ActiveProgress, ProgressKind};
 use crate::undo_snapshot::{DiskReplaceUndo, UndoSnapshot, snapshot_original_for_undo_cancellable};
 
@@ -498,13 +499,16 @@ impl KadrjApp {
             self.config.resizer.pdf_compress_dpi, self.config.resizer.pdf_compress_quality
         );
         self.persist();
-        self.show_toast(
-            ToastTone::Success,
-            locale.pick(
-                "Параметры сжатия PDF сохранены",
-                "PDF compression defaults saved",
-            ),
-            Some(summary),
+        self.notify_toast(
+            ToastNotice::new(
+                NotificationCategory::Compression,
+                ToastTone::Success,
+                locale.pick(
+                    "Параметры сжатия PDF сохранены",
+                    "PDF compression defaults saved",
+                ),
+            )
+            .with_body(summary),
         );
     }
 
@@ -767,17 +771,17 @@ impl KadrjApp {
                 if res.closed_pdf_handle && res.generation == self.media_generation {
                     self.reopen_pdf_handle_silently();
                 }
-                self.show_toast(
-                    ToastTone::Info,
-                    locale.pick("PDF уже оптимален", "PDF is already optimal"),
-                    Some(
-                        locale
-                            .pick(
-                                "Сжатый вариант не меньше оригинала — файл не изменён",
-                                "Compressed output is not smaller — file unchanged",
-                            )
-                            .to_string(),
-                    ),
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Compression,
+                        ToastTone::Info,
+                        locale.pick("PDF уже оптимален", "PDF is already optimal"),
+                    )
+                    .with_body(locale.pick(
+                        "Сжатый вариант не меньше оригинала — файл не изменён",
+                        "Compressed output is not smaller — file unchanged",
+                    ))
+                    .background(),
                 );
                 Task::none()
             }
@@ -799,9 +803,8 @@ impl KadrjApp {
                     .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                 let before = format_bytes_compact(out.original_bytes, locale);
                 let after = format_bytes_compact(out.output_bytes, locale);
-                let delta = format_delta_label(out.original_bytes, out.output_bytes)
-                    .map_or_else(String::new, |d| format!(" ({d})"));
-                let mut body = format!("{name} · {before} → {after}{delta}");
+                let delta = toast_delta_from_bytes(out.original_bytes, out.output_bytes);
+                let mut body = format!("{name} · {before} → {after}");
                 if out.replaced_in_place && self.config.show_hints {
                     body.push_str(" · ");
                     body.push_str(locale.pick("Ctrl+Z — вернуть", "Ctrl+Z to undo"));
@@ -809,10 +812,15 @@ impl KadrjApp {
                     body.push_str(" · ");
                     body.push_str(locale.pick("оригинал в корзине", "original in Trash"));
                 }
-                self.show_toast(
-                    ToastTone::Success,
-                    locale.pick("PDF сжат", "PDF compressed"),
-                    Some(body),
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Compression,
+                        ToastTone::Success,
+                        locale.pick("PDF сжат", "PDF compressed"),
+                    )
+                    .with_body(body)
+                    .with_delta(delta)
+                    .background(),
                 );
                 if out.replaced_in_place && res.generation == self.media_generation {
                     self.file_thumbs.remove(&out.output_path);
@@ -835,10 +843,14 @@ impl KadrjApp {
                 if res.closed_pdf_handle && res.generation == self.media_generation {
                     self.reopen_pdf_handle_silently();
                 }
-                self.show_toast(
-                    ToastTone::Danger,
-                    locale.pick("Ошибка сжатия PDF", "PDF compression failed"),
-                    Some(err),
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        locale.pick("Ошибка сжатия PDF", "PDF compression failed"),
+                    )
+                    .with_body(err)
+                    .background(),
                 );
                 Task::none()
             }
@@ -1160,10 +1172,14 @@ impl KadrjApp {
                     out.pages_exported,
                     locale.pick("стр.", "p.")
                 );
-                self.show_toast(
-                    ToastTone::Success,
-                    locale.pick("TIFF экспортирован в PDF", "TIFF exported to PDF"),
-                    Some(body),
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Compression,
+                        ToastTone::Success,
+                        locale.pick("TIFF экспортирован в PDF", "TIFF exported to PDF"),
+                    )
+                    .with_body(body)
+                    .background(),
                 );
                 if let Some(dir) = self.catalog.dir().map(Path::to_path_buf) {
                     self.spawn_folder_scan(dir, self.active_path.clone());
@@ -1171,10 +1187,14 @@ impl KadrjApp {
             }
             Ok(None) => {}
             Err(err) => {
-                self.show_toast(
-                    ToastTone::Danger,
-                    locale.pick("Ошибка экспорта в PDF", "PDF export failed"),
-                    Some(err),
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        locale.pick("Ошибка экспорта в PDF", "PDF export failed"),
+                    )
+                    .with_body(err)
+                    .background(),
                 );
             }
         }
@@ -1197,13 +1217,16 @@ impl KadrjApp {
             self.config.resizer.pdf_compress_dpi, self.config.resizer.pdf_compress_quality
         );
         self.persist();
-        self.show_toast(
-            ToastTone::Success,
-            locale.pick(
-                "Параметры сжатия PDF сохранены",
-                "PDF compression defaults saved",
-            ),
-            Some(summary),
+        self.notify_toast(
+            ToastNotice::new(
+                NotificationCategory::Compression,
+                ToastTone::Success,
+                locale.pick(
+                    "Параметры сжатия PDF сохранены",
+                    "PDF compression defaults saved",
+                ),
+            )
+            .with_body(summary),
         );
     }
 

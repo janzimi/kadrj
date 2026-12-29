@@ -10,13 +10,13 @@ mod view;
 mod window_input;
 
 pub(crate) use self::media::{TiffEditUpdate, reindex_tiff_after_edit_bg};
-pub use self::types::{AppBoot, FilmstripTab, Message, PopoverKind};
 pub(crate) use self::types::{
-    GPU_SYNC_UPLOAD_LIMIT, PDF_RESERVED, PendingBoundaryNav, PendingImageZoom,
+    ActiveToast, GPU_SYNC_UPLOAD_LIMIT, PDF_RESERVED, PendingBoundaryNav, PendingImageZoom,
 };
+pub use self::types::{AppBoot, FilmstripTab, Message, PopoverKind};
 
 use self::types::{
-    ActiveToast, AnimPlaybackState, BgChannels, DeferredTimers, FeedbackState, FloatingDragState,
+    AnimPlaybackState, BgChannels, DeferredTimers, FeedbackState, FloatingDragState,
     FrameTransitionState, FullscreenReturnState, HoverMenusState, SvgRenderState, TiffRuntime,
 };
 use self::window_input::{
@@ -33,12 +33,15 @@ use iced::widget::image::{Allocation, Handle as ImageHandle};
 use iced::{Point, Size, Subscription, Task, Theme, time, window};
 use kadrj_pdf::{PdfDocumentInfo, PdfDocumentLayout, PdfPageCache, PdfRegionKey, PdfRenderKey};
 use kadrj_platform::{
-    BottomBarStyle, ConfigStore, DarkVariant, DisplayBackend, EditPanelPosition, FileStateStore,
-    FileViewState, KadrjConfig, LanguageMode, SystemPrefs, SystemTheme, TaskbarProgress,
-    Win32Chrome, always_on_top_supported, copy_text, detect_display_backend,
-    detect_preloader_budget_bytes, detect_system_prefs, open_local_path,
+    AppNotificationMode, BottomBarStyle, ConfigStore, DarkVariant, DisplayBackend,
+    EditPanelPosition, FileStateStore, FileViewState, KadrjConfig, LanguageMode,
+    NotificationCategory, SystemPrefs, SystemTheme, TaskbarProgress, Win32Chrome,
+    always_on_top_supported, copy_text, detect_display_backend, detect_preloader_budget_bytes,
+    detect_system_prefs, open_local_path,
 };
-use kadrj_ui::{DEFAULT_ACCENT, ThemePalette, ThemeVariant, ToastTone, UiTheme, UiTokens};
+use kadrj_ui::{
+    DEFAULT_ACCENT, IconName, ThemePalette, ThemeVariant, ToastTone, UiTheme, UiTokens,
+};
 use kadrj_viewer::{
     ActionId, DecodedMedia, FolderCatalog, FolderWatcher, ImageFitter, InputMode, Keymap,
     MediaProperties, Preloader, ReservedSpace, RgbaFrame, SizeUnits, TargetPage, TitleContext,
@@ -49,6 +52,9 @@ use rust_i18n::t;
 use crate::compress_flow::CompressState;
 use crate::delete_flow::{DeletePageState, PendingDeleteConfirm};
 use crate::edit_flow::EditState;
+use crate::notifications::{
+    ToastNotice, ToastSample, dispatch_notice_native_toast, is_alert_notification,
+};
 use crate::rotate_flow::RotateState;
 use crate::settings_view::SettingsTab;
 use crate::thumb_worker::FileThumbWorker;
@@ -61,7 +67,6 @@ const IDLE_WATCHER_POLL_MS: u64 = 500;
 const EDIT_RESERVED: ReservedSpace = ReservedSpace::new(24.0, 24.0, 24.0, 24.0);
 const FULLSCREEN_HIDE_SECS: u64 = 2;
 const OSD_VISIBLE_MS: u64 = 1200;
-const TOAST_VISIBLE_SECS: u64 = 3;
 
 pub struct KadrjApp {
     pub(crate) window_id: Option<window::Id>,
@@ -132,6 +137,7 @@ pub struct KadrjApp {
     pub(crate) window_pos: (i32, i32),
     pub(crate) window_size: Size,
     pub(crate) window_maximized: bool,
+    pub(crate) window_focused: bool,
     #[cfg(not(windows))]
     pub(crate) startup_linux_decorations: bool,
     pub(crate) win_chrome: Win32Chrome,
@@ -166,8 +172,10 @@ pub struct KadrjApp {
     pub(crate) settings_resizer_width: String,
     pub(crate) settings_pdf_dpi: String,
     pub(crate) settings_pdf_export_dpi: String,
+    pub(crate) settings_notif_duration: String,
     pub(crate) settings_accent_picker_open: bool,
     pub(crate) settings_reset_confirm: bool,
+    pub(crate) settings_notif_preview_category: NotificationCategory,
     pub(crate) pending_boundary_nav: Option<PendingBoundaryNav>,
     pub(crate) pending_delete_confirm: Option<PendingDeleteConfirm>,
     pub(crate) filmstrip_visible: bool,
@@ -208,6 +216,7 @@ struct BootInit {
     initial_resizer_width: String,
     initial_pdf_dpi: String,
     initial_pdf_export_dpi: String,
+    initial_notif_duration: String,
     floating_bar_hide_due: Option<Instant>,
     system_prefs: SystemPrefs,
     cached_ui_theme: UiTheme,
@@ -255,6 +264,7 @@ impl KadrjApp {
         let initial_resizer_width = boot.config.resizer.target_width.to_string();
         let initial_pdf_dpi = boot.config.resizer.pdf_compress_dpi.to_string();
         let initial_pdf_export_dpi = boot.config.resizer.pdf_export_dpi.to_string();
+        let initial_notif_duration = boot.config.notifications.duration_secs.to_string();
         let now = Instant::now();
         let autohide_secs = boot.config.ui_layout.floating_toolbar_autohide_secs;
         let floating_bar_hide_due =
@@ -281,6 +291,7 @@ impl KadrjApp {
             initial_resizer_width,
             initial_pdf_dpi,
             initial_pdf_export_dpi,
+            initial_notif_duration,
             floating_bar_hide_due,
             system_prefs,
             cached_ui_theme,
@@ -364,6 +375,7 @@ impl KadrjApp {
             window_pos: (0, 0),
             window_size: init.initial_size,
             window_maximized: init.initial_maximized,
+            window_focused: true,
             #[cfg(not(windows))]
             startup_linux_decorations: init.startup_linux_decorations,
             win_chrome: Win32Chrome::new(),
@@ -396,8 +408,10 @@ impl KadrjApp {
             settings_resizer_width: init.initial_resizer_width,
             settings_pdf_dpi: init.initial_pdf_dpi,
             settings_pdf_export_dpi: init.initial_pdf_export_dpi,
+            settings_notif_duration: init.initial_notif_duration,
             settings_accent_picker_open: false,
             settings_reset_confirm: false,
+            settings_notif_preview_category: NotificationCategory::Compression,
             pending_boundary_nav: None,
             pending_delete_confirm: None,
             filmstrip_visible: init.initial_filmstrip,
@@ -484,22 +498,25 @@ impl KadrjApp {
         if self.is_animation_playing() || self.slideshow_playing {
             return Some(POLL_TICK_MS);
         }
-        let has_fast_work = self.is_loading
-            || self.filmstrip_scroll_pending
-            || self.is_apply_blink_active()
-            || self.bg_channels.has_pending()
-            || self.pdf_zoom_debounce.is_some()
-            || self.pdf_region_debounce.is_some()
-            || self.svg_state.debounce.is_some()
-            || self.feedback.osd_message.is_some()
-            || self.feedback.toast.is_some()
-            || (self.fullscreen && self.fullscreen_bar_visible)
-            || self.hover_menus.has_pending_timer()
-            || self.pdf_cache.has_pending_work()
-            || self.tiff.cache.has_pending_work()
-            || self.file_thumb_worker.has_pending_work()
-            || self.compress.has_pending_work()
-            || self.rotate.is_pending();
+        let has_fast_work =
+            self.is_loading
+                || self.filmstrip_scroll_pending
+                || self.is_apply_blink_active()
+                || self.bg_channels.has_pending()
+                || self.pdf_zoom_debounce.is_some()
+                || self.pdf_region_debounce.is_some()
+                || self.svg_state.debounce.is_some()
+                || self.feedback.osd_message.is_some()
+                || self.feedback.toast.as_ref().is_some_and(|toast| {
+                    !(toast.hovered && self.config.notifications.pause_on_hover)
+                })
+                || (self.fullscreen && self.fullscreen_bar_visible)
+                || self.hover_menus.has_pending_timer()
+                || self.pdf_cache.has_pending_work()
+                || self.tiff.cache.has_pending_work()
+                || self.file_thumb_worker.has_pending_work()
+                || self.compress.has_pending_work()
+                || self.rotate.is_pending();
         if has_fast_work {
             return Some(ACTIVE_POLL_MS);
         }
@@ -668,12 +685,103 @@ impl KadrjApp {
         title: impl Into<String>,
         body: Option<String>,
     ) {
+        let category = match tone {
+            ToastTone::Warning | ToastTone::Danger => NotificationCategory::Alerts,
+            ToastTone::Info | ToastTone::Success => NotificationCategory::Interface,
+        };
+        let mut notice = ToastNotice::new(category, tone, title);
+        if let Some(detail) = body {
+            notice = notice.with_body(detail);
+        }
+        self.notify_toast(notice);
+    }
+
+    pub(crate) fn flush_config_before_native_toast(&self) {
+        if cfg!(windows)
+            && let Some(store) = &self.store
+        {
+            let _ = store.flush();
+        }
+    }
+
+    pub(crate) fn push_active_toast(
+        &mut self,
+        category: NotificationCategory,
+        sample: ToastSample,
+    ) {
+        let is_alert = is_alert_notification(category, sample.tone);
+        let secs = self.config.notifications.effective_duration_secs(is_alert);
         self.feedback.toast = Some(ActiveToast {
-            tone,
-            title: title.into(),
-            body,
-            created_at: Instant::now(),
+            tone: sample.tone,
+            icon: sample.icon,
+            title: sample.title,
+            body: sample.body,
+            delta: sample.delta,
+            remaining: Duration::from_secs(u64::from(secs)),
+            last_updated: Instant::now(),
+            hovered: false,
         });
+    }
+
+    pub(crate) fn notify_toast(&mut self, notice: ToastNotice) {
+        let notif = &self.config.notifications;
+        if !notif.is_category_enabled(notice.category) {
+            return;
+        }
+        let route_to_os = notif.app_mode == AppNotificationMode::Os
+            || (!self.window_focused
+                && notice.allow_background_native
+                && notif.native_background_enabled);
+        if route_to_os {
+            self.flush_config_before_native_toast();
+            let _ = dispatch_notice_native_toast(&notice, &self.config.notifications);
+            return;
+        }
+        if self.config.notifications.app_mode != AppNotificationMode::InApp {
+            return;
+        }
+        let icon = (notice.category == NotificationCategory::Deletion).then_some(IconName::Trash);
+        self.push_active_toast(
+            notice.category,
+            ToastSample {
+                tone: notice.tone,
+                icon,
+                title: notice.title,
+                body: notice.body,
+                delta: notice.delta,
+            },
+        );
+    }
+
+    pub(crate) fn show_toast_preview(&mut self, category: NotificationCategory) {
+        let sample = crate::notifications::sample_toast_for_category(category);
+        self.push_active_toast(category, sample);
+    }
+
+    fn advance_toast_timer(&mut self, now: Instant) {
+        if let Some(toast) = self.feedback.toast.as_mut() {
+            let step = now.saturating_duration_since(toast.last_updated);
+            toast.last_updated = now;
+            let paused = toast.hovered && self.config.notifications.pause_on_hover;
+            if !paused {
+                toast.remaining = toast.remaining.saturating_sub(step);
+                if toast.remaining.is_zero() {
+                    self.feedback.toast = None;
+                }
+            }
+        }
+    }
+
+    fn copy_active_file_path(&mut self) {
+        if let Some(path) = &self.active_path
+            && copy_text(&path.to_string_lossy()).is_ok()
+        {
+            self.notify_toast(ToastNotice::new(
+                NotificationCategory::Clipboard,
+                ToastTone::Success,
+                t!("msg.copied_path"),
+            ));
+        }
     }
 
     pub(crate) fn show_osd(&mut self, text_msg: impl Into<String>) {
@@ -707,6 +815,7 @@ impl KadrjApp {
             self.settings_resizer_width = disk_config.resizer.target_width.to_string();
             self.settings_pdf_dpi = disk_config.resizer.pdf_compress_dpi.to_string();
             self.settings_pdf_export_dpi = disk_config.resizer.pdf_export_dpi.to_string();
+            self.settings_notif_duration = disk_config.notifications.duration_secs.to_string();
             self.config = disk_config;
             self.refresh_ui_theme();
             self.reset_floating_bar_autohide();
@@ -822,12 +931,7 @@ impl KadrjApp {
         }
 
         self.advance_hover_menu_timers(now);
-
-        if let Some(toast) = &self.feedback.toast
-            && now.duration_since(toast.created_at) >= Duration::from_secs(TOAST_VISIBLE_SECS)
-        {
-            self.feedback.toast = None;
-        }
+        self.advance_toast_timer(now);
     }
 
     fn poll_workers(&mut self, now: Instant) -> Task<Message> {
@@ -1074,11 +1178,7 @@ impl KadrjApp {
                 Task::none()
             }
             Message::CopyFilePath => {
-                if let Some(path) = &self.active_path
-                    && copy_text(&path.to_string_lossy()).is_ok()
-                {
-                    self.show_toast(ToastTone::Success, t!("msg.copied_path"), None);
-                }
+                self.copy_active_file_path();
                 Task::none()
             }
             Message::OpenContainingFolder => {
