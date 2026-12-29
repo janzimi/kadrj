@@ -300,6 +300,13 @@ impl FileThumbWorker {
         self.shared.wake.notify_one();
     }
 
+    pub fn invalidate(&self, path: &Path) {
+        let mut guard = self.shared.lock();
+        guard.seen.remove(path);
+        guard.queue.retain(|queued| queued.as_path() != path);
+        guard.ready.retain(|ready| ready.path.as_path() != path);
+    }
+
     pub fn reset_tiff_pages(&self) {
         let mut guard = self.shared.lock();
         guard.tiff_generation = guard.tiff_generation.saturating_add(1);

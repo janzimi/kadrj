@@ -89,6 +89,14 @@ pub enum ActionId {
     Redo,
     Save,
     SaveAs,
+    RotateLeft,
+    RotateRight,
+    FlipHorizontal,
+    FlipVertical,
+    OpenCropHorizon,
+    OpenCompressResize,
+    Print,
+    ToggleBatchMode,
     DeleteToTrash,
     OpenSettings,
     EscapeOrExit,
@@ -126,6 +134,14 @@ const ACTION_NAMES: &[(ActionId, &str)] = &[
     (ActionId::Redo, "redo"),
     (ActionId::Save, "save"),
     (ActionId::SaveAs, "save_as"),
+    (ActionId::RotateLeft, "rot_left"),
+    (ActionId::RotateRight, "rot_right"),
+    (ActionId::FlipHorizontal, "flip_h"),
+    (ActionId::FlipVertical, "flip_v"),
+    (ActionId::OpenCropHorizon, "open_crop_horizon"),
+    (ActionId::OpenCompressResize, "open_compress_resize"),
+    (ActionId::Print, "print"),
+    (ActionId::ToggleBatchMode, "toggle_batch_mode"),
     (ActionId::DeleteToTrash, "delete_to_trash"),
     (ActionId::OpenSettings, "open_settings"),
     (ActionId::EscapeOrExit, "escape_or_exit"),
@@ -576,6 +592,32 @@ fn edit_ordinary_entries() -> Vec<(ActionId, Vec<Binding>)> {
         (
             ActionId::SaveAs,
             vec![Binding::key_with(Modifiers::CTRL_SHIFT, PhysicalKey::KeyS)],
+        ),
+        (ActionId::RotateLeft, vec![Binding::key(PhysicalKey::KeyL)]),
+        (ActionId::RotateRight, vec![Binding::key(PhysicalKey::KeyR)]),
+        (
+            ActionId::FlipHorizontal,
+            vec![Binding::key(PhysicalKey::KeyH)],
+        ),
+        (
+            ActionId::FlipVertical,
+            vec![Binding::key(PhysicalKey::KeyV)],
+        ),
+        (
+            ActionId::OpenCropHorizon,
+            vec![Binding::key(PhysicalKey::KeyC)],
+        ),
+        (
+            ActionId::OpenCompressResize,
+            vec![Binding::key(PhysicalKey::KeyE)],
+        ),
+        (
+            ActionId::Print,
+            vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyP)],
+        ),
+        (
+            ActionId::ToggleBatchMode,
+            vec![Binding::key(PhysicalKey::KeyG)],
         ),
     ]
 }
@@ -1222,5 +1264,52 @@ mod tests {
             restored.bindings(BindingScope::Ordinary, ActionId::ZoomIn),
             &[chord, Binding::key(PhysicalKey::ArrowRight)]
         );
+    }
+
+    #[test]
+    fn tool_print_and_batch_shortcuts_are_conflict_free_in_all_presets() {
+        let viewer_cfg = ViewerConfig::default();
+        for preset in [KeymapPreset::Kadrj, KeymapPreset::PicView] {
+            let keymap = Keymap::from_preset(preset, &viewer_cfg);
+            assert_eq!(
+                keymap.detect_conflicts(),
+                Vec::<super::KeymapConflict>::new()
+            );
+            assert_eq!(
+                keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyL)),
+                Some(ActionId::RotateLeft)
+            );
+            assert_eq!(
+                keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyR)),
+                Some(ActionId::RotateRight)
+            );
+            assert_eq!(
+                keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyH)),
+                Some(ActionId::FlipHorizontal)
+            );
+            assert_eq!(
+                keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyV)),
+                Some(ActionId::FlipVertical)
+            );
+            assert_eq!(
+                keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyC)),
+                Some(ActionId::OpenCropHorizon)
+            );
+            assert_eq!(
+                keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyE)),
+                Some(ActionId::OpenCompressResize)
+            );
+            assert_eq!(
+                keymap.resolve(
+                    InputMode::Viewer,
+                    Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyP)
+                ),
+                Some(ActionId::Print)
+            );
+            assert_eq!(
+                keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyG)),
+                Some(ActionId::ToggleBatchMode)
+            );
+        }
     }
 }

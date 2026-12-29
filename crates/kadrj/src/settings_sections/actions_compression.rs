@@ -634,7 +634,7 @@ fn view_compression_docs_to_pdf_stub_group<'a>(ui: &UiTheme) -> Element<'a, Mess
     let badge_border = ui.palette.border.to_iced();
     let badge_radius = ui.tokens.radius.sm;
     let badge = container(
-        text(t!("settings.planned_badge_v091").into_owned())
+        text(t!("settings.planned_badge").into_owned())
             .size(ui.tokens.text.micro)
             .font(ui.tokens.fonts.mono)
             .color(ui.palette.text_muted.to_iced()),

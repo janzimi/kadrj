@@ -568,7 +568,7 @@ fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Me
             t!("file.open_with"),
             None,
             false,
-            has_file.then_some(Message::ShowPlannedFeature("v0.4")),
+            has_file.then_some(Message::ShowPlannedFeature),
         ),
         divider(ui),
         pop_item(

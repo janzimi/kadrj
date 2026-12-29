@@ -143,9 +143,10 @@ pub(crate) fn tool_label(tool: ToolActionId) -> String {
         ToolActionId::PdfStampSign => "action.pdf_stamp",
     };
     let base = t!(key).into_owned();
-    match tool.planned_version() {
-        Some(ver) => format!("{base} ({ver})"),
-        None => base,
+    if tool.is_planned() {
+        format!("{base} ({})", t!("settings.planned_badge"))
+    } else {
+        base
     }
 }
 

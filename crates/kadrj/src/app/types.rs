@@ -243,7 +243,7 @@ pub enum Message {
     ToggleTopPin,
     ToggleTopThemeToggle,
     ToggleTopAccentCycle,
-    ShowPlannedFeature(&'static str),
+    ShowPlannedFeature,
     FilmstripScrolled(ScrollViewport),
     SvgRerendered {
         generation: u64,

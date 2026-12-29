@@ -85,26 +85,11 @@ impl ToolActionId {
     }
 
     #[must_use]
-    pub const fn planned_version(self) -> Option<&'static str> {
-        match self {
-            Self::Properties
-            | Self::DeleteToTrash
-            | Self::RotateLeft
-            | Self::RotateRight
-            | Self::FlipHorizontal
-            | Self::FlipVertical
-            | Self::CropAndHorizon
-            | Self::CompressResize => None,
-            Self::BatchMode => Some("v0.4"),
-            Self::ContactSheet => Some("v0.5"),
-            Self::PdfTextOcr => Some("v0.6"),
-            Self::PdfStampSign => Some("v0.7"),
-        }
-    }
-
-    #[must_use]
-    pub const fn is_implemented_v010(self) -> bool {
-        self.planned_version().is_none()
+    pub const fn is_planned(self) -> bool {
+        matches!(
+            self,
+            Self::BatchMode | Self::ContactSheet | Self::PdfTextOcr | Self::PdfStampSign
+        )
     }
 }
 
@@ -458,6 +443,8 @@ mod tests {
             effective_action_placement(&cfg, ToolActionId::BatchMode),
             ActionPlacement::Hidden
         );
+        assert!(ToolActionId::BatchMode.is_planned());
+        assert!(!ToolActionId::CompressResize.is_planned());
 
         cfg.floating_toolbar_enabled = false;
         assert_eq!(

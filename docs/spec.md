@@ -62,8 +62,7 @@
 - В `[profile.dev]`: `debug = "line-tables-only"`, `[profile.dev.package."*"] opt-level = 2`.
 - В `[profile.release]`: **без** `panic = "abort"` (сбой декодера в фоновом потоке не должен ронять приложение).
 - **Потолок размера модулей:** мягкий предел одного файла — до **1200–1500 строк (~80–100 КБ)**, чтобы файл целиком помещался в контекстный бандл без обрыва и деградации `diff`.
-  - В `v0.3.4–v0.3.6` разгружены все крупные файлы (`app.rs`, `tiff_io.rs`, `compress_flow.rs`, `overlays.rs`, `settings_sections.rs`).
-  - В `v0.3.9` (техдолг перед `v0.4.0`) разгружается `crates/kadrj/src/edit_flow.rs` (1466 строк).
+  - В `v0.3.4–v0.3.9` разгружены все крупные файлы (`app.rs`, `tiff_io.rs`, `compress_flow.rs`, `overlays.rs`, `settings_sections.rs`, `edit_flow.rs`).
 
 ### 3.2. Карта крейтов
 
@@ -252,5 +251,5 @@
 ## 6. Дорожная карта и история версий
 
 - Актуальный план этапов ветки `0.x.0` ведётся в отдельном файле [`docs/roadmap.md`](roadmap.md).
-- Подробный журнал закрытых релизов (`v0.0.1–v0.3.7`) хранится в [`docs/changelog.md`](changelog.md).
+- Подробный журнал закрытых релизов (`v0.0.1–v0.3.9`) хранится в [`docs/changelog.md`](changelog.md).
 - Отложенные идеи за пределами `v1.0.0` собраны в [`docs/backlog.md`](backlog.md).

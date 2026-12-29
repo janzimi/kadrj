@@ -251,8 +251,26 @@ impl KadrjApp {
         Some(task)
     }
 
+    fn handle_tool_shortcut_action(&mut self, action: ActionId) -> Option<Task<Message>> {
+        let tool = match action {
+            ActionId::RotateLeft => ToolActionId::RotateLeft,
+            ActionId::RotateRight => ToolActionId::RotateRight,
+            ActionId::FlipHorizontal => ToolActionId::FlipHorizontal,
+            ActionId::FlipVertical => ToolActionId::FlipVertical,
+            ActionId::OpenCropHorizon => ToolActionId::CropAndHorizon,
+            ActionId::OpenCompressResize => ToolActionId::CompressResize,
+            ActionId::Print => ToolActionId::ContactSheet,
+            ActionId::ToggleBatchMode => ToolActionId::BatchMode,
+            _ => return None,
+        };
+        Some(self.run_tool_action(tool))
+    }
+
     pub(super) fn handle_action(&mut self, action: ActionId) -> Task<Message> {
-        if let Some(task) = self.handle_nav_and_zoom_action(action) {
+        if let Some(task) = self
+            .handle_nav_and_zoom_action(action)
+            .or_else(|| self.handle_tool_shortcut_action(action))
+        {
             return task;
         }
         match action {
@@ -288,6 +306,7 @@ impl KadrjApp {
                     self.filmstrip_scroll_state = None;
                     self.filmstrip_last_revealed = None;
                     self.filmstrip_scroll_pending = true;
+                    self.maybe_enqueue_pending_folder_thumbs();
                     tasks.push(self.ensure_filmstrip_item_visible(true));
                     if self.is_pdf_active() {
                         tasks.push(self.sync_pdf_visible_pages(true));
@@ -383,13 +402,8 @@ impl KadrjApp {
                     self.open_compress_panel(false)
                 }
             }
-            other => {
-                let ver = other.planned_version().unwrap_or("v0.2");
-                self.show_toast(
-                    ToastTone::Info,
-                    t!("msg.future_feature"),
-                    Some(ver.to_string()),
-                );
+            _ => {
+                self.show_toast(ToastTone::Info, t!("msg.future_feature"), None);
                 Task::none()
             }
         }
@@ -441,6 +455,7 @@ impl KadrjApp {
             self.slideshow_playing = false;
             self.slideshow_elapsed = 0.0;
             self.restore_after_fullscreen(&mut tasks);
+            self.maybe_enqueue_pending_folder_thumbs();
         }
 
         if let Some(id) = self.window_id {

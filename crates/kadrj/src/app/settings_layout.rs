@@ -863,6 +863,7 @@ impl KadrjApp {
                     };
                     self.sync_page_input();
                     self.sync_tiff_page_thumbs();
+                    self.maybe_enqueue_pending_folder_thumbs();
                 }
                 self.persist();
             }
@@ -962,13 +963,9 @@ impl KadrjApp {
             }
             Message::CycleTheme => self.cycle_theme_quick(),
             Message::CycleAccentColor => self.cycle_accent_quick(),
-            Message::ShowPlannedFeature(ver) => {
+            Message::ShowPlannedFeature => {
                 self.active_popover = None;
-                self.show_toast(
-                    ToastTone::Info,
-                    t!("msg.future_feature"),
-                    Some((*ver).to_string()),
-                );
+                self.show_toast(ToastTone::Info, t!("msg.future_feature"), None);
             }
             _ => return false,
         }

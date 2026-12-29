@@ -7,7 +7,7 @@
 ## 1. Окружение и локальные пути
 
 - **Локальные пути (основной ПК):** `C:\Projects\kadrj` (Windows 11) и `~/projects/kadrj` (Альт Образование 11.2).
-- **Git:** ветка `main`; единый `origin` с двойным push на `[https://github.com/janzimi/kadrj.git](https://github.com/janzimi/kadrj.git)` и `[https://gitverse.ru/1oblivka/kadrj.git](https://gitverse.ru/1oblivka/kadrj.git)` (проверить `git remote -v` на Windows и Linux). Коммиты — на английском (`feat(v0.x.0): ...`, `fix(linux): ...`, `docs: ...`).
+- **Git:** ветка `main`; единый `origin` с двойным push на `https://github.com/janzimi/kadrj.git` и `https://gitverse.ru/1oblivka/kadrj.git` (проверить `git remote -v` на Windows и Linux). Коммиты — на английском (`feat(v0.x.0): ...`, `fix: ...`, `fix(linux): ...`, `docs: ...`).
 - **Windows:** `rustc 1.100.0` (edition `2024`, `resolver = "3"`), `target-dir = "C:\\RustTarget"`, `VCPKG_ROOT = "C:/vcpkg"`, `VCPKGRS_TRIPLET = "x64-windows-static-md"`, статический `libheif 1.23.7` (`dav1d` + `libde265`), PDFium `C:\RustTarget\pdfium\win-x64\pdfium.dll` (`160.0.8193.0`, тег `chromium/8193`), Windows SDK `10.0.26100.0`, Inno Setup `6.7.4+` (`"$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"`).
 - **Linux:** Альт Образование 11.2 (KDE Plasma 6.7.5, `libpdfium.so` в `/usr/local/lib64`, включая школьные ноутбуки Pentium Gold / 4 ГБ ОЗУ) и Debian 13 (KDE Plasma 6), X11 и Wayland. Локальный `.rpm` на Альт 11.2 ставится через `su -` + `apt-get install`; при пересборке той же `Version-Release` сначала выполнить `rpm -e --allmatches kadrj`.
 - **Локальные референсы на ПК:** `Arke`, `PicView`, `pdfcraft`, `SumatraPDF` (подгружаются по запросу ИИ при проектировании).
@@ -40,7 +40,7 @@
 
 ## 3. Закрытие этапа и проверка на Linux
 
-1. **Финал на Windows** (после бампа `version` в корневом `Cargo.toml`, обновления `docs/spec.md`, `docs/changelog.md` и `README.md`):
+1. **Финал на Windows** (после бампа `version` в корневом `Cargo.toml`, обновления `docs/roadmap.md`, `docs/changelog.md`, `docs/spec.md` — если менялись требования или инварианты — и раздела «What works» в `README.md`):
 
     cargo fmt
     cargo fmt --check

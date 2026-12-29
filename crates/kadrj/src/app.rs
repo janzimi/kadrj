@@ -90,6 +90,7 @@ pub struct KadrjApp {
     pub(crate) pdf_cache: PdfPageCache,
     pub(crate) file_thumb_worker: FileThumbWorker,
     pub(crate) file_thumb_generation: u64,
+    pub(crate) file_thumbs_pending: bool,
     pub(crate) file_thumbs: HashMap<PathBuf, ImageHandle>,
     pub(crate) tiff_thumbs: HashMap<usize, ImageHandle>,
 
@@ -332,6 +333,7 @@ impl KadrjApp {
             pdf_cache: init.pdf_cache,
             file_thumb_worker: FileThumbWorker::spawn(),
             file_thumb_generation: 0,
+            file_thumbs_pending: false,
             file_thumbs: HashMap::new(),
             tiff_thumbs: HashMap::new(),
             active_path: None,
@@ -1147,6 +1149,7 @@ impl KadrjApp {
                 self.filmstrip_tab = tab;
                 self.sync_page_input();
                 self.sync_tiff_page_thumbs();
+                self.maybe_enqueue_pending_folder_thumbs();
                 self.ensure_filmstrip_item_visible(true)
             }
             Message::SetPdfViewMode(mode) => {

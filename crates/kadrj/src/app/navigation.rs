@@ -269,6 +269,7 @@ impl KadrjApp {
             self.filmstrip_scroll_pending = true;
         }
         self.sync_page_input();
+        self.maybe_enqueue_pending_folder_thumbs();
     }
 
     pub(crate) fn maybe_auto_open_sidebar_for_edit(&mut self) -> Task<Message> {
@@ -281,6 +282,7 @@ impl KadrjApp {
             self.filmstrip_scroll_state = None;
             self.filmstrip_last_revealed = None;
             self.filmstrip_scroll_pending = true;
+            self.maybe_enqueue_pending_folder_thumbs();
             return self.ensure_filmstrip_item_visible(true);
         }
         if self.filmstrip_visible {

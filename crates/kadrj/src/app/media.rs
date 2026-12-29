@@ -63,6 +63,23 @@ pub(crate) fn reindex_tiff_after_edit_bg(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FolderThumbGate {
+    pub(super) filmstrip_visible: bool,
+    pub(super) fullscreen: bool,
+    pub(super) has_doc_tabs: bool,
+    pub(super) tab: FilmstripTab,
+    pub(super) catalog_len: usize,
+}
+
+#[must_use]
+pub(super) const fn should_enqueue_folder_thumbs(gate: FolderThumbGate) -> bool {
+    gate.catalog_len > 0
+        && gate.filmstrip_visible
+        && !gate.fullscreen
+        && (!gate.has_doc_tabs || matches!(gate.tab, FilmstripTab::Files))
+}
+
 impl KadrjApp {
     pub(crate) fn open_target_path(&mut self, path: PathBuf, rescan_folder: bool) -> Task<Message> {
         if self.is_non_rotate_save_busy() {
@@ -514,6 +531,46 @@ impl KadrjApp {
         )
     }
 
+    fn should_enqueue_folder_thumbs_now(&self) -> bool {
+        should_enqueue_folder_thumbs(FolderThumbGate {
+            filmstrip_visible: self.filmstrip_visible,
+            fullscreen: self.fullscreen,
+            has_doc_tabs: self.sidebar_has_doc_tabs(),
+            tab: self.filmstrip_tab,
+            catalog_len: self.catalog.len(),
+        })
+    }
+
+    fn dispatch_folder_thumbs_queue(&mut self) {
+        self.file_thumbs_pending = false;
+        let focus_idx = self.catalog.current_index().unwrap_or(0);
+        let mut indices: Vec<usize> = (0..self.catalog.len()).collect();
+        indices.sort_by_key(|&idx| idx.abs_diff(focus_idx));
+
+        let mut image_paths = Vec::new();
+        let mut pdf_paths = Vec::new();
+        for idx in indices {
+            let entry = &self.catalog.entries()[idx];
+            if self.file_thumbs.contains_key(&entry.path) {
+                continue;
+            }
+            if entry.kind == MediaKind::Pdf {
+                pdf_paths.push(entry.path.clone());
+            } else {
+                image_paths.push(entry.path.clone());
+            }
+        }
+        self.file_thumb_worker.enqueue(&image_paths);
+        self.pdf_cache
+            .enqueue_file_thumbs(&pdf_paths, DEFAULT_THUMB_WIDTH);
+    }
+
+    pub(crate) fn maybe_enqueue_pending_folder_thumbs(&mut self) {
+        if self.file_thumbs_pending && self.should_enqueue_folder_thumbs_now() {
+            self.dispatch_folder_thumbs_queue();
+        }
+    }
+
     fn enqueue_folder_thumbs(&mut self, same_folder: bool) {
         if same_folder {
             let valid: HashSet<&Path> = self
@@ -530,26 +587,11 @@ impl KadrjApp {
             self.file_thumb_generation = self.pdf_cache.reset_file_thumbs();
         }
 
-        let focus_idx = self.catalog.current_index().unwrap_or(0);
-        let mut indices: Vec<usize> = (0..self.catalog.len()).collect();
-        indices.sort_by_key(|&idx| idx.abs_diff(focus_idx));
-
-        let mut image_paths = Vec::new();
-        let mut pdf_paths = Vec::new();
-        for idx in indices {
-            let entry = &self.catalog.entries()[idx];
-            if same_folder && self.file_thumbs.contains_key(&entry.path) {
-                continue;
-            }
-            if entry.kind == MediaKind::Pdf {
-                pdf_paths.push(entry.path.clone());
-            } else {
-                image_paths.push(entry.path.clone());
-            }
+        if !self.should_enqueue_folder_thumbs_now() {
+            self.file_thumbs_pending = !self.catalog.is_empty();
+            return;
         }
-        self.file_thumb_worker.enqueue(&image_paths);
-        self.pdf_cache
-            .enqueue_file_thumbs(&pdf_paths, DEFAULT_THUMB_WIDTH);
+        self.dispatch_folder_thumbs_queue();
     }
 
     pub(super) fn poll_catalog_and_watcher(&mut self, tasks: &mut Vec<Task<Message>>) {
@@ -611,7 +653,13 @@ impl KadrjApp {
                             continue;
                         }
                         self.preloader.invalidate_path(&modified_path);
-                        self.file_thumb_worker.refresh(&modified_path);
+                        if self.should_enqueue_folder_thumbs_now() {
+                            self.file_thumb_worker.refresh(&modified_path);
+                        } else {
+                            self.file_thumbs.remove(&modified_path);
+                            self.file_thumb_worker.invalidate(&modified_path);
+                            self.file_thumbs_pending = !self.catalog.is_empty();
+                        }
                         self.compress.clear_disk_undo_for_path(&modified_path);
                         if self.active_path.as_deref() == Some(modified_path.as_path()) {
                             tasks.push(self.begin_load_file(
@@ -748,6 +796,7 @@ impl KadrjApp {
         self.pdf_zoom_debounce = None;
         self.svg_state.clear();
         self.maybe_restore_sidebar_after_edit();
+        self.file_thumbs_pending = false;
         self.apply_filmstrip_auto_visibility(false);
         self.update_taskbar_position();
     }
@@ -930,5 +979,46 @@ impl KadrjApp {
             }
             _ => Task::none(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FilmstripTab, FolderThumbGate, should_enqueue_folder_thumbs};
+
+    #[test]
+    fn lazy_folder_thumbs_wait_for_visible_files_tab() {
+        let base = FolderThumbGate {
+            filmstrip_visible: true,
+            fullscreen: false,
+            has_doc_tabs: false,
+            tab: FilmstripTab::Files,
+            catalog_len: 5,
+        };
+        assert!(!should_enqueue_folder_thumbs(FolderThumbGate {
+            filmstrip_visible: false,
+            ..base
+        }));
+        assert!(!should_enqueue_folder_thumbs(FolderThumbGate {
+            fullscreen: true,
+            ..base
+        }));
+        assert!(!should_enqueue_folder_thumbs(FolderThumbGate {
+            has_doc_tabs: true,
+            tab: FilmstripTab::Pages,
+            ..base
+        }));
+        assert!(!should_enqueue_folder_thumbs(FolderThumbGate {
+            catalog_len: 0,
+            ..base
+        }));
+        assert!(should_enqueue_folder_thumbs(FolderThumbGate {
+            tab: FilmstripTab::Pages,
+            ..base
+        }));
+        assert!(should_enqueue_folder_thumbs(FolderThumbGate {
+            has_doc_tabs: true,
+            ..base
+        }));
     }
 }
