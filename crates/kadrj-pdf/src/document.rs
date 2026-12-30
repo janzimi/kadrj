@@ -7,6 +7,7 @@ use pdfium_render::prelude::{
     PdfColor, PdfDocument, PdfPageIndex, PdfRenderConfig, Pdfium, Pixels,
 };
 
+use crate::outline::{PdfOutlineItem, collect_document_outline, has_navigable_outline};
 use crate::runtime::{
     PdfError, load_pdfium, map_open_error, parse_pdf_header_version, read_pdf_bytes,
 };
@@ -16,6 +17,7 @@ pub const SCREEN_BASE_DPI: f32 = 96.0;
 pub const MIN_RENDER_DIM: u32 = 16;
 pub const MAX_RENDER_DIM: u32 = 8192;
 pub const MAX_REGION_DIM: u32 = 2048;
+const MAX_REGION_FULL_SIDE: u32 = 4096;
 pub const DEFAULT_THUMB_WIDTH: u32 = 180;
 const MM_PER_INCH: f32 = 25.4;
 
@@ -123,6 +125,7 @@ pub struct PdfDocumentInfo {
     pub pdf_version: Option<String>,
     pub page_count: usize,
     pub pages: Vec<PdfPageMetric>,
+    pub outline: Vec<PdfOutlineItem>,
     pub file_size_bytes: u64,
 }
 
@@ -130,6 +133,11 @@ impl PdfDocumentInfo {
     #[must_use]
     pub fn primary_paper_label(&self) -> Option<String> {
         self.pages.first().map(|page| page.paper_label())
+    }
+
+    #[must_use]
+    pub fn has_outline(&self) -> bool {
+        has_navigable_outline(&self.outline)
     }
 }
 
@@ -249,11 +257,14 @@ pub fn collect_document_info(
         ));
     }
 
+    let outline = collect_document_outline(document);
+
     Ok(PdfDocumentInfo {
         path: path.to_path_buf(),
         pdf_version: parse_pdf_header_version(bytes),
         page_count,
         pages,
+        outline,
         file_size_bytes: bytes.len() as u64,
     })
 }
@@ -319,6 +330,46 @@ pub fn compute_region_transform(
     (scale_x, scale_y, offset_x, offset_y)
 }
 
+pub fn crop_rgba_region(page: &PdfRgbaPage, region_uv: [f32; 4]) -> Result<PdfRgbaPage, PdfError> {
+    let full_w = page.width as usize;
+    let full_h = page.height as usize;
+    if full_w == 0
+        || full_h == 0
+        || page.pixels.len() < full_w.saturating_mul(full_h).saturating_mul(4)
+    {
+        return Err(PdfError::RenderFailed(
+            "PDF page buffer is too small for region crop".to_string(),
+        ));
+    }
+    let uv_left = region_uv[0].clamp(0.0, 1.0);
+    let uv_top = region_uv[1].clamp(0.0, 1.0);
+    let uv_right = region_uv[2].clamp(uv_left, 1.0);
+    let uv_bottom = region_uv[3].clamp(uv_top, 1.0);
+    let x0 = ((uv_left * full_w as f32).floor() as usize).min(full_w - 1);
+    let y0 = ((uv_top * full_h as f32).floor() as usize).min(full_h - 1);
+    let x1 = ((uv_right * full_w as f32).ceil() as usize).clamp(x0 + 1, full_w);
+    let y1 = ((uv_bottom * full_h as f32).ceil() as usize).clamp(y0 + 1, full_h);
+    let crop_w = x1 - x0;
+    let crop_h = y1 - y0;
+    let src_row_bytes = full_w * 4;
+    let dst_row_bytes = crop_w * 4;
+    let mut pixels = Vec::with_capacity(dst_row_bytes * crop_h);
+    for row_idx in y0..y1 {
+        let start = row_idx * src_row_bytes + x0 * 4;
+        pixels.extend_from_slice(&page.pixels[start..start + dst_row_bytes]);
+    }
+    let width = u32::try_from(crop_w)
+        .map_err(|_| PdfError::RenderFailed("PDF crop width exceeds u32".to_string()))?;
+    let height = u32::try_from(crop_h)
+        .map_err(|_| PdfError::RenderFailed("PDF crop height exceeds u32".to_string()))?;
+    Ok(PdfRgbaPage {
+        page_index: page.page_index,
+        width,
+        height,
+        pixels,
+    })
+}
+
 pub fn render_page_region_rgba(
     document: &PdfDocument<'_>,
     page_index: usize,
@@ -341,20 +392,29 @@ pub fn render_page_region_rgba(
 
     let target_w = out_width.clamp(MIN_RENDER_DIM, MAX_REGION_DIM);
     let target_h = out_height.clamp(MIN_RENDER_DIM, MAX_REGION_DIM);
-    let (scale_x, scale_y, offset_x, offset_y) = compute_region_transform(
-        page.width().value,
-        page.height().value,
-        region_uv,
-        target_w,
-        target_h,
-    );
+    let uv_left = region_uv[0].clamp(0.0, 1.0);
+    let uv_top = region_uv[1].clamp(0.0, 1.0);
+    let uv_right = region_uv[2].clamp(uv_left, 1.0);
+    let uv_bottom = region_uv[3].clamp(uv_top, 1.0);
+    let span_u = (uv_right - uv_left).max(1e-5);
+    let span_v = (uv_bottom - uv_top).max(1e-5);
+    let desired_full_w = ((target_w as f32) / span_u)
+        .round()
+        .max(MIN_RENDER_DIM as f32);
+    let desired_full_h = ((target_h as f32) / span_v)
+        .round()
+        .max(MIN_RENDER_DIM as f32);
+    let cap = (MAX_REGION_FULL_SIDE as f32 / desired_full_w)
+        .min(MAX_REGION_FULL_SIDE as f32 / desired_full_h)
+        .min(1.0);
+    let render_w =
+        ((desired_full_w * cap).round() as u32).clamp(MIN_RENDER_DIM, MAX_REGION_FULL_SIDE);
 
-    // PdfRenderConfig::new() enables FPDF_REVERSE_BYTE_ORDER; bitmap buffer is already RGBA.
+    // PdfRenderConfig::new() enables FPDF_REVERSE_BYTE_ORDER and form/annotation rendering.
     let config = PdfRenderConfig::new()
-        .set_fixed_size(target_w as Pixels, target_h as Pixels)
-        .set_clear_color(PdfColor::WHITE)
-        .transform(scale_x, 0.0, 0.0, scale_y, offset_x, offset_y)
-        .map_err(|err| PdfError::RenderFailed(format!("page {} matrix: {err}", page_index + 1)))?;
+        .set_target_width(render_w as Pixels)
+        .set_maximum_height(MAX_REGION_FULL_SIDE as Pixels)
+        .set_clear_color(PdfColor::WHITE);
 
     let bitmap = page
         .render_with_config(&config)
@@ -365,8 +425,8 @@ pub fn render_page_region_rgba(
     let height = usize::try_from(bitmap.height())
         .map_err(|_| PdfError::RenderFailed("invalid PDF region bitmap height".to_string()))?;
     let raw = bitmap.as_rgba_bytes();
-
-    pack_rgba_bitmap(page_index, width, height, &raw)
+    let full_page = pack_rgba_bitmap(page_index, width, height, &raw)?;
+    crop_rgba_region(&full_page, region_uv)
 }
 
 pub fn inspect_pdf_with_pdfium(pdfium: &Pdfium, path: &Path) -> Result<PdfDocumentInfo, PdfError> {
@@ -388,7 +448,7 @@ mod tests {
 
     use super::{
         MAX_RENDER_DIM, PdfPageMetric, apply_reading_mode_rgba, compute_region_transform,
-        pack_rgba_bitmap,
+        crop_rgba_region, pack_rgba_bitmap,
     };
 
     #[test]
@@ -434,6 +494,19 @@ mod tests {
         assert!(top_left_y.abs() < 1e-3);
         assert!((bottom_right_x - 900.0).abs() < 1e-3);
         assert!((bottom_right_y - 1200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn crop_rgba_region_extracts_exact_subrect() {
+        let page = super::PdfRgbaPage {
+            page_index: 0,
+            width: 4,
+            height: 2,
+            pixels: (0u8..32).collect(),
+        };
+        let cropped = crop_rgba_region(&page, [0.5, 0.5, 1.0, 1.0]).unwrap();
+        assert_eq!((cropped.width, cropped.height), (2, 1));
+        assert_eq!(cropped.pixels, vec![24, 25, 26, 27, 28, 29, 30, 31]);
     }
 
     #[test]

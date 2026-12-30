@@ -6,6 +6,7 @@ use iced::widget::{
     Column, Id, Image, Space, button, column, container, opaque, row, scrollable, text, text_input,
 };
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow};
+use kadrj_pdf::PdfOutlineItem;
 use kadrj_platform::{FilmstripThumbSize, UiLayoutConfig};
 use kadrj_ui::{IconName, TooltipPosition, UiTheme, hairline_h, hairline_v, icon, ui_tooltip};
 use kadrj_viewer::{format_aspect_ratio, format_file_size};
@@ -137,6 +138,140 @@ fn tab_chip<'a>(
         ..button::Style::default()
     })
     .into()
+}
+
+fn icon_tab_chip<'a>(
+    ui: &UiTheme,
+    icon_name: IconName,
+    tip: impl Into<String>,
+    active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let active_bg = ui.palette.canvas.to_iced();
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let icon_col = if active {
+        ui.palette.accent_fg.to_iced()
+    } else {
+        ui.palette.text_muted.to_iced()
+    };
+    let btn = button(
+        container(icon(icon_name, ui.tokens.scaled(13.0), icon_col))
+            .width(Length::Fixed(ui.tokens.scaled(22.0)))
+            .height(Length::Fixed(ui.tokens.scaled(20.0)))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .padding(0)
+    .on_press(on_press)
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                active_bg
+            } else if hovered {
+                hover_bg
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: icon_col,
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    });
+    ui_tooltip(ui, btn, tip, TooltipPosition::Bottom)
+}
+
+fn active_outline_index(items: &[PdfOutlineItem], current_page: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(page) = item.page_index
+            && page <= current_page
+            && best.is_none_or(|(_, best_page)| page > best_page)
+        {
+            best = Some((idx, page));
+        }
+    }
+    best.map(|(idx, _)| idx)
+}
+
+fn outline_list_item<'a>(
+    ui: &UiTheme,
+    item: &PdfOutlineItem,
+    active: bool,
+) -> Element<'a, Message> {
+    let has_target = item.page_index.is_some();
+    let indent = f32::from(item.depth.min(4)) * 8.0;
+    let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
+    let accent_border = ui.palette.accent_border.to_iced();
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let fg = if active {
+        ui.palette.accent_fg.to_iced()
+    } else if has_target {
+        ui.palette.text_primary.to_iced()
+    } else {
+        ui.palette.text_muted.to_iced()
+    };
+    let mut content = row![
+        text(item.title.clone())
+            .size(ui.tokens.text.micro)
+            .font(if active {
+                ui.tokens.fonts.semibold
+            } else {
+                ui.tokens.fonts.regular
+            })
+            .color(fg)
+            .width(Length::Fill),
+    ]
+    .spacing(4)
+    .align_y(Vertical::Top);
+    if let Some(page) = item.page_index {
+        content = content.push(
+            text((page + 1).to_string())
+                .size(ui.tokens.text.micro)
+                .font(ui.tokens.fonts.tabular)
+                .color(if active {
+                    fg
+                } else {
+                    ui.palette.text_muted.to_iced()
+                }),
+        );
+    }
+    button(content)
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 4.0,
+            right: 6.0,
+            bottom: 4.0,
+            left: 6.0 + indent,
+        })
+        .on_press_maybe(item.page_index.map(Message::SelectPage))
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(if active {
+                    accent_soft
+                } else if hovered && has_target {
+                    hover_bg
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: fg,
+                border: Border {
+                    color: if active {
+                        accent_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if active { 1.0 } else { 0.0 },
+                    radius: 5.0.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .into()
 }
 
 fn page_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, page_index: usize) -> Element<'a, Message> {
@@ -375,7 +510,7 @@ fn file_list_item<'a>(app: &'a KadrjApp, ui: &UiTheme, entry_index: usize) -> El
 }
 
 fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let multipage_pages = app.sidebar_has_doc_tabs() && app.filmstrip_tab == FilmstripTab::Pages;
+    let multipage_pages = app.sidebar_has_doc_tabs() && app.filmstrip_tab != FilmstripTab::Files;
     let (current_idx, total, prev_msg, next_msg) = if multipage_pages {
         let total_pages = app.total_pages();
         (
@@ -480,13 +615,51 @@ fn view_filmstrip_pager<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
     .into()
 }
 
-pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let sidebar_bg = ui.palette.surface.to_iced();
+fn view_filmstrip_header<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    has_doc_tabs: bool,
+    has_outline: bool,
+) -> Element<'a, Message> {
     let tabs_bg = ui.palette.surface_sunken.to_iced();
-    let has_doc_tabs = app.sidebar_has_doc_tabs();
-    let total_pages = app.total_pages();
-
-    let header_left: Element<'a, Message> = if has_doc_tabs {
+    let header_left: Element<'a, Message> = if has_doc_tabs && has_outline {
+        container(
+            row![
+                icon_tab_chip(
+                    ui,
+                    IconName::FilePdf,
+                    t!("sidebar.pages"),
+                    app.filmstrip_tab == FilmstripTab::Pages,
+                    Message::SetFilmstripTab(FilmstripTab::Pages),
+                ),
+                icon_tab_chip(
+                    ui,
+                    IconName::Outline,
+                    t!("sidebar.outline"),
+                    app.filmstrip_tab == FilmstripTab::Outline,
+                    Message::SetFilmstripTab(FilmstripTab::Outline),
+                ),
+                icon_tab_chip(
+                    ui,
+                    IconName::FolderOpen,
+                    t!("sidebar.files"),
+                    app.filmstrip_tab == FilmstripTab::Files,
+                    Message::SetFilmstripTab(FilmstripTab::Files),
+                ),
+            ]
+            .spacing(2),
+        )
+        .padding(2.0)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tabs_bg)),
+            border: Border {
+                radius: 5.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+    } else if has_doc_tabs {
         container(
             row![
                 tab_chip(
@@ -522,7 +695,7 @@ pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
             .into()
     };
 
-    let header = container(
+    container(
         row![
             header_left,
             Space::new().width(Length::Fill),
@@ -541,17 +714,33 @@ pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         top: 0.0,
         right: 4.0,
         bottom: 0.0,
-        left: 8.0,
+        left: 6.0,
     })
-    .align_y(Vertical::Center);
+    .align_y(Vertical::Center)
+    .into()
+}
 
+pub fn view_left_filmstrip<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let sidebar_bg = ui.palette.surface.to_iced();
+    let has_doc_tabs = app.sidebar_has_doc_tabs();
+    let has_outline = app.pdf_has_outline();
+    let total_pages = app.total_pages();
+    let header = view_filmstrip_header(app, ui, has_doc_tabs, has_outline);
     let mut list = Column::new().spacing(FILMSTRIP_SPACING).padding(Padding {
         top: FILMSTRIP_PAD_TOP,
         right: 12.0,
         bottom: 8.0,
         left: 8.0,
     });
-    if has_doc_tabs && app.filmstrip_tab == FilmstripTab::Pages {
+    if has_outline
+        && app.filmstrip_tab == FilmstripTab::Outline
+        && let Some(info) = &app.pdf_info
+    {
+        let active_idx = active_outline_index(&info.outline, app.current_page);
+        for (idx, item) in info.outline.iter().enumerate() {
+            list = list.push(outline_list_item(ui, item, active_idx == Some(idx)));
+        }
+    } else if has_doc_tabs && app.filmstrip_tab != FilmstripTab::Files {
         for page_idx in 0..total_pages {
             list = list.push(page_list_item(app, ui, page_idx));
         }

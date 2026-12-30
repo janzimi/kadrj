@@ -112,10 +112,10 @@ impl KadrjApp {
             && !self.floating_bar_hovered
             && self.floating_drag.is_none()
         {
-            self.timers.floating_bar_hide =
+            self.rt.timers.floating_bar_hide =
                 Some(Instant::now() + Duration::from_secs(u64::from(secs)));
         } else {
-            self.timers.floating_bar_hide = None;
+            self.rt.timers.floating_bar_hide = None;
         }
     }
 
@@ -126,7 +126,7 @@ impl KadrjApp {
 
     fn start_floating_bar_drag(&mut self) {
         self.floating_bar_visible = true;
-        self.timers.floating_bar_hide = None;
+        self.rt.timers.floating_bar_hide = None;
         let ui = self.ui_theme();
         let (start_px, start_rel) = floating_toolbar_origin(self, &ui);
         self.floating_drag = Some(FloatingDragState {
@@ -295,7 +295,7 @@ impl KadrjApp {
                 self.floating_bar_hovered = *hovered;
                 if *hovered {
                     self.floating_bar_visible = true;
-                    self.timers.floating_bar_hide = None;
+                    self.rt.timers.floating_bar_hide = None;
                 } else {
                     self.schedule_floating_bar_hide();
                 }
@@ -657,7 +657,7 @@ impl KadrjApp {
                 self.persist();
             }
             Message::ClearFileStates => {
-                self.timers.file_states_save = None;
+                self.rt.timers.file_states_save = None;
                 let _ = self.file_states.clear();
                 self.show_toast(ToastTone::Info, t!("settings.file_state_cleared"), None);
             }
@@ -804,6 +804,25 @@ impl KadrjApp {
                 self.config.viewer.pdf_highlight_current_page =
                     !self.config.viewer.pdf_highlight_current_page;
                 self.persist();
+            }
+            Message::SetPdfCurrentPageColor(color) => {
+                if self.config.viewer.pdf_current_page_color != *color {
+                    self.config.viewer.pdf_current_page_color = *color;
+                    self.persist();
+                }
+            }
+            Message::SetPdfTextSelectMode(mode) => {
+                if self.config.viewer.pdf_text_select_mode != *mode {
+                    self.config.viewer.pdf_text_select_mode = *mode;
+                    self.persist();
+                    self.sync_pdf_visible_text_layers();
+                }
+            }
+            Message::SetPdfSelectionColor(color) => {
+                if self.config.viewer.pdf_selection_color != *color {
+                    self.config.viewer.pdf_selection_color = *color;
+                    self.persist();
+                }
             }
             _ => return false,
         }

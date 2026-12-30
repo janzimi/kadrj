@@ -209,6 +209,7 @@ impl KadrjApp {
         self.pdf_last_region_request.clear();
         self.pdf_region_allocating
             .retain(|key| key.page_index != page_index);
+        self.pdf_tools.invalidate_page(page_index);
         self.sync_pdf_fitter_for_mode();
         self.rebuild_pdf_layout_only();
         self.clamp_pdf_scroll();
@@ -396,6 +397,7 @@ impl KadrjApp {
             self.pdf_region_allocs.remove(&page_index);
             self.pdf_last_request.clear();
             self.pdf_last_region_request.clear();
+            self.pdf_tools.invalidate_page(page_index);
             self.reopen_pdf_handle_silently();
             let props_path = saved_path.to_path_buf();
             tasks.push(Task::perform(

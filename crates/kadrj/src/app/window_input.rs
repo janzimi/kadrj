@@ -170,6 +170,29 @@ impl KadrjApp {
         (max_w.max(320), max_h.max(240))
     }
 
+    pub(super) fn refresh_display_scale_factor(&mut self) {
+        let monitors = query_monitors();
+        let chosen = monitors
+            .iter()
+            .find(|mon| {
+                let rect = mon.work_rect;
+                let pos_horiz = i64::from(self.window_pos.0);
+                let pos_vert = i64::from(self.window_pos.1);
+                pos_horiz >= i64::from(rect.left)
+                    && pos_horiz < rect.right()
+                    && pos_vert >= i64::from(rect.top)
+                    && pos_vert < rect.bottom()
+            })
+            .or_else(|| monitors.iter().find(|mon| mon.is_primary))
+            .or_else(|| monitors.first());
+        if let Some(mon) = chosen
+            && mon.scale_factor.is_finite()
+            && mon.scale_factor > 0.25
+        {
+            self.display_scale_factor = (mon.scale_factor as f32).clamp(1.0, 2.0);
+        }
+    }
+
     pub(super) fn maybe_autofit_window(&mut self, content_dims: (u32, u32)) -> Task<Message> {
         if self.config.viewer.window_behavior != WindowBehaviorMode::AutoFitImage
             || self.fullscreen
@@ -266,6 +289,41 @@ impl KadrjApp {
         Some(self.run_tool_action(tool))
     }
 
+    fn handle_escape_action(&mut self) -> Task<Message> {
+        if self.is_progress_overlay_visible() {
+            self.cancel_active_progress();
+        } else if self.pdf_auth.prompt.is_some() {
+            self.cancel_pdf_password_prompt();
+        } else if self.pending_delete_confirm.is_some() {
+            self.pending_delete_confirm = None;
+        } else if self.edit.pending_unsaved.is_some() {
+            self.cancel_unsaved_prompt();
+        } else if self.pending_boundary_nav.is_some() {
+            self.pending_boundary_nav = None;
+        } else if self.settings_reset_confirm {
+            self.settings_reset_confirm = false;
+        } else if self.settings_open {
+            return self.close_settings();
+        } else if self.active_popover.is_some() || self.inline_menu_open {
+            self.close_all_menus_and_popovers();
+        } else if self.edit_ui_mode {
+            self.edit_ui_mode = false;
+        } else if self.is_editing_tool_active() || self.is_compress_panel_open() {
+            return self.request_exit_edit_mode();
+        } else if self.pdf_tools.search.open {
+            self.close_pdf_search();
+        } else if self.pdf_tools.selection.is_some() || self.pdf_tools.text_tool_active {
+            self.pdf_tools.clear_selection();
+            if self.pdf_tools.text_tool_active {
+                self.pdf_tools.text_tool_active = false;
+                self.show_osd(t!("pdf.text_select_off"));
+            }
+        } else if self.fullscreen {
+            return self.toggle_fullscreen();
+        }
+        Task::none()
+    }
+
     pub(super) fn handle_action(&mut self, action: ActionId) -> Task<Message> {
         if let Some(task) = self
             .handle_nav_and_zoom_action(action)
@@ -338,7 +396,11 @@ impl KadrjApp {
             }
             ActionId::OpenFile => self.open_file_dialog(),
             ActionId::CopyImage => {
-                self.copy_active_image();
+                if self.is_pdf_active() {
+                    self.copy_selected_pdf_text();
+                } else {
+                    self.copy_active_image();
+                }
                 Task::none()
             }
             ActionId::PasteImage => self.paste_clipboard_image(),
@@ -347,36 +409,12 @@ impl KadrjApp {
             ActionId::Save => self.handle_save_overwrite(),
             ActionId::SaveAs => self.handle_save_as_dialog(),
             ActionId::DeleteToTrash => self.request_delete_active_to_trash(),
+            ActionId::PdfSearch => self.open_pdf_search(),
             ActionId::OpenSettings => {
                 self.open_settings(None);
                 Task::none()
             }
-            ActionId::EscapeOrExit => {
-                if self.is_progress_overlay_visible() {
-                    self.cancel_active_progress();
-                } else if self.pdf_auth.prompt.is_some() {
-                    self.cancel_pdf_password_prompt();
-                } else if self.pending_delete_confirm.is_some() {
-                    self.pending_delete_confirm = None;
-                } else if self.edit.pending_unsaved.is_some() {
-                    self.cancel_unsaved_prompt();
-                } else if self.pending_boundary_nav.is_some() {
-                    self.pending_boundary_nav = None;
-                } else if self.settings_reset_confirm {
-                    self.settings_reset_confirm = false;
-                } else if self.settings_open {
-                    return self.close_settings();
-                } else if self.active_popover.is_some() || self.inline_menu_open {
-                    self.close_all_menus_and_popovers();
-                } else if self.edit_ui_mode {
-                    self.edit_ui_mode = false;
-                } else if self.is_editing_tool_active() || self.is_compress_panel_open() {
-                    return self.request_exit_edit_mode();
-                } else if self.fullscreen {
-                    return self.toggle_fullscreen();
-                }
-                Task::none()
-            }
+            ActionId::EscapeOrExit => self.handle_escape_action(),
             _ => Task::none(),
         }
     }
@@ -404,6 +442,11 @@ impl KadrjApp {
                     self.open_compress_panel(false)
                 }
             }
+            ToolActionId::PdfTextOcr => {
+                self.toggle_pdf_text_select_tool();
+                Task::none()
+            }
+            ToolActionId::PdfSearch => self.toggle_pdf_search(),
             ToolActionId::PdfReadingMode => self.cycle_pdf_reading_mode(),
             _ => {
                 self.show_toast(ToastTone::Info, t!("msg.future_feature"), None);
@@ -721,6 +764,7 @@ impl KadrjApp {
             }
             Event::Window(window::Event::Moved(point)) => {
                 self.window_pos = (point.x.round() as i32, point.y.round() as i32);
+                self.refresh_display_scale_factor();
                 self.schedule_window_placement_save();
                 Task::none()
             }
@@ -856,9 +900,10 @@ impl KadrjApp {
             }
             self.pdf_wheel_accum.0 = 0.0;
         }
+        let wheel_step = if is_pixel { 1.08 } else { 1.20 };
         match action {
-            ActionId::ZoomIn => self.apply_zoom_factor(1.12, Some(cursor)),
-            ActionId::ZoomOut => self.apply_zoom_factor(1.0 / 1.12, Some(cursor)),
+            ActionId::ZoomIn => self.apply_zoom_factor(wheel_step, Some(cursor)),
+            ActionId::ZoomOut => self.apply_zoom_factor(1.0 / wheel_step, Some(cursor)),
             other => self.handle_action(other),
         }
     }
@@ -898,6 +943,50 @@ impl KadrjApp {
                 }
             }
             FullscreenClickNav::LeftNextOnly => is_left_click.then_some(1),
+        }
+    }
+
+    fn handle_canvas_tool_event(&mut self, event: CanvasEvent) -> Task<Message> {
+        match event {
+            CanvasEvent::CropDragStart(handle) => {
+                self.handle_crop_drag_start(handle);
+                Task::none()
+            }
+            CanvasEvent::CropDragUpdate { dx, dy } => {
+                self.handle_crop_drag_update(dx, dy);
+                Task::none()
+            }
+            CanvasEvent::CropDragEnd => {
+                self.handle_crop_drag_end();
+                Task::none()
+            }
+            CanvasEvent::HorizonLineUpdate { start, end } => {
+                self.handle_horizon_line_update(start, end);
+                Task::none()
+            }
+            CanvasEvent::HorizonLineCommit { start, end } => {
+                self.handle_horizon_line_commit(start, end)
+            }
+            CanvasEvent::PdfTextSelectStart {
+                page_index,
+                char_index,
+                clicks,
+            } => {
+                self.handle_pdf_text_select_start(page_index, char_index, clicks);
+                Task::none()
+            }
+            CanvasEvent::PdfTextSelectUpdate {
+                page_index,
+                char_index,
+            } => {
+                self.handle_pdf_text_select_update(page_index, char_index);
+                Task::none()
+            }
+            CanvasEvent::PdfTextSelectEnd => {
+                self.handle_pdf_text_select_end();
+                Task::none()
+            }
+            _ => Task::none(),
         }
     }
 
@@ -969,6 +1058,12 @@ impl KadrjApp {
             } => self.handle_canvas_wheel(delta_y, is_pixel, cursor, chord_button),
             CanvasEvent::MouseAction { input, cursor } => {
                 self.last_canvas_window_cursor = Some(cursor);
+                if self.is_pdf_active()
+                    && input == MouseInput::Click(MouseButton::Left)
+                    && self.pdf_tools.selection.is_some()
+                {
+                    self.pdf_tools.clear_selection();
+                }
                 if self.fullscreen
                     && !self.is_editing_tool_active()
                     && !self.is_compress_panel_open()
@@ -983,31 +1078,13 @@ impl KadrjApp {
                 }
                 Task::none()
             }
-            CanvasEvent::CropDragStart(handle) => {
-                self.handle_crop_drag_start(handle);
-                Task::none()
-            }
-            CanvasEvent::CropDragUpdate { dx, dy } => {
-                self.handle_crop_drag_update(dx, dy);
-                Task::none()
-            }
-            CanvasEvent::CropDragEnd => {
-                self.handle_crop_drag_end();
-                Task::none()
-            }
-            CanvasEvent::HorizonLineUpdate { start, end } => {
-                self.handle_horizon_line_update(start, end);
-                Task::none()
-            }
-            CanvasEvent::HorizonLineCommit { start, end } => {
-                self.handle_horizon_line_commit(start, end)
-            }
+            other => self.handle_canvas_tool_event(other),
         }
     }
 
     fn schedule_window_placement_save(&mut self) {
         if !self.fullscreen {
-            self.timers.window_placement_save =
+            self.rt.timers.window_placement_save =
                 Some(Instant::now() + Duration::from_millis(WINDOW_PLACEMENT_DEBOUNCE_MS));
         }
     }
@@ -1033,8 +1110,8 @@ impl KadrjApp {
     }
 
     fn flush_before_exit(&mut self) {
-        self.timers.file_states_save = None;
-        self.timers.window_placement_save = None;
+        self.rt.timers.file_states_save = None;
+        self.rt.timers.window_placement_save = None;
         self.pdf_auth.passwords.clear();
         self.pdf_auth.prompt = None;
         self.rotate.reset();

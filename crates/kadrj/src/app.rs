@@ -18,7 +18,7 @@ pub(crate) use self::types::{
 pub use self::types::{AppBoot, FilmstripTab, Message, PopoverKind};
 
 use self::types::{
-    AnimPlaybackState, BgChannels, DeferredTimers, FeedbackState, FloatingDragState,
+    AnimPlaybackState, AppRuntime, BgChannels, DeferredTimers, FeedbackState, FloatingDragState,
     FrameTransitionState, FullscreenReturnState, HoverMenusState, PdfAuthState, SvgRenderState,
     TiffRuntime,
 };
@@ -58,6 +58,7 @@ use crate::edit_flow::EditState;
 use crate::notifications::{
     ToastNotice, ToastSample, dispatch_notice_native_toast, is_alert_notification,
 };
+use crate::pdf_tools::PdfToolsState;
 use crate::rotate_flow::RotateState;
 use crate::settings_view::SettingsTab;
 use crate::thumb_worker::FileThumbWorker;
@@ -74,16 +75,14 @@ const OSD_VISIBLE_MS: u64 = 1200;
 pub struct KadrjApp {
     pub(crate) window_id: Option<window::Id>,
     pub(crate) backend: DisplayBackend,
-    bg_channels: BgChannels,
+    rt: AppRuntime,
     pub(crate) store: Option<ConfigStore>,
     pub(crate) user_modified: bool,
     pub(crate) config: KadrjConfig,
     pub(crate) system_prefs: SystemPrefs,
-    cached_ui_theme: UiTheme,
     pub(crate) keymap: Keymap,
     pub(crate) taskbar: TaskbarProgress,
     pub(crate) file_states: FileStateStore,
-    timers: DeferredTimers,
     pub(crate) pending_file_state: Option<FileViewState>,
     pub(crate) tiff: TiffRuntime,
 
@@ -136,11 +135,13 @@ pub struct KadrjApp {
     pub(crate) pdf_scroll_x: f32,
     pub(crate) pdf_scroll_y: f32,
     pub(crate) pdf_auth: PdfAuthState,
+    pub(crate) pdf_tools: PdfToolsState,
 
     pub(crate) fitter: ImageFitter,
     pub(crate) viewport_size: ViewportSize,
     pub(crate) window_pos: (i32, i32),
     pub(crate) window_size: Size,
+    pub(crate) display_scale_factor: f32,
     pub(crate) window_maximized: bool,
     pub(crate) window_focused: bool,
     #[cfg(not(windows))]
@@ -207,7 +208,7 @@ pub fn apply_locale(mode: LanguageMode) {
 struct BootInit {
     config: KadrjConfig,
     store: Option<ConfigStore>,
-    bg_channels: BgChannels,
+    rt: AppRuntime,
     file_states: FileStateStore,
     initial_size: Size,
     viewport_size: ViewportSize,
@@ -222,9 +223,7 @@ struct BootInit {
     initial_pdf_dpi: String,
     initial_pdf_export_dpi: String,
     initial_notif_duration: String,
-    floating_bar_hide_due: Option<Instant>,
     system_prefs: SystemPrefs,
-    cached_ui_theme: UiTheme,
     backend: DisplayBackend,
     keymap: Keymap,
     preloader: Preloader<DecodedMedia>,
@@ -279,11 +278,15 @@ impl KadrjApp {
             f64::from(boot.initial_size.width),
             f64::from(boot.initial_size.height),
         );
-        let bg_channels = BgChannels::new(boot.pending_loader, pending_states_rx);
+        let rt = AppRuntime {
+            channels: BgChannels::new(boot.pending_loader, pending_states_rx),
+            timers: DeferredTimers::with_floating_hide(floating_bar_hide_due),
+            ui_theme: cached_ui_theme,
+        };
         let app = Self::from_boot(BootInit {
             config: boot.config,
             store: boot.store,
-            bg_channels,
+            rt,
             file_states,
             initial_size: boot.initial_size,
             viewport_size,
@@ -298,9 +301,7 @@ impl KadrjApp {
             initial_pdf_dpi,
             initial_pdf_export_dpi,
             initial_notif_duration,
-            floating_bar_hide_due,
             system_prefs,
-            cached_ui_theme,
             backend,
             keymap,
             preloader,
@@ -320,16 +321,14 @@ impl KadrjApp {
         Self {
             window_id: None,
             backend: init.backend,
-            bg_channels: init.bg_channels,
+            rt: init.rt,
             store: init.store,
             user_modified: false,
             config: init.config,
             system_prefs: init.system_prefs,
-            cached_ui_theme: init.cached_ui_theme,
             keymap: init.keymap,
             taskbar: init.taskbar,
             file_states: init.file_states,
-            timers: DeferredTimers::with_floating_hide(init.floating_bar_hide_due),
             pending_file_state: None,
             tiff: init.tiff,
             catalog: FolderCatalog::default(),
@@ -378,10 +377,12 @@ impl KadrjApp {
             pdf_scroll_x: 0.0,
             pdf_scroll_y: 0.0,
             pdf_auth: PdfAuthState::default(),
+            pdf_tools: PdfToolsState::default(),
             fitter: ImageFitter::default(),
             viewport_size: init.viewport_size,
             window_pos: (0, 0),
             window_size: init.initial_size,
+            display_scale_factor: 1.0,
             window_maximized: init.initial_maximized,
             window_focused: true,
             #[cfg(not(windows))]
@@ -477,11 +478,11 @@ impl KadrjApp {
     }
 
     fn refresh_ui_theme(&mut self) {
-        self.cached_ui_theme = Self::compute_ui_theme(&self.config, self.system_prefs);
+        self.rt.ui_theme = Self::compute_ui_theme(&self.config, self.system_prefs);
     }
 
     pub fn ui_theme(&self) -> UiTheme {
-        self.cached_ui_theme
+        self.rt.ui_theme
     }
 
     pub fn theme(&self) -> Theme {
@@ -510,7 +511,7 @@ impl KadrjApp {
             self.is_loading
                 || self.filmstrip_scroll_pending
                 || self.is_apply_blink_active()
-                || self.bg_channels.has_pending()
+                || self.rt.channels.has_pending()
                 || self.pdf_zoom_debounce.is_some()
                 || self.pdf_region_debounce.is_some()
                 || self.svg_state.debounce.is_some()
@@ -535,7 +536,7 @@ impl KadrjApp {
         if has_progress_work {
             return Some(PROGRESS_POLL_MS);
         }
-        (self.watcher.is_some() || self.timers.has_pending()).then_some(IDLE_WATCHER_POLL_MS)
+        (self.watcher.is_some() || self.rt.timers.has_pending()).then_some(IDLE_WATCHER_POLL_MS)
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -557,7 +558,7 @@ impl KadrjApp {
     pub(crate) fn persist(&mut self) {
         self.user_modified = true;
         if self.store.is_none() {
-            if let Some(mut loader) = self.bg_channels.pending_loader.take() {
+            if let Some(mut loader) = self.rt.channels.pending_loader.take() {
                 let _ = loader.wait_blocking();
             }
             self.store = Some(ConfigStore::open(self.config.clone()));
@@ -577,6 +578,12 @@ impl KadrjApp {
 
     pub(crate) fn sidebar_has_doc_tabs(&self) -> bool {
         self.is_multipage_active() || self.is_pdf_active()
+    }
+
+    pub(crate) fn pdf_has_outline(&self) -> bool {
+        self.pdf_info
+            .as_ref()
+            .is_some_and(PdfDocumentInfo::has_outline)
     }
 
     pub(crate) fn active_image_reserved_space(&self) -> ReservedSpace {
@@ -619,6 +626,9 @@ impl KadrjApp {
             } else {
                 InputMode::Crop
             };
+        }
+        if self.is_pdf_active() && self.pdf_tools.text_tool_active {
+            return InputMode::PdfTextSelect;
         }
         if self.fullscreen {
             InputMode::Fullscreen
@@ -797,13 +807,13 @@ impl KadrjApp {
     }
 
     fn sync_pending_loader(&mut self) {
-        let Some(loader) = self.bg_channels.pending_loader.as_mut() else {
+        let Some(loader) = self.rt.channels.pending_loader.as_mut() else {
             return;
         };
         let Some(disk_config) = loader.try_poll().map(|report| report.config.clone()) else {
             return;
         };
-        self.bg_channels.pending_loader = None;
+        self.rt.channels.pending_loader = None;
         if self.user_modified {
             let store = ConfigStore::open(self.config.clone());
             let _ = store.schedule_save(self.config.clone());
@@ -915,23 +925,23 @@ impl KadrjApp {
             self.filmstrip_scroll_pending = false;
             tasks.push(self.ensure_filmstrip_item_visible(true));
         }
-        if let Some(due) = self.timers.file_states_save
+        if let Some(due) = self.rt.timers.file_states_save
             && now >= due
         {
-            self.timers.file_states_save = None;
+            self.rt.timers.file_states_save = None;
             self.file_states.save_if_dirty_async();
         }
-        if let Some(due) = self.timers.window_placement_save
+        if let Some(due) = self.rt.timers.window_placement_save
             && now >= due
         {
-            self.timers.window_placement_save = None;
+            self.rt.timers.window_placement_save = None;
             self.record_window_placement();
             tasks.push(sync_linux_maximized_task(self.window_id));
         }
-        if let Some(due) = self.timers.floating_bar_hide
+        if let Some(due) = self.rt.timers.floating_bar_hide
             && now >= due
         {
-            self.timers.floating_bar_hide = None;
+            self.rt.timers.floating_bar_hide = None;
             if self.config.ui_layout.floating_toolbar_autohide_secs > 0
                 && !self.floating_bar_hovered
                 && self.floating_drag.is_none()
@@ -946,14 +956,14 @@ impl KadrjApp {
 
     fn poll_workers(&mut self, now: Instant) -> Task<Message> {
         self.sync_pending_loader();
-        if let Some(rx) = &self.bg_channels.pending_states_rx {
+        if let Some(rx) = &self.rt.channels.pending_states_rx {
             match rx.try_recv() {
                 Ok(loaded) => {
                     self.file_states.merge_loaded(loaded);
-                    self.bg_channels.pending_states_rx = None;
+                    self.rt.channels.pending_states_rx = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.bg_channels.pending_states_rx = None;
+                    self.rt.channels.pending_states_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -1091,6 +1101,8 @@ impl KadrjApp {
                 let mut slot = Some(other);
                 if let Some(task) = self.try_update_compress_message(&mut slot) {
                     task
+                } else if let Some(task) = self.try_update_pdf_search_message(&mut slot) {
+                    task
                 } else if let Some(unhandled) = slot {
                     self.handle_async_media_message(unhandled)
                 } else {
@@ -1111,6 +1123,7 @@ impl KadrjApp {
             Message::BootstrapTarget(None) | Message::FileDialogPicked(None) => Task::none(),
             Message::WindowIdReady(id) => {
                 self.window_id = id;
+                self.refresh_display_scale_factor();
                 self.sync_win32_chrome();
                 let mut tasks = Vec::new();
                 tasks.push(sync_linux_maximized_task(id));
@@ -1137,7 +1150,7 @@ impl KadrjApp {
                 if let Ok(num) = self.page_input_value.parse::<usize>()
                     && num >= 1
                 {
-                    if self.sidebar_has_doc_tabs() && self.filmstrip_tab == FilmstripTab::Pages {
+                    if self.sidebar_has_doc_tabs() && self.filmstrip_tab != FilmstripTab::Files {
                         let target = (num - 1).min(self.total_pages().saturating_sub(1));
                         return self.select_page(target);
                     }

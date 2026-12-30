@@ -106,6 +106,39 @@ impl PdfReadingMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PdfTextSelectMode {
+    #[default]
+    AutoOnHover,
+    ToggleTool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PdfHighlightColor {
+    #[default]
+    Auto,
+    Subtle,
+    Sky,
+    Mint,
+    Sand,
+    Peach,
+    Lavender,
+}
+
+impl PdfHighlightColor {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Subtle,
+        Self::Sky,
+        Self::Mint,
+        Self::Sand,
+        Self::Peach,
+        Self::Lavender,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WheelAction {
     #[default]
     Zoom,
@@ -395,7 +428,13 @@ pub struct ViewerConfig {
     pub pdf_cover_separate: bool,
     pub pdf_highlight_current_page: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub pdf_current_page_color: PdfHighlightColor,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub pdf_reading_mode: PdfReadingMode,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub pdf_text_select_mode: PdfTextSelectMode,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub pdf_selection_color: PdfHighlightColor,
     pub slideshow_interval_secs: u16,
     pub slideshow_loop: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
@@ -449,7 +488,10 @@ impl Default for ViewerConfig {
             pdf_mode_switcher_style: PdfModeSwitcherStyle::DropdownHover,
             pdf_cover_separate: true,
             pdf_highlight_current_page: true,
+            pdf_current_page_color: PdfHighlightColor::Auto,
             pdf_reading_mode: PdfReadingMode::Paper,
+            pdf_text_select_mode: PdfTextSelectMode::AutoOnHover,
+            pdf_selection_color: PdfHighlightColor::Auto,
             slideshow_interval_secs: DEFAULT_SLIDESHOW_INTERVAL_SECS,
             slideshow_loop: true,
             wheel_image: WheelAction::Zoom,
@@ -659,9 +701,10 @@ mod tests {
         ImageDefaultZoom, KeymapConfig, KeymapPreset, MAX_EDGE_NAV_SIZE_PX,
         MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS,
         MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT,
-        MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle,
-        PdfReadingMode, PdfViewMode, SidebarDefaultTab, SidebarDocAutoOpen, UiLayoutConfig,
-        UiShadowLevel, ViewerConfig, WheelAction, WindowBehaviorMode,
+        MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfHighlightColor,
+        PdfModeSwitcherStyle, PdfReadingMode, PdfTextSelectMode, PdfViewMode, SidebarDefaultTab,
+        SidebarDocAutoOpen, UiLayoutConfig, UiShadowLevel, ViewerConfig, WheelAction,
+        WindowBehaviorMode,
     };
 
     #[test]
@@ -696,7 +739,10 @@ mod tests {
         );
         assert!(def.pdf_cover_separate);
         assert!(def.pdf_highlight_current_page);
+        assert_eq!(def.pdf_current_page_color, PdfHighlightColor::Auto);
         assert_eq!(def.pdf_reading_mode, PdfReadingMode::Paper);
+        assert_eq!(def.pdf_text_select_mode, PdfTextSelectMode::AutoOnHover);
+        assert_eq!(def.pdf_selection_color, PdfHighlightColor::Auto);
         assert_eq!(PdfReadingMode::Paper.cycle(), PdfReadingMode::Sepia);
         assert_eq!(PdfReadingMode::Sepia.cycle(), PdfReadingMode::Night);
         assert_eq!(PdfReadingMode::Night.cycle(), PdfReadingMode::Paper);

@@ -651,7 +651,10 @@ fn build_right_actions<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
     let media = active_media_class(app);
     let tools = visible_tools_in_placement(app, ActionPlacement::Right);
     for tool in tools {
-        let active = tool == ToolActionId::Properties && app.config.ui_layout.show_properties_panel;
+        let active = (tool == ToolActionId::Properties
+            && app.config.ui_layout.show_properties_panel)
+            || (tool == ToolActionId::PdfTextOcr && app.pdf_tools.text_tool_active)
+            || (tool == ToolActionId::PdfSearch && app.pdf_tools.search.open);
         let danger = tool == ToolActionId::DeleteToTrash;
         let enabled = is_tool_supported_for_media(tool, media);
         let btn = bar_btn(

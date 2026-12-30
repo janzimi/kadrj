@@ -9,18 +9,19 @@ use iced::widget::image::{Allocation, Handle as ImageHandle};
 use iced::widget::scrollable::Viewport as ScrollViewport;
 use iced::{Event, Point, Size, window};
 use kadrj_pdf::{PdfDocumentLayout, PdfRegionKey, PdfRenderKey};
+use kadrj_platform::viewer_config::PdfHighlightColor;
 use kadrj_platform::{
     ActionPlacement, AppNotificationMode, BackdropMode, BottomBarStyle, ConfigStore, DarkVariant,
     EdgeNavIconStyle, EdgeNavMode, EditPanelPosition, FallbackSortField, FileManagerSort,
     FileNavBoundaryMode, FileStateStore, FileViewState, FilmstripThumbSize, FloatingBarOrientation,
     FullscreenClickNav, ImageDefaultZoom, KadrjConfig, KeymapPreset, LanguageMode,
-    NotificationCategory, PdfDefaultZoom, PdfModeSwitcherStyle, PdfReadingMode, PdfViewMode,
-    ResizerFormat, ResizerResizeMode, SidebarDefaultTab, SidebarDocAutoOpen, StartupConfigLoader,
-    ThemePreference, ToastCardPreset, ToastPosition, ToastSize, ToastTextSize, ToastTextStyle,
-    ToastTextWrap, UiShadowLevel, WheelAction, WindowBehaviorMode,
+    NotificationCategory, PdfDefaultZoom, PdfModeSwitcherStyle, PdfReadingMode, PdfTextSelectMode,
+    PdfViewMode, ResizerFormat, ResizerResizeMode, SidebarDefaultTab, SidebarDocAutoOpen,
+    StartupConfigLoader, ThemePreference, ToastCardPreset, ToastPosition, ToastSize, ToastTextSize,
+    ToastTextStyle, ToastTextWrap, UiShadowLevel, WheelAction, WindowBehaviorMode,
 };
 use kadrj_resizer::{OutputFormat, ResizeMode};
-use kadrj_ui::{IconName, ToastDelta, ToastTone};
+use kadrj_ui::{IconName, ToastDelta, ToastTone, UiTheme};
 use kadrj_viewer::{
     ActionId, CropPreset, CropUnits, FitResult, FolderCatalog, ImageFitter, MediaProperties,
     PdfExportScope, PdfExportSizeMode, PdfQualityProfile, PdfSaveMode, QatActionId, ReservedSpace,
@@ -59,6 +60,7 @@ pub enum PopoverKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilmstripTab {
     Pages,
+    Outline,
     Files,
 }
 
@@ -79,9 +81,12 @@ pub enum Message {
     SetZoomPercent(u32),
     SetPdfViewMode(PdfViewMode),
     SetPdfReadingMode(PdfReadingMode),
+    SetPdfTextSelectMode(PdfTextSelectMode),
+    SetPdfSelectionColor(PdfHighlightColor),
     SetPdfModeSwitcherStyle(PdfModeSwitcherStyle),
     TogglePdfCoverSeparate,
     TogglePdfHighlightCurrentPage,
+    SetPdfCurrentPageColor(PdfHighlightColor),
     CycleBackdrop,
     ToggleFilmstrip,
     SetFilmstripTab(FilmstripTab),
@@ -389,6 +394,12 @@ pub enum Message {
     PdfPasswordSubmit,
     PdfPasswordCancel,
     ReopenPdfPasswordPrompt,
+    PdfSearchQueryChanged(String),
+    PdfSearchSubmit,
+    PdfSearchNext,
+    PdfSearchPrev,
+    PdfSearchToggleCase,
+    PdfSearchClose,
 }
 
 pub(super) struct BgScanResult {
@@ -455,6 +466,12 @@ impl DeferredTimers {
             || self.window_placement_save.is_some()
             || self.floating_bar_hide.is_some()
     }
+}
+
+pub(super) struct AppRuntime {
+    pub(super) channels: BgChannels,
+    pub(super) timers: DeferredTimers,
+    pub(super) ui_theme: UiTheme,
 }
 
 #[derive(Default)]

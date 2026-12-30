@@ -196,6 +196,7 @@ const fn action_label_key(action: ActionId) -> &'static str {
         ActionId::OpenCompressResize => "keyact.compress",
         ActionId::Print => "keyact.print",
         ActionId::ToggleBatchMode => "keyact.batch",
+        ActionId::PdfSearch => "keyact.pdf_search",
         ActionId::DeleteToTrash => "keyact.delete_to_trash",
         ActionId::OpenSettings => "keyact.open_settings",
         ActionId::EscapeOrExit => "keyact.escape_or_exit",

@@ -1,17 +1,19 @@
 //! Viewer and Sidebar settings sections.
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Column, Row, button, column, container, row, text};
+use iced::widget::{Column, Row, Space, button, column, container, row, text};
 use iced::{Background, Border, Color, Element, Length, Padding};
+use kadrj_platform::viewer_config::PdfHighlightColor;
 use kadrj_platform::{
     DEFAULT_TITLE_TEMPLATE, EdgeNavIconStyle, EdgeNavMode, FilmstripThumbSize, ImageDefaultZoom,
     KadrjConfig, MAX_EDGE_NAV_SIZE_PX, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
-    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfReadingMode, PdfViewMode,
-    SidebarDefaultTab, SidebarDocAutoOpen, always_on_top_supported,
+    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfReadingMode, PdfTextSelectMode,
+    PdfViewMode, SidebarDefaultTab, SidebarDocAutoOpen, always_on_top_supported,
 };
 use kadrj_ui::{
-    ButtonTone, DropdownOption, IconName, SegmentedOption, UiTheme, action_button, dropdown, icon,
-    segmented_control, setting_row_item, settings_group, text_field, toggle_switch, ui_slider,
+    ButtonTone, DropdownOption, IconName, SegmentedOption, TooltipPosition, UiTheme, action_button,
+    dropdown, icon, segmented_control, setting_row_item, settings_group, text_field, toggle_switch,
+    ui_slider, ui_tooltip,
 };
 use kadrj_viewer::{
     QatActionId, TitleContext, TitleToken, active_qat_actions, format_title, has_token,
@@ -476,6 +478,134 @@ fn view_default_zoom_group<'a>(
     )
 }
 
+fn pdf_reading_and_text_rows<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> [Element<'a, Message>; 2] {
+    let reading_opts = [
+        SegmentedOption::new(PdfReadingMode::Paper, t!("pdf.reading_paper")),
+        SegmentedOption::new(PdfReadingMode::Sepia, t!("pdf.reading_sepia")),
+        SegmentedOption::new(PdfReadingMode::Night, t!("pdf.reading_night")),
+    ];
+    let text_opts = [
+        SegmentedOption::new(PdfTextSelectMode::AutoOnHover, t!("settings.pdf_text_auto")),
+        SegmentedOption::new(
+            PdfTextSelectMode::ToggleTool,
+            t!("settings.pdf_text_toggle"),
+        ),
+    ];
+    [
+        setting_row_item(
+            ui,
+            Some(IconName::Moon),
+            t!("settings.pdf_reading_mode"),
+            Some(t!("settings.pdf_reading_mode_desc").into_owned()),
+            app.config.viewer.pdf_reading_mode != def.viewer.pdf_reading_mode,
+            segmented_control(
+                ui,
+                &reading_opts,
+                &app.config.viewer.pdf_reading_mode,
+                Message::SetPdfReadingMode,
+            ),
+        ),
+        setting_row_item(
+            ui,
+            Some(IconName::Type),
+            t!("settings.pdf_text_select_mode"),
+            Some(t!("settings.pdf_text_select_mode_desc").into_owned()),
+            app.config.viewer.pdf_text_select_mode != def.viewer.pdf_text_select_mode,
+            segmented_control(
+                ui,
+                &text_opts,
+                &app.config.viewer.pdf_text_select_mode,
+                Message::SetPdfTextSelectMode,
+            ),
+        ),
+    ]
+}
+
+fn pdf_highlight_color_preview(ui: &UiTheme, preset: PdfHighlightColor) -> Color {
+    match preset {
+        PdfHighlightColor::Auto => ui.palette.accent.to_iced(),
+        PdfHighlightColor::Subtle => Color::from_rgba(0.56, 0.60, 0.66, 0.72),
+        PdfHighlightColor::Sky => Color::from_rgb(0.45, 0.68, 0.92),
+        PdfHighlightColor::Mint => Color::from_rgb(0.42, 0.76, 0.62),
+        PdfHighlightColor::Sand => Color::from_rgb(0.84, 0.72, 0.42),
+        PdfHighlightColor::Peach => Color::from_rgb(0.90, 0.58, 0.48),
+        PdfHighlightColor::Lavender => Color::from_rgb(0.68, 0.58, 0.88),
+    }
+}
+
+const fn pdf_highlight_color_label_key(preset: PdfHighlightColor) -> &'static str {
+    match preset {
+        PdfHighlightColor::Auto => "pdf.color_auto",
+        PdfHighlightColor::Subtle => "pdf.color_subtle",
+        PdfHighlightColor::Sky => "pdf.color_sky",
+        PdfHighlightColor::Mint => "pdf.color_mint",
+        PdfHighlightColor::Sand => "pdf.color_sand",
+        PdfHighlightColor::Peach => "pdf.color_peach",
+        PdfHighlightColor::Lavender => "pdf.color_lavender",
+    }
+}
+
+fn pdf_color_swatches<'a>(
+    ui: &UiTheme,
+    selected: PdfHighlightColor,
+    on_pick: fn(PdfHighlightColor) -> Message,
+) -> Element<'a, Message> {
+    let side = ui.tokens.scaled(22.0);
+    let border_active = ui.palette.text_primary.to_iced();
+    let border_idle = ui.palette.border_strong.to_iced();
+    let check_col = if ui.palette.variant.is_light() {
+        Color::from_rgb8(0x16, 0x18, 0x1D)
+    } else {
+        Color::WHITE
+    };
+    let mut swatches = Row::new().spacing(6).align_y(Vertical::Center);
+    for &preset in PdfHighlightColor::ALL {
+        let active = preset == selected;
+        let fill = pdf_highlight_color_preview(ui, preset);
+        let inner: Element<'a, Message> = if active {
+            icon(IconName::Check, ui.tokens.scaled(12.0), check_col).into()
+        } else {
+            Space::new().into()
+        };
+        let btn = button(
+            container(inner)
+                .width(Length::Fixed(side))
+                .height(Length::Fixed(side))
+                .align_x(Horizontal::Center)
+                .align_y(Vertical::Center),
+        )
+        .padding(0)
+        .on_press(on_pick(preset))
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(Background::Color(fill)),
+                border: Border {
+                    color: if active || hovered {
+                        border_active
+                    } else {
+                        border_idle
+                    },
+                    width: if active { 2.0 } else { 1.0 },
+                    radius: (side * 0.5).into(),
+                },
+                ..button::Style::default()
+            }
+        });
+        swatches = swatches.push(ui_tooltip(
+            ui,
+            btn,
+            t!(pdf_highlight_color_label_key(preset)),
+            TooltipPosition::Top,
+        ));
+    }
+    swatches.into()
+}
+
 fn view_pdf_settings_group<'a>(
     app: &'a KadrjApp,
     def: &KadrjConfig,
@@ -501,11 +631,7 @@ fn view_pdf_settings_group<'a>(
             t!("settings.pdf_switcher_expanded"),
         ),
     ];
-    let reading_opts = [
-        SegmentedOption::new(PdfReadingMode::Paper, t!("pdf.reading_paper")),
-        SegmentedOption::new(PdfReadingMode::Sepia, t!("pdf.reading_sepia")),
-        SegmentedOption::new(PdfReadingMode::Night, t!("pdf.reading_night")),
-    ];
+    let [reading_row, text_row] = pdf_reading_and_text_rows(app, def, ui);
 
     settings_group(
         ui,
@@ -525,17 +651,18 @@ fn view_pdf_settings_group<'a>(
                     Message::SetPdfViewMode,
                 ),
             ),
+            reading_row,
+            text_row,
             setting_row_item(
                 ui,
-                Some(IconName::Moon),
-                t!("settings.pdf_reading_mode"),
-                Some(t!("settings.pdf_reading_mode_desc").into_owned()),
-                app.config.viewer.pdf_reading_mode != def.viewer.pdf_reading_mode,
-                segmented_control(
+                None,
+                t!("settings.pdf_selection_color"),
+                Some(t!("settings.pdf_selection_color_desc").into_owned()),
+                app.config.viewer.pdf_selection_color != def.viewer.pdf_selection_color,
+                pdf_color_swatches(
                     ui,
-                    &reading_opts,
-                    &app.config.viewer.pdf_reading_mode,
-                    Message::SetPdfReadingMode,
+                    app.config.viewer.pdf_selection_color,
+                    Message::SetPdfSelectionColor,
                 ),
             ),
             setting_row_item(
@@ -575,6 +702,18 @@ fn view_pdf_settings_group<'a>(
                     ui,
                     app.config.viewer.pdf_highlight_current_page,
                     Some(Message::TogglePdfHighlightCurrentPage),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                None,
+                t!("settings.pdf_current_page_color"),
+                Some(t!("settings.pdf_current_page_color_desc").into_owned()),
+                app.config.viewer.pdf_current_page_color != def.viewer.pdf_current_page_color,
+                pdf_color_swatches(
+                    ui,
+                    app.config.viewer.pdf_current_page_color,
+                    Message::SetPdfCurrentPageColor,
                 ),
             ),
         ],

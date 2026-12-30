@@ -500,6 +500,22 @@ fn push_file_export_items<'a>(
     }
 }
 
+fn copy_action_item<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let (label, enabled) = if app.is_pdf_active() {
+        (t!("file.copy_text"), app.has_pdf_text_selection())
+    } else {
+        (t!("file.copy_image"), app.active_rgba.is_some())
+    };
+    pop_item(
+        ui,
+        Some(IconName::Copy),
+        label,
+        Some("Ctrl+C"),
+        false,
+        enabled.then_some(Message::TriggerAction(ActionId::CopyImage)),
+    )
+}
+
 fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Message>> {
     let has_file = app.active_path.is_some();
     let can_save_img = !app.is_pdf_active() && app.active_rgba.is_some();
@@ -533,16 +549,7 @@ fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Me
     push_file_export_items(app, ui, &mut items);
     items.extend([
         divider(ui),
-        pop_item(
-            ui,
-            Some(IconName::Copy),
-            t!("file.copy_image"),
-            Some("Ctrl+C"),
-            false,
-            app.active_rgba
-                .is_some()
-                .then_some(Message::TriggerAction(ActionId::CopyImage)),
-        ),
+        copy_action_item(app, ui),
         pop_item(
             ui,
             Some(IconName::Copy),
@@ -796,6 +803,22 @@ fn edit_pdf_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Messag
         divider(ui),
         pop_item(
             ui,
+            Some(IconName::Type),
+            tool_label(ToolActionId::PdfTextOcr),
+            None,
+            app.pdf_tools.text_tool_active,
+            Some(Message::RunToolAction(ToolActionId::PdfTextOcr)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Search),
+            tool_label(ToolActionId::PdfSearch),
+            Some("Ctrl+F"),
+            app.pdf_tools.search.open,
+            Some(Message::RunToolAction(ToolActionId::PdfSearch)),
+        ),
+        pop_item(
+            ui,
             Some(IconName::Check),
             tool_label(ToolActionId::PdfStampSign),
             None,
@@ -915,16 +938,7 @@ fn view_context_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mess
         ui,
         app.config.ui_layout.panel_shadows,
         vec![
-            pop_item(
-                ui,
-                Some(IconName::Copy),
-                t!("file.copy_image"),
-                Some("Ctrl+C"),
-                false,
-                app.active_rgba
-                    .is_some()
-                    .then_some(Message::TriggerAction(ActionId::CopyImage)),
-            ),
+            copy_action_item(app, ui),
             pop_item(
                 ui,
                 Some(IconName::Copy),

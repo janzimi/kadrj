@@ -18,12 +18,11 @@ use rust_i18n::t;
 
 use crate::viewer_canvas::{PDF_VIEWPORT_PADDING, pdf_layout_origin};
 
-use super::{KadrjApp, Message, PDF_RESERVED, PdfPasswordPrompt};
+use super::{FilmstripTab, KadrjApp, Message, PDF_RESERVED, PdfPasswordPrompt};
 
-pub(super) const PDF_ZOOM_DEBOUNCE_MS: u64 = 180;
-const PDF_INTERACTIVE_MAX_SIDE: u32 = 1920;
-const PDF_REGION_DEBOUNCE_MS: u64 = 90;
-const PDF_REGION_SUPERSAMPLE: f32 = 1.5;
+pub(super) const PDF_ZOOM_DEBOUNCE_MS: u64 = 65;
+const PDF_INTERACTIVE_MAX_SIDE: u32 = 2048;
+const PDF_REGION_DEBOUNCE_MS: u64 = 45;
 const PDF_REGION_OVERSCAN_PX: f32 = 96.0;
 
 #[must_use]
@@ -59,6 +58,7 @@ impl KadrjApp {
         self.pdf_thumbs.clear();
         self.pdf_last_request.clear();
         self.pdf_region_debounce = None;
+        self.pdf_tools.clear_all();
     }
 
     fn invalidate_pdf_pages_for_reading_mode(&mut self) {
@@ -403,15 +403,31 @@ impl KadrjApp {
         }
     }
 
+    pub(super) fn pdf_render_scale(&self) -> f32 {
+        if self.display_scale_factor.is_finite() && self.display_scale_factor > 0.25 {
+            self.display_scale_factor.clamp(1.0, 2.0)
+        } else {
+            1.0
+        }
+    }
+
     pub(crate) fn pdf_page_render_key(metric: PdfPageMetric, zoom: f32) -> PdfRenderKey {
-        let raw_w = metric.render_width_for_zoom(zoom, 1.25);
+        Self::pdf_page_render_key_for_dpi(metric, zoom, 1.25)
+    }
+
+    fn pdf_page_render_key_for_dpi(
+        metric: PdfPageMetric,
+        zoom: f32,
+        dpi_scale: f32,
+    ) -> PdfRenderKey {
+        let raw_w = metric.render_width_for_zoom(zoom, dpi_scale);
         let aspect = f64::from(metric.height_pt) / f64::from(metric.width_pt.max(1.0));
         let max_w_for_h = (f64::from(PDF_INTERACTIVE_MAX_SIDE) / aspect.max(0.1))
             .floor()
             .max(16.0) as u32;
         let max_allowed = PDF_INTERACTIVE_MAX_SIDE.min(max_w_for_h);
         let floored_max = (max_allowed / WIDTH_BUCKET_STEP).max(1) * WIDTH_BUCKET_STEP;
-        let quantized = (raw_w.min(max_allowed).div_ceil(64) * 64)
+        let quantized = (raw_w.min(max_allowed).div_ceil(WIDTH_BUCKET_STEP) * WIDTH_BUCKET_STEP)
             .min(floored_max)
             .max(WIDTH_BUCKET_STEP);
         PdfRenderKey::page(metric.index, quantized)
@@ -466,7 +482,7 @@ impl KadrjApp {
         else {
             return;
         };
-        let key = Self::pdf_page_render_key(metric, zoom);
+        let key = Self::pdf_page_render_key_for_dpi(metric, zoom, self.pdf_render_scale());
         let already_current = self.pdf_rendered_widths.get(&idx) == Some(&key.width_bucket);
         if !already_current && let Some(cached) = self.pdf_cache.get_cached(key) {
             self.schedule_pdf_page_upload(key, &cached, tasks);
@@ -560,7 +576,7 @@ impl KadrjApp {
         (keys, keep_pages)
     }
 
-    pub(super) fn sync_pdf_visible_pages(&mut self, force_request: bool) -> Task<Message> {
+    pub(crate) fn sync_pdf_visible_pages(&mut self, force_request: bool) -> Task<Message> {
         if self.pdf_info.is_none() || self.pdf_layout.is_none() {
             return Task::none();
         }
@@ -577,11 +593,13 @@ impl KadrjApp {
             .retain(|idx, _| self.pdf_rendered.contains_key(idx));
         self.pdf_rendered_widths
             .retain(|idx, _| self.pdf_rendered.contains_key(idx));
+        self.pdf_tools.retain_pages(&keep_pages, cur);
 
         if force_request || keys != self.pdf_last_request {
             self.pdf_last_request.clone_from(&keys);
             self.pdf_cache.request_pages(self.pdf_generation, &keys);
         }
+        self.sync_pdf_visible_text_layers();
         Task::batch(tasks)
     }
 
@@ -598,6 +616,7 @@ impl KadrjApp {
         let (origin_x, origin_y) =
             pdf_layout_origin(layout, bounds, (self.pdf_scroll_x, self.pdf_scroll_y));
         let base_threshold = (PDF_INTERACTIVE_MAX_SIDE as f32) * 1.05;
+        let dpi_scale = self.pdf_render_scale();
 
         let mut regions = Vec::new();
         let mut active_region_pages = HashSet::new();
@@ -612,7 +631,7 @@ impl KadrjApp {
                 let page_y = origin_y + page.top;
                 let page_w = page.width.max(1.0);
                 let page_h = page.height.max(1.0);
-                let max_needed_side = page_w.max(page_h) * PDF_REGION_SUPERSAMPLE;
+                let max_needed_side = page_w.max(page_h) * dpi_scale;
                 if max_needed_side <= base_threshold {
                     continue;
                 }
@@ -629,12 +648,8 @@ impl KadrjApp {
                     ((rect_right - page_x) / page_w).clamp(0.0, 1.0),
                     ((rect_bottom - page_y) / page_h).clamp(0.0, 1.0),
                 ];
-                let raw_w = ((rect_right - rect_left) * PDF_REGION_SUPERSAMPLE)
-                    .round()
-                    .max(16.0);
-                let raw_h = ((rect_bottom - rect_top) * PDF_REGION_SUPERSAMPLE)
-                    .round()
-                    .max(16.0);
+                let raw_w = ((rect_right - rect_left) * dpi_scale).round().max(16.0);
+                let raw_h = ((rect_bottom - rect_top) * dpi_scale).round().max(16.0);
                 let cap = (MAX_REGION_DIM as f32 / raw_w)
                     .min(MAX_REGION_DIM as f32 / raw_h)
                     .min(1.0);
@@ -661,14 +676,15 @@ impl KadrjApp {
         }
     }
 
-    pub(super) fn schedule_pdf_region_debounce(&mut self) {
+    pub(crate) fn schedule_pdf_region_debounce(&mut self) {
+        let dpi_scale = self.pdf_render_scale();
         let needs_highres = self.pdf_layout.as_ref().is_some_and(|layout| {
             let threshold = (PDF_INTERACTIVE_MAX_SIDE as f32) * 1.05;
             layout
                 .rows
                 .iter()
                 .flat_map(|row| row.pages.iter())
-                .any(|p| p.width.max(p.height) * PDF_REGION_SUPERSAMPLE > threshold)
+                .any(|p| p.width.max(p.height) * dpi_scale > threshold)
         });
         if needs_highres {
             self.pdf_region_debounce =
@@ -767,8 +783,12 @@ impl KadrjApp {
             self.sync_win32_chrome();
         }
         if self.pdf_info.is_some() {
+            if !info.has_outline() && self.filmstrip_tab == FilmstripTab::Outline {
+                self.filmstrip_tab = FilmstripTab::Pages;
+            }
             self.pdf_info = Some(info);
             self.pdf_last_region_request.clear();
+            self.pdf_tools.reset_text_request();
             self.sync_pdf_fitter_for_mode();
             self.rebuild_pdf_layout_only();
             self.clamp_pdf_scroll();
@@ -895,6 +915,20 @@ impl KadrjApp {
                     if let Some(task) = self.handle_pdf_preview_page_ready(seq, page_index, &page) {
                         tasks.push(task);
                     }
+                }
+                PdfCacheEvent::TextReady {
+                    generation,
+                    page_index,
+                    layer,
+                } if generation == self.pdf_generation => {
+                    self.handle_pdf_text_ready(page_index, layer);
+                }
+                PdfCacheEvent::SearchFinished {
+                    generation,
+                    seq,
+                    matches,
+                } if generation == self.pdf_generation => {
+                    tasks.push(self.handle_pdf_search_finished(seq, matches));
                 }
                 PdfCacheEvent::PageFailed {
                     generation, error, ..

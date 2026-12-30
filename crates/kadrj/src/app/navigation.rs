@@ -137,7 +137,7 @@ impl KadrjApp {
                     ..prev
                 };
                 self.file_states.upsert(&path, state);
-                self.timers.file_states_save =
+                self.rt.timers.file_states_save =
                     Some(Instant::now() + Duration::from_millis(FILE_STATES_SAVE_DEBOUNCE_MS));
                 return;
             }
@@ -158,7 +158,7 @@ impl KadrjApp {
             last_opened_secs: 0,
         };
         self.file_states.upsert(&path, state);
-        self.timers.file_states_save =
+        self.rt.timers.file_states_save =
             Some(Instant::now() + Duration::from_millis(FILE_STATES_SAVE_DEBOUNCE_MS));
     }
 
@@ -235,7 +235,7 @@ impl KadrjApp {
     }
 
     pub(crate) fn sync_page_input(&mut self) {
-        let num = if self.sidebar_has_doc_tabs() && self.filmstrip_tab == FilmstripTab::Pages {
+        let num = if self.sidebar_has_doc_tabs() && self.filmstrip_tab != FilmstripTab::Files {
             self.current_page + 1
         } else {
             self.catalog.current_index().map_or(1, |idx| idx + 1)
@@ -307,7 +307,10 @@ impl KadrjApp {
     }
 
     pub(crate) fn ensure_filmstrip_item_visible(&mut self, force: bool) -> Task<Message> {
-        if !self.filmstrip_visible || !self.config.ui_layout.sidebar_auto_scroll {
+        if !self.filmstrip_visible
+            || !self.config.ui_layout.sidebar_auto_scroll
+            || self.filmstrip_tab == FilmstripTab::Outline
+        {
             return Task::none();
         }
         let is_pages = self.sidebar_has_doc_tabs() && self.filmstrip_tab == FilmstripTab::Pages;

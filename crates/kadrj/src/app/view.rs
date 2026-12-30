@@ -19,14 +19,24 @@ use crate::overlays::{
     view_active_popover, view_boundary_nav_confirm_dialog, view_edge_nav_buttons,
     view_floating_toolbar, view_pdf_password_dialog, view_unsaved_edits_dialog,
 };
+use crate::pdf_tools::view_pdf_search_bar;
 use crate::progress::view_progress_overlay;
 use crate::settings_view::{view_reset_all_confirm_dialog, view_settings_overlay};
 use crate::sidebars::{view_left_filmstrip, view_properties_panel};
 use crate::top_bar::{view_top_bar, view_window_resize_border};
-use crate::viewer_canvas::{CanvasContent, PDF_VIEWPORT_PADDING, PdfDrawData, ViewerCanvas};
+use crate::viewer_canvas::{
+    CanvasContent, PDF_VIEWPORT_PADDING, PdfDrawData, PdfOverlayCanvas, PdfOverlayData,
+    ViewerCanvas,
+};
 
 use super::types::StaleVisual;
 use super::{KadrjApp, Message};
+
+struct ResolvedCanvas<'a> {
+    content: CanvasContent<'a>,
+    backdrop: BackdropMode,
+    pdf_overlay: Option<PdfOverlayData<'a>>,
+}
 
 impl KadrjApp {
     fn view_osd_pill<'a>(ui: &UiTheme, osd_text: &str) -> Element<'a, Message> {
@@ -86,7 +96,64 @@ impl KadrjApp {
         }
     }
 
-    fn resolve_canvas_content(&self, fit: FitResult) -> (CanvasContent<'_>, BackdropMode) {
+    fn resolve_stale_canvas_content<'a>(&'a self, stale: &'a StaleVisual) -> ResolvedCanvas<'a> {
+        match stale {
+            StaleVisual::Image {
+                handle,
+                fit: stale_fit,
+                backdrop: stale_bg,
+                ..
+            } => ResolvedCanvas {
+                content: CanvasContent::Image {
+                    handle,
+                    overlay: None,
+                    fit: *stale_fit,
+                    nearest_filter: false,
+                },
+                backdrop: *stale_bg,
+                pdf_overlay: None,
+            },
+            StaleVisual::Pdf {
+                layout,
+                scroll,
+                current_page,
+                rendered_pages,
+                thumb_pages,
+                region_overlays,
+                ..
+            } => ResolvedCanvas {
+                content: CanvasContent::Pdf(PdfDrawData {
+                    layout,
+                    scroll_x: scroll.0,
+                    scroll_y: scroll.1,
+                    rendered_pages,
+                    thumb_pages,
+                    region_overlays,
+                    preview_page: None,
+                    text_layers: &self.pdf_tools.text_layers,
+                    text_select_enabled: false,
+                    text_select_strict_only: true,
+                }),
+                backdrop: BackdropMode::Auto,
+                pdf_overlay: Some(PdfOverlayData {
+                    layout,
+                    scroll_x: scroll.0,
+                    scroll_y: scroll.1,
+                    current_page: *current_page,
+                    highlight_current_page: self.config.viewer.pdf_highlight_current_page,
+                    current_page_color: self.config.viewer.pdf_current_page_color,
+                    selection_color: self.config.viewer.pdf_selection_color,
+                    reading_mode: self.config.viewer.pdf_reading_mode,
+                    selection: None,
+                    text_layers: &self.pdf_tools.text_layers,
+                    search_matches: &[],
+                    active_search_match: None,
+                }),
+            },
+        }
+    }
+
+    fn resolve_canvas_content(&self, fit: FitResult) -> ResolvedCanvas<'_> {
         let pdf_ready = self.pdf_layout.is_some()
             && (self.frame_state.stale_visual.is_none()
                 || self.pdf_rendered.contains_key(&self.current_page));
@@ -97,20 +164,35 @@ impl KadrjApp {
                 .as_ref()
                 .filter(|p| !p.compare_original)
                 .and_then(|p| p.preview_page_index.zip(p.preview_handle.as_ref()));
-            return (
-                CanvasContent::Pdf(PdfDrawData {
+            return ResolvedCanvas {
+                content: CanvasContent::Pdf(PdfDrawData {
+                    layout,
+                    scroll_x: self.pdf_scroll_x,
+                    scroll_y: self.pdf_scroll_y,
+                    rendered_pages: &self.pdf_rendered,
+                    thumb_pages: &self.pdf_thumbs,
+                    region_overlays: &self.pdf_regions,
+                    preview_page,
+                    text_layers: &self.pdf_tools.text_layers,
+                    text_select_enabled: self.is_pdf_text_select_interactive(),
+                    text_select_strict_only: self.is_pdf_text_select_strict_only(),
+                }),
+                backdrop: BackdropMode::Auto,
+                pdf_overlay: Some(PdfOverlayData {
                     layout,
                     scroll_x: self.pdf_scroll_x,
                     scroll_y: self.pdf_scroll_y,
                     current_page: self.current_page,
                     highlight_current_page: self.config.viewer.pdf_highlight_current_page,
-                    rendered_pages: &self.pdf_rendered,
-                    thumb_pages: &self.pdf_thumbs,
-                    region_overlays: &self.pdf_regions,
-                    preview_page,
+                    current_page_color: self.config.viewer.pdf_current_page_color,
+                    selection_color: self.config.viewer.pdf_selection_color,
+                    reading_mode: self.config.viewer.pdf_reading_mode,
+                    selection: self.pdf_tools.selection_range(),
+                    text_layers: &self.pdf_tools.text_layers,
+                    search_matches: &self.pdf_tools.search.matches,
+                    active_search_match: self.pdf_tools.search.current_match,
                 }),
-                BackdropMode::Auto,
-            );
+            };
         }
         let nearest_filter = self
             .fitter
@@ -122,26 +204,28 @@ impl KadrjApp {
         {
             if panel.is_tiff_pdf() {
                 if let Some(preview_handle) = &panel.tiff_preview_handle {
-                    return (
-                        CanvasContent::Image {
+                    return ResolvedCanvas {
+                        content: CanvasContent::Image {
                             handle: preview_handle,
                             overlay: None,
                             fit,
                             nearest_filter,
                         },
-                        self.config.viewer.backdrop,
-                    );
+                        backdrop: self.config.viewer.backdrop,
+                        pdf_overlay: None,
+                    };
                 }
             } else if let Some(preview_handle) = &panel.preview_handle {
-                return (
-                    CanvasContent::Image {
+                return ResolvedCanvas {
+                    content: CanvasContent::Image {
                         handle: preview_handle,
                         overlay: None,
                         fit: self.fit_for_compress_preview(fit, panel.preview_dims),
                         nearest_filter,
                     },
-                    self.config.viewer.backdrop,
-                );
+                    backdrop: self.config.viewer.backdrop,
+                    pdf_overlay: None,
+                };
             }
         }
         if let Some(handle) = &self.active_handle {
@@ -150,57 +234,25 @@ impl KadrjApp {
                 .overlay
                 .as_ref()
                 .map(|ov| (&ov.handle, ov.region_uv));
-            return (
-                CanvasContent::Image {
+            return ResolvedCanvas {
+                content: CanvasContent::Image {
                     handle,
                     overlay,
                     fit,
                     nearest_filter,
                 },
-                self.config.viewer.backdrop,
-            );
-        }
-        if let Some(stale) = &self.frame_state.stale_visual {
-            return match stale {
-                StaleVisual::Image {
-                    handle,
-                    fit: stale_fit,
-                    backdrop: stale_bg,
-                    ..
-                } => (
-                    CanvasContent::Image {
-                        handle,
-                        overlay: None,
-                        fit: *stale_fit,
-                        nearest_filter: false,
-                    },
-                    *stale_bg,
-                ),
-                StaleVisual::Pdf {
-                    layout,
-                    scroll,
-                    current_page,
-                    rendered_pages,
-                    thumb_pages,
-                    region_overlays,
-                    ..
-                } => (
-                    CanvasContent::Pdf(PdfDrawData {
-                        layout,
-                        scroll_x: scroll.0,
-                        scroll_y: scroll.1,
-                        current_page: *current_page,
-                        highlight_current_page: self.config.viewer.pdf_highlight_current_page,
-                        rendered_pages,
-                        thumb_pages,
-                        region_overlays,
-                        preview_page: None,
-                    }),
-                    BackdropMode::Auto,
-                ),
+                backdrop: self.config.viewer.backdrop,
+                pdf_overlay: None,
             };
         }
-        (CanvasContent::Empty, self.config.viewer.backdrop)
+        if let Some(stale) = &self.frame_state.stale_visual {
+            return self.resolve_stale_canvas_content(stale);
+        }
+        ResolvedCanvas {
+            content: CanvasContent::Empty,
+            backdrop: self.config.viewer.backdrop,
+            pdf_overlay: None,
+        }
     }
 
     fn is_compare_original_active(&self) -> bool {
@@ -215,11 +267,43 @@ impl KadrjApp {
                 .is_some_and(|p| p.compare_original)
     }
 
+    fn view_edit_overlay_layer<'a>(
+        ui: &UiTheme,
+        fit: FitResult,
+        overlay: EditOverlay,
+    ) -> Element<'a, Message> {
+        container(
+            Canvas::new(EditOverlayCanvas {
+                ui: *ui,
+                fit,
+                overlay,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .into()
+    }
+
+    fn view_pdf_overlay_layer<'a>(ui: &UiTheme, data: PdfOverlayData<'a>) -> Element<'a, Message> {
+        container(
+            Canvas::new(PdfOverlayCanvas { ui: *ui, data })
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .into()
+    }
+
     pub(crate) fn view_viewport(&self, ui: &UiTheme) -> Element<'_, Message> {
         let fit = self
             .fitter
             .compute(self.viewport_size, self.active_image_reserved_space());
-        let (content, backdrop) = self.resolve_canvas_content(fit);
+        let resolved = self.resolve_canvas_content(fit);
 
         let pdf_can_pan = self.pdf_layout.as_ref().is_some_and(|layout| {
             let pad2 = PDF_VIEWPORT_PADDING * 2.0;
@@ -247,7 +331,7 @@ impl KadrjApp {
         } else {
             interactive_overlay
         };
-        let edit_overlay_layer = match (&content, visual_overlay) {
+        let edit_overlay_layer = match (&resolved.content, visual_overlay) {
             (CanvasContent::Image { fit: img_fit, .. }, Some(overlay)) => Some((*img_fit, overlay)),
             _ => None,
         };
@@ -255,8 +339,8 @@ impl KadrjApp {
         let canvas_view: Element<'_, Message> = container(
             Canvas::new(ViewerCanvas {
                 ui: *ui,
-                backdrop,
-                content,
+                backdrop: resolved.backdrop,
+                content: resolved.content,
                 edit_overlay: interactive_overlay,
                 can_pan,
                 space_held: self.space_held,
@@ -276,21 +360,14 @@ impl KadrjApp {
 
         let mut layers = stack![canvas_view];
 
+        if let Some(pdf_overlay) = resolved.pdf_overlay
+            && pdf_overlay.has_visible_content()
+        {
+            layers = layers.push(Self::view_pdf_overlay_layer(ui, pdf_overlay));
+        }
+
         if let Some((img_fit, overlay)) = edit_overlay_layer {
-            let overlay_view: Element<'_, Message> = container(
-                Canvas::new(EditOverlayCanvas {
-                    ui: *ui,
-                    fit: img_fit,
-                    overlay,
-                })
-                .width(Length::Fill)
-                .height(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .clip(true)
-            .into();
-            layers = layers.push(overlay_view);
+            layers = layers.push(Self::view_edit_overlay_layer(ui, img_fit, overlay));
         }
 
         if self.active_handle.is_none()
@@ -310,6 +387,9 @@ impl KadrjApp {
             if let Some(floating) = view_floating_toolbar(self, ui) {
                 layers = layers.push(floating);
             }
+        }
+        if let Some(search_bar) = view_pdf_search_bar(self, ui) {
+            layers = layers.push(search_bar);
         }
 
         if let Some((osd_text, _)) = &self.feedback.osd_message {

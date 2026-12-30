@@ -2,6 +2,7 @@
 //! session rotation/flip transforms, cursor-anchored zoom, mouse panning, and chord tracking.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::widget::canvas::{
@@ -9,8 +10,9 @@ use iced::widget::canvas::{
 };
 use iced::widget::image::{FilterMethod, Handle as ImageHandle};
 use iced::{Color, Event, Point, Rectangle, Renderer, Size, Theme, mouse};
-use kadrj_pdf::PdfDocumentLayout;
-use kadrj_platform::BackdropMode;
+use kadrj_pdf::{PdfDocumentLayout, PdfPageTextLayer, PdfSearchMatch};
+use kadrj_platform::viewer_config::PdfHighlightColor;
+use kadrj_platform::{BackdropMode, PdfReadingMode};
 use kadrj_ui::UiTheme;
 use kadrj_viewer::{CropHandle, FitResult, MouseButton, MouseInput};
 
@@ -67,6 +69,16 @@ pub enum CanvasEvent {
         start: Point,
         end: Point,
     },
+    PdfTextSelectStart {
+        page_index: usize,
+        char_index: usize,
+        clicks: u8,
+    },
+    PdfTextSelectUpdate {
+        page_index: usize,
+        char_index: usize,
+    },
+    PdfTextSelectEnd,
 }
 
 #[derive(Debug, Default)]
@@ -77,24 +89,57 @@ pub struct CanvasInteraction {
     left_dragged: bool,
     right_pressed: bool,
     right_used_as_chord: bool,
-    last_click: Option<(MouseButton, Instant, Point)>,
+    last_click: Option<(MouseButton, Instant, Point, u8)>,
     last_bounds: Option<Size>,
     last_pointer_activity: Option<Instant>,
     last_edge_hover: EdgeHoverZone,
     crop_drag_start: Option<Point>,
     horizon_line_start: Option<Point>,
+    pdf_text_drag_page: Option<usize>,
+    pdf_text_drag_origin: Option<Point>,
 }
 
 pub struct PdfDrawData<'a> {
     pub layout: &'a PdfDocumentLayout,
     pub scroll_x: f32,
     pub scroll_y: f32,
-    pub current_page: usize,
-    pub highlight_current_page: bool,
     pub rendered_pages: &'a HashMap<usize, ImageHandle>,
     pub thumb_pages: &'a HashMap<usize, ImageHandle>,
     pub region_overlays: &'a HashMap<usize, (ImageHandle, [f32; 4])>,
     pub preview_page: Option<(usize, &'a ImageHandle)>,
+    pub text_layers: &'a HashMap<usize, Arc<PdfPageTextLayer>>,
+    pub text_select_enabled: bool,
+    pub text_select_strict_only: bool,
+}
+
+pub struct PdfOverlayData<'a> {
+    pub layout: &'a PdfDocumentLayout,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub current_page: usize,
+    pub highlight_current_page: bool,
+    pub current_page_color: PdfHighlightColor,
+    pub selection_color: PdfHighlightColor,
+    pub reading_mode: PdfReadingMode,
+    pub selection: Option<(usize, usize, usize)>,
+    pub text_layers: &'a HashMap<usize, Arc<PdfPageTextLayer>>,
+    pub search_matches: &'a [PdfSearchMatch],
+    pub active_search_match: Option<usize>,
+}
+
+impl PdfOverlayData<'_> {
+    #[must_use]
+    pub fn has_visible_content(&self) -> bool {
+        let total_pages: usize = self.layout.rows.iter().map(|r| r.pages.len()).sum();
+        (self.highlight_current_page && total_pages > 1)
+            || self.selection.is_some()
+            || !self.search_matches.is_empty()
+    }
+}
+
+pub struct PdfOverlayCanvas<'a> {
+    pub ui: UiTheme,
+    pub data: PdfOverlayData<'a>,
 }
 
 pub enum CanvasContent<'a> {
@@ -255,13 +300,207 @@ pub fn pdf_layout_origin(
     (origin_x, origin_y)
 }
 
+fn pdf_selection_fill(ui: &UiTheme, mode: PdfReadingMode, preset: PdfHighlightColor) -> Color {
+    let alpha = if mode == PdfReadingMode::Night {
+        0.38
+    } else {
+        0.30
+    };
+    match preset {
+        PdfHighlightColor::Auto => match mode {
+            PdfReadingMode::Paper => ui.palette.accent.to_iced_alpha(0.32),
+            PdfReadingMode::Sepia => Color::from_rgba(0.18, 0.45, 0.72, 0.30),
+            PdfReadingMode::Night => ui.palette.accent.to_iced_alpha(0.38),
+        },
+        PdfHighlightColor::Subtle => {
+            let subtle_alpha = if mode == PdfReadingMode::Night {
+                0.30
+            } else {
+                0.22
+            };
+            Color::from_rgba(0.52, 0.56, 0.62, subtle_alpha)
+        }
+        PdfHighlightColor::Sky => Color::from_rgba(0.38, 0.64, 0.90, alpha),
+        PdfHighlightColor::Mint => Color::from_rgba(0.36, 0.72, 0.58, alpha),
+        PdfHighlightColor::Sand => Color::from_rgba(0.84, 0.70, 0.36, alpha),
+        PdfHighlightColor::Peach => Color::from_rgba(0.88, 0.54, 0.44, alpha),
+        PdfHighlightColor::Lavender => Color::from_rgba(0.64, 0.54, 0.86, alpha),
+    }
+}
+
+fn pdf_current_page_outline_color(ui: &UiTheme, preset: PdfHighlightColor) -> Color {
+    match preset {
+        PdfHighlightColor::Auto => ui.palette.accent.to_iced(),
+        PdfHighlightColor::Subtle => ui.palette.border_strong.to_iced_alpha(0.55),
+        PdfHighlightColor::Sky => Color::from_rgba(0.45, 0.68, 0.92, 0.85),
+        PdfHighlightColor::Mint => Color::from_rgba(0.42, 0.76, 0.62, 0.85),
+        PdfHighlightColor::Sand => Color::from_rgba(0.84, 0.72, 0.42, 0.85),
+        PdfHighlightColor::Peach => Color::from_rgba(0.90, 0.58, 0.48, 0.85),
+        PdfHighlightColor::Lavender => Color::from_rgba(0.68, 0.58, 0.88, 0.85),
+    }
+}
+
+fn pdf_search_colors(mode: PdfReadingMode) -> (Color, Color, Color) {
+    match mode {
+        PdfReadingMode::Paper => (
+            Color::from_rgba(0.95, 0.78, 0.15, 0.34),
+            Color::from_rgba(0.95, 0.48, 0.10, 0.54),
+            Color::from_rgba(0.84, 0.34, 0.04, 0.90),
+        ),
+        PdfReadingMode::Sepia => (
+            Color::from_rgba(0.88, 0.66, 0.12, 0.34),
+            Color::from_rgba(0.86, 0.38, 0.08, 0.52),
+            Color::from_rgba(0.72, 0.28, 0.04, 0.90),
+        ),
+        PdfReadingMode::Night => (
+            Color::from_rgba(0.95, 0.78, 0.22, 0.30),
+            Color::from_rgba(0.98, 0.55, 0.15, 0.56),
+            Color::from_rgba(1.0, 0.68, 0.28, 0.92),
+        ),
+    }
+}
+
+fn pdf_page_uv_at(pdf: &PdfDrawData<'_>, bounds: Size, local: Point) -> Option<(usize, f32, f32)> {
+    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
+    for row in &pdf.layout.rows {
+        let row_y = origin_y + row.top;
+        if row_y + row.height < -40.0 || row_y > bounds.height + 40.0 {
+            continue;
+        }
+        for page in &row.pages {
+            let px = (origin_x + page.left).round();
+            let py = (origin_y + page.top).round();
+            let pw = page.width.round().max(1.0);
+            let ph = page.height.round().max(1.0);
+            if local.x >= px && local.x <= px + pw && local.y >= py && local.y <= py + ph {
+                let norm_x = ((local.x - px) / pw).clamp(0.0, 1.0);
+                let norm_y = ((local.y - py) / ph).clamp(0.0, 1.0);
+                return Some((page.page_index, norm_x, norm_y));
+            }
+        }
+    }
+    None
+}
+
+fn pdf_page_uv_for(
+    pdf: &PdfDrawData<'_>,
+    bounds: Size,
+    page_index: usize,
+    local: Point,
+) -> Option<(f32, f32)> {
+    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
+    for row in &pdf.layout.rows {
+        for page in &row.pages {
+            if page.page_index == page_index {
+                let px = (origin_x + page.left).round();
+                let py = (origin_y + page.top).round();
+                let pw = page.width.round().max(1.0);
+                let ph = page.height.round().max(1.0);
+                let norm_x = ((local.x - px) / pw).clamp(0.0, 1.0);
+                let norm_y = ((local.y - py) / ph).clamp(0.0, 1.0);
+                return Some((norm_x, norm_y));
+            }
+        }
+    }
+    None
+}
+
+fn pdf_hit_text_char(
+    pdf: &PdfDrawData<'_>,
+    bounds: Size,
+    local: Point,
+    strict_only: bool,
+) -> Option<(usize, usize)> {
+    if !pdf.text_select_enabled {
+        return None;
+    }
+    let (page_index, norm_x, norm_y) = pdf_page_uv_at(pdf, bounds, local)?;
+    let layer = pdf.text_layers.get(&page_index)?;
+    if !layer.has_text() {
+        return None;
+    }
+    let char_idx = if strict_only {
+        layer.hit_test_strict(norm_x, norm_y)?
+    } else {
+        layer
+            .hit_test_strict(norm_x, norm_y)
+            .or_else(|| layer.hit_test_nearest(norm_x, norm_y))?
+    };
+    Some((page_index, char_idx))
+}
+
+fn draw_pdf_search_highlights(
+    frame: &mut Frame,
+    pdf: &PdfOverlayData<'_>,
+    page_index: usize,
+    page_rect: Rectangle,
+) {
+    if pdf.search_matches.is_empty() {
+        return;
+    }
+    let (match_fill, active_fill, active_border) = pdf_search_colors(pdf.reading_mode);
+    for (idx, hit) in pdf.search_matches.iter().enumerate() {
+        if hit.page_index != page_index {
+            continue;
+        }
+        let is_active = pdf.active_search_match == Some(idx);
+        let fill = if is_active { active_fill } else { match_fill };
+        for item in &hit.rects {
+            let rect_left = page_rect.x + item.left * page_rect.width;
+            let rect_top = page_rect.y + item.top * page_rect.height;
+            let rect_w = (item.width() * page_rect.width).max(1.0);
+            let rect_h = (item.height() * page_rect.height).max(1.0);
+            let pos = Point::new(rect_left, rect_top);
+            let size = Size::new(rect_w, rect_h);
+            frame.fill_rectangle(pos, size, fill);
+            if is_active {
+                let outline = CanvasPath::rectangle(pos, size);
+                frame.stroke(
+                    &outline,
+                    canvas::Stroke::default()
+                        .with_color(active_border)
+                        .with_width(1.25),
+                );
+            }
+        }
+    }
+}
+
+fn draw_pdf_text_selection(
+    frame: &mut Frame,
+    ui: &UiTheme,
+    pdf: &PdfOverlayData<'_>,
+    page_index: usize,
+    page_rect: Rectangle,
+) {
+    let Some((sel_page, start_idx, end_idx)) = pdf.selection else {
+        return;
+    };
+    if sel_page != page_index {
+        return;
+    }
+    let Some(layer) = pdf.text_layers.get(&page_index) else {
+        return;
+    };
+    let fill = pdf_selection_fill(ui, pdf.reading_mode, pdf.selection_color);
+    for item in layer.rects_for_range(start_idx, end_idx) {
+        let rect_left = page_rect.x + item.left * page_rect.width;
+        let rect_top = page_rect.y + item.top * page_rect.height;
+        let rect_w = (item.width() * page_rect.width).max(1.0);
+        let rect_h = (item.height() * page_rect.height).max(1.0);
+        frame.fill_rectangle(
+            Point::new(rect_left, rect_top),
+            Size::new(rect_w, rect_h),
+            fill,
+        );
+    }
+}
+
 fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDrawData<'_>) {
     let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
 
     let shadow_color = Color::from_rgba(0.0, 0.0, 0.0, 0.28);
-    let accent = ui.palette.accent.to_iced();
     let placeholder_bg = ui.palette.surface_sunken.to_iced();
-    let total_layout_pages: usize = pdf.layout.rows.iter().map(|r| r.pages.len()).sum();
 
     for row in &pdf.layout.rows {
         let row_y = origin_y + row.top;
@@ -306,6 +545,29 @@ fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDraw
                 let ov_rect = Rectangle::new(Point::new(ov_x, ov_y), Size::new(ov_w, ov_h));
                 frame.draw_image(ov_rect, CanvasImage::new(ov_handle.clone()));
             }
+        }
+    }
+}
+
+fn draw_pdf_overlay(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfOverlayData<'_>) {
+    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
+    let page_outline = pdf_current_page_outline_color(ui, pdf.current_page_color);
+    let total_layout_pages: usize = pdf.layout.rows.iter().map(|r| r.pages.len()).sum();
+
+    for row in &pdf.layout.rows {
+        let row_y = origin_y + row.top;
+        if row_y + row.height < -40.0 || row_y > bounds.height + 40.0 {
+            continue;
+        }
+        for page in &row.pages {
+            let px = (origin_x + page.left).round();
+            let py = (origin_y + page.top).round();
+            let pw = page.width.round().max(1.0);
+            let ph = page.height.round().max(1.0);
+            let rect = Rectangle::new(Point::new(px, py), Size::new(pw, ph));
+
+            draw_pdf_search_highlights(frame, pdf, page.page_index, rect);
+            draw_pdf_text_selection(frame, ui, pdf, page.page_index, rect);
 
             if pdf.highlight_current_page
                 && page.page_index == pdf.current_page
@@ -317,14 +579,93 @@ fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDraw
                 );
                 frame.stroke(
                     &outline,
-                    canvas::Stroke::default().with_color(accent).with_width(2.0),
+                    canvas::Stroke::default()
+                        .with_color(page_outline)
+                        .with_width(2.0),
                 );
             }
         }
     }
 }
 
+impl<Message> canvas::Program<Message> for PdfOverlayCanvas<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        draw_pdf_overlay(&mut frame, bounds.size(), &self.ui, &self.data);
+        vec![frame.into_geometry()]
+    }
+}
+
 impl<Message: Clone> ViewerCanvas<'_, Message> {
+    fn try_start_pdf_text_select(
+        &self,
+        state: &mut CanvasInteraction,
+        bounds_size: Size,
+        local: Point,
+        clicks: u8,
+    ) -> Option<Action<Message>> {
+        if self.space_held {
+            return None;
+        }
+        let CanvasContent::Pdf(pdf) = &self.content else {
+            return None;
+        };
+        let (page_index, char_index) =
+            pdf_hit_text_char(pdf, bounds_size, local, pdf.text_select_strict_only)?;
+        if clicks == 1 {
+            state.pdf_text_drag_page = Some(page_index);
+            state.pdf_text_drag_origin = Some(local);
+        } else {
+            state.pdf_text_drag_page = None;
+            state.pdf_text_drag_origin = None;
+        }
+        Some(
+            Action::publish((self.on_event)(CanvasEvent::PdfTextSelectStart {
+                page_index,
+                char_index,
+                clicks,
+            }))
+            .and_capture(),
+        )
+    }
+
+    fn handle_pdf_text_drag_move(
+        &self,
+        state: &mut CanvasInteraction,
+        bounds_size: Size,
+        page_index: usize,
+        local: Point,
+    ) -> Action<Message> {
+        state.last_cursor = Some(local);
+        if let Some(origin) = state.pdf_text_drag_origin {
+            if (local.x - origin.x).abs() <= 2.0 && (local.y - origin.y).abs() <= 2.0 {
+                return Action::capture();
+            }
+            state.pdf_text_drag_origin = None;
+        }
+        if let CanvasContent::Pdf(pdf) = &self.content
+            && let Some(layer) = pdf.text_layers.get(&page_index)
+            && let Some((norm_x, norm_y)) = pdf_page_uv_for(pdf, bounds_size, page_index, local)
+            && let Some(char_index) = layer.hit_test_nearest(norm_x, norm_y)
+        {
+            return Action::publish((self.on_event)(CanvasEvent::PdfTextSelectUpdate {
+                page_index,
+                char_index,
+            }))
+            .and_capture();
+        }
+        Action::capture()
+    }
+
     fn handle_button_press(
         &self,
         state: &mut CanvasInteraction,
@@ -365,14 +706,23 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         }
         if button == MouseButton::Left {
             let now = Instant::now();
-            let is_double = state.last_click.is_some_and(|(prev_btn, at, prev_pt)| {
-                prev_btn == MouseButton::Left
-                    && now.duration_since(at) <= Duration::from_millis(DOUBLE_CLICK_MS)
-                    && (prev_pt.x - local.x).abs() <= 6.0
-                    && (prev_pt.y - local.y).abs() <= 6.0
-            });
-            state.last_click = Some((MouseButton::Left, now, local));
-            if is_double {
+            let click_count = match state.last_click {
+                Some((MouseButton::Left, at, prev_pt, prev_clicks))
+                    if now.duration_since(at) <= Duration::from_millis(DOUBLE_CLICK_MS)
+                        && (prev_pt.x - local.x).abs() <= 6.0
+                        && (prev_pt.y - local.y).abs() <= 6.0 =>
+                {
+                    (prev_clicks % 3) + 1
+                }
+                _ => 1,
+            };
+            state.last_click = Some((MouseButton::Left, now, local, click_count));
+            if let Some(action) =
+                self.try_start_pdf_text_select(state, bounds_size, local, click_count)
+            {
+                return action;
+            }
+            if click_count == 2 {
                 state.dragging_button = None;
                 state.left_press_origin = None;
                 state.left_dragged = false;
@@ -412,13 +762,23 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         {
             state.horizon_line_start = None;
         }
+        if state.pdf_text_drag_page.is_some()
+            && !matches!(&self.content, CanvasContent::Pdf(pdf) if pdf.text_select_enabled)
+        {
+            state.pdf_text_drag_page = None;
+            state.pdf_text_drag_origin = None;
+        }
         if state.crop_drag_start.is_none()
             && state.horizon_line_start.is_none()
+            && state.pdf_text_drag_page.is_none()
             && state.dragging_button.is_none()
         {
             return None;
         }
         let local = local_cursor_from_window(cursor, bounds)?;
+        if let Some(page_index) = state.pdf_text_drag_page {
+            return Some(self.handle_pdf_text_drag_move(state, bounds.size(), page_index, local));
+        }
         if let Some(start) = state.crop_drag_start {
             state.last_cursor = Some(local);
             if let CanvasContent::Image { fit, .. } = self.content
@@ -554,6 +914,12 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             }
             return None;
         }
+        if button == MouseButton::Left && state.pdf_text_drag_page.take().is_some() {
+            state.pdf_text_drag_origin = None;
+            return Some(
+                Action::publish((self.on_event)(CanvasEvent::PdfTextSelectEnd)).and_capture(),
+            );
+        }
         if state.dragging_button == Some(button) {
             state.dragging_button = None;
             let was_dragged = state.left_dragged;
@@ -620,6 +986,8 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             state.right_used_as_chord = false;
             state.crop_drag_start = None;
             state.horizon_line_start = None;
+            state.pdf_text_drag_page = None;
+            state.pdf_text_drag_origin = None;
             return None;
         }
 
@@ -717,7 +1085,9 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
         if !cursor.is_over(bounds) {
             return mouse::Interaction::default();
         }
-        if state.dragging_button.is_some() || state.crop_drag_start.is_some() {
+        if state.pdf_text_drag_page.is_some() {
+            mouse::Interaction::Text
+        } else if state.dragging_button.is_some() || state.crop_drag_start.is_some() {
             mouse::Interaction::Grabbing
         } else if !self.space_held
             && let Some(overlay) = self.edit_overlay
@@ -735,6 +1105,12 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
                 }
                 EditOverlay::Horizon { .. } => mouse::Interaction::Crosshair,
             }
+        } else if !self.space_held
+            && let CanvasContent::Pdf(pdf) = &self.content
+            && let Some(local) = cursor.position_in(bounds)
+            && pdf_hit_text_char(pdf, bounds.size(), local, pdf.text_select_strict_only).is_some()
+        {
+            mouse::Interaction::Text
         } else if self.can_pan || self.space_held {
             mouse::Interaction::Grab
         } else {

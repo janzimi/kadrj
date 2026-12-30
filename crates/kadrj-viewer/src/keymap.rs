@@ -97,6 +97,7 @@ pub enum ActionId {
     OpenCompressResize,
     Print,
     ToggleBatchMode,
+    PdfSearch,
     DeleteToTrash,
     OpenSettings,
     EscapeOrExit,
@@ -142,6 +143,7 @@ const ACTION_NAMES: &[(ActionId, &str)] = &[
     (ActionId::OpenCompressResize, "open_compress_resize"),
     (ActionId::Print, "print"),
     (ActionId::ToggleBatchMode, "toggle_batch_mode"),
+    (ActionId::PdfSearch, "pdf_search"),
     (ActionId::DeleteToTrash, "delete_to_trash"),
     (ActionId::OpenSettings, "open_settings"),
     (ActionId::EscapeOrExit, "escape_or_exit"),
@@ -619,6 +621,10 @@ fn edit_ordinary_entries() -> Vec<(ActionId, Vec<Binding>)> {
             ActionId::ToggleBatchMode,
             vec![Binding::key(PhysicalKey::KeyG)],
         ),
+        (
+            ActionId::PdfSearch,
+            vec![Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyF)],
+        ),
     ]
 }
 
@@ -853,6 +859,18 @@ fn build_contextual_defaults(
         Modifiers::CTRL,
         viewer_cfg.ctrl_wheel_pdf,
     );
+    assign_wheel_action(
+        &mut ctx,
+        InputMode::PdfTextSelect,
+        Modifiers::NONE,
+        viewer_cfg.wheel_pdf,
+    );
+    assign_wheel_action(
+        &mut ctx,
+        InputMode::PdfTextSelect,
+        Modifiers::CTRL,
+        viewer_cfg.ctrl_wheel_pdf,
+    );
 
     ctx.insert(
         (InputMode::Fullscreen, ActionId::ToggleSlideshow),
@@ -1018,6 +1036,36 @@ impl Keymap {
         )
     }
 
+    const fn is_pdf_text_safe_action(action: ActionId) -> bool {
+        matches!(
+            action,
+            ActionId::NextItem
+                | ActionId::PrevItem
+                | ActionId::NextFile
+                | ActionId::PrevFile
+                | ActionId::FirstItem
+                | ActionId::LastItem
+                | ActionId::ZoomIn
+                | ActionId::ZoomOut
+                | ActionId::ZoomResetFit
+                | ActionId::ZoomActual100
+                | ActionId::ZoomFitWidth
+                | ActionId::ScrollUp
+                | ActionId::ScrollDown
+                | ActionId::ScrollLeft
+                | ActionId::ScrollRight
+                | ActionId::ContextMenu
+                | ActionId::ToggleFilmstrip
+                | ActionId::ToggleProperties
+                | ActionId::ToggleFullscreen
+                | ActionId::ToggleAlwaysOnTop
+                | ActionId::CopyImage
+                | ActionId::PdfSearch
+                | ActionId::OpenSettings
+                | ActionId::Undo
+        )
+    }
+
     #[must_use]
     pub fn resolve(&self, mode: InputMode, binding: Binding) -> Option<ActionId> {
         if let Some((&(_, action), _)) = self
@@ -1038,6 +1086,23 @@ impl Keymap {
             {
                 return self.ordinary.iter().find_map(|(&action, list)| {
                     (Self::is_edit_safe_action(action) && list.contains(&binding)).then_some(action)
+                });
+            }
+            if mode == InputMode::PdfTextSelect
+                && matches!(
+                    binding.trigger,
+                    InputTrigger::Key(_)
+                        | InputTrigger::Mouse(MouseInput::Click(
+                            MouseButton::Middle
+                                | MouseButton::Right
+                                | MouseButton::Back
+                                | MouseButton::Forward
+                        ))
+                )
+            {
+                return self.ordinary.iter().find_map(|(&action, list)| {
+                    (Self::is_pdf_text_safe_action(action) && list.contains(&binding))
+                        .then_some(action)
                 });
             }
             return None;
@@ -1310,6 +1375,53 @@ mod tests {
                 keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyG)),
                 Some(ActionId::ToggleBatchMode)
             );
+            assert_eq!(
+                keymap.resolve(
+                    InputMode::Pdf,
+                    Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyF)
+                ),
+                Some(ActionId::PdfSearch)
+            );
         }
+    }
+
+    #[test]
+    fn pdf_text_select_allows_copy_search_context_and_blocks_left_drag() {
+        let keymap = Keymap::from_preset(KeymapPreset::Kadrj, &ViewerConfig::default());
+        assert_eq!(
+            keymap.resolve(
+                InputMode::PdfTextSelect,
+                Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyC)
+            ),
+            Some(ActionId::CopyImage)
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::PdfTextSelect,
+                Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyF)
+            ),
+            Some(ActionId::PdfSearch)
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::PdfTextSelect,
+                Binding::mouse(MouseInput::Click(MouseButton::Right))
+            ),
+            Some(ActionId::ContextMenu)
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::PdfTextSelect,
+                Binding::mouse(MouseInput::Drag(MouseButton::Left))
+            ),
+            None
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::PdfTextSelect,
+                Binding::mouse(MouseInput::SpaceLeftDrag)
+            ),
+            Some(ActionId::PanDrag)
+        );
     }
 }

@@ -173,16 +173,21 @@ pub(crate) fn qat_label(qat: QatActionId) -> String {
 fn float_icon_btn<'a>(
     ui: &UiTheme,
     icon_name: IconName,
+    active: bool,
     danger: bool,
     on_press: Option<Message>,
 ) -> Element<'a, Message> {
+    let accent_fg = ui.palette.accent_fg.to_iced();
+    let accent_soft = ui.palette.accent.to_iced_alpha(0.20);
     let hover_bg = ui.palette.surface_hover.to_iced();
     let danger_soft = ui.palette.danger.to_iced_alpha(0.14);
     let danger_col = ui.palette.danger.to_iced();
-    let fg = if on_press.is_some() {
-        ui.palette.overlay_text.to_iced()
-    } else {
+    let fg = if on_press.is_none() {
         ui.palette.overlay_text_muted.to_iced()
+    } else if active {
+        accent_fg
+    } else {
+        ui.palette.overlay_text.to_iced()
     };
     let side = ui.tokens.scaled(26.0);
     let radius = ui.tokens.radius.sm;
@@ -199,7 +204,9 @@ fn float_icon_btn<'a>(
     .style(move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
-            background: Some(Background::Color(if hovered && danger {
+            background: Some(Background::Color(if active {
+                accent_soft
+            } else if hovered && danger {
                 danger_soft
             } else if hovered {
                 hover_bg
@@ -368,6 +375,26 @@ pub(crate) fn floating_toolbar_origin(app: &KadrjApp, ui: &UiTheme) -> ((f32, f3
     (floating_rel_to_px(rel, vp, bar_size), rel)
 }
 
+fn compute_floating_top_avoiding_search(
+    viewport: (f32, f32),
+    bar_origin: (f32, f32),
+    bar_size: (f32, f32),
+    search_size: (f32, f32),
+) -> Option<f32> {
+    let search_left = (viewport.0 - FLOATING_EDGE_MARGIN - search_size.0).max(0.0);
+    let search_bottom = FLOATING_EDGE_MARGIN + search_size.1;
+    let horiz_overlap = bar_origin.0 + bar_size.0 > search_left - 4.0 && bar_origin.0 < viewport.0;
+    let vert_overlap =
+        bar_origin.1 < search_bottom + 6.0 && bar_origin.1 + bar_size.1 > FLOATING_EDGE_MARGIN;
+    if horiz_overlap && vert_overlap {
+        let shifted = search_bottom + 8.0;
+        if shifted + bar_size.1 <= viewport.1 - 8.0 {
+            return Some(shifted);
+        }
+    }
+    None
+}
+
 fn place_floating_toolbar<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
@@ -395,7 +422,18 @@ fn place_floating_toolbar<'a>(
         (Horizontal::Left, FLOATING_EDGE_MARGIN + rx * movable_w, 0.0)
     };
 
-    let (align_y, top, bottom) = if (ry - 0.5).abs() <= FLOATING_CENTER_EPS {
+    let search_shift_top =
+        if app.is_pdf_active() && app.pdf_tools.search.open && app.floating_drag.is_none() {
+            let bar_origin = floating_rel_to_px((rx, ry), vp, bar_size);
+            let search_size = (ui.tokens.scaled(360.0), ui.tokens.scaled(40.0));
+            compute_floating_top_avoiding_search(vp, bar_origin, bar_size, search_size)
+        } else {
+            None
+        };
+
+    let (align_y, top, bottom) = if let Some(shifted_top) = search_shift_top {
+        (Vertical::Top, shifted_top, 0.0)
+    } else if (ry - 0.5).abs() <= FLOATING_CENTER_EPS {
         (Vertical::Center, 0.0, 0.0)
     } else if ry > 0.5 {
         (
@@ -508,9 +546,12 @@ fn build_floating_toolbar_box<'a>(
     let media = active_media_class(app);
     for &tool in tools {
         let enabled = is_tool_supported_for_media(tool, media);
+        let active = (tool == ToolActionId::PdfTextOcr && app.pdf_tools.text_tool_active)
+            || (tool == ToolActionId::PdfSearch && app.pdf_tools.search.open);
         let btn = float_icon_btn(
             ui,
             tool_icon(tool),
+            active,
             tool == ToolActionId::DeleteToTrash,
             enabled.then_some(Message::RunToolAction(tool)),
         );
@@ -531,6 +572,7 @@ fn build_floating_toolbar_box<'a>(
                 ui,
                 IconName::LayoutOrientation,
                 false,
+                false,
                 Some(Message::ToggleFloatingOrientation),
             );
             items.push(maybe_float_tip(
@@ -545,6 +587,7 @@ fn build_floating_toolbar_box<'a>(
             let btn = float_icon_btn(
                 ui,
                 IconName::Settings,
+                false,
                 false,
                 Some(Message::OpenSettingsTab(SettingsTab::Actions)),
             );
@@ -1009,8 +1052,8 @@ mod tests {
     use kadrj_viewer::ToolActionId;
 
     use super::{
-        ActiveMediaClass, FLOATING_EDGE_MARGIN, floating_rel_to_px, is_tool_supported_for_media,
-        px_to_floating_rel,
+        ActiveMediaClass, FLOATING_EDGE_MARGIN, compute_floating_top_avoiding_search,
+        floating_rel_to_px, is_tool_supported_for_media, px_to_floating_rel,
     };
 
     #[test]
@@ -1029,6 +1072,41 @@ mod tests {
         let top_right_max = floating_rel_to_px((1.0, 0.0), (1920.0, 1080.0), bar);
         assert!((top_right_max.0 - (1920.0 - 200.0 - FLOATING_EDGE_MARGIN)).abs() < 1e-4);
         assert!((top_right_max.1 - FLOATING_EDGE_MARGIN).abs() < 1e-4);
+    }
+
+    #[test]
+    fn floating_toolbar_shifts_below_open_pdf_search_bar() {
+        let shifted = compute_floating_top_avoiding_search(
+            (1280.0, 720.0),
+            (1048.0, 12.0),
+            (220.0, 36.0),
+            (360.0, 40.0),
+        );
+        assert_eq!(shifted, Some(60.0));
+
+        let top_left = compute_floating_top_avoiding_search(
+            (1280.0, 720.0),
+            (12.0, 12.0),
+            (220.0, 36.0),
+            (360.0, 40.0),
+        );
+        assert_eq!(top_left, None);
+
+        let vertical_mid = compute_floating_top_avoiding_search(
+            (1280.0, 720.0),
+            (1232.0, 250.0),
+            (36.0, 220.0),
+            (360.0, 40.0),
+        );
+        assert_eq!(vertical_mid, None);
+
+        let tiny_viewport = compute_floating_top_avoiding_search(
+            (800.0, 90.0),
+            (568.0, 12.0),
+            (220.0, 36.0),
+            (360.0, 40.0),
+        );
+        assert_eq!(tiny_viewport, None);
     }
 
     #[test]

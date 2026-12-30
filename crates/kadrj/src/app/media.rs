@@ -127,13 +127,13 @@ impl KadrjApp {
             descending: self.config.viewer.fallback_sort_descending,
         };
         if self.config.viewer.follow_file_manager_sort {
-            self.bg_channels.fm_sort_rx = Some(query_folder_sort_async(dir.clone()));
+            self.rt.channels.fm_sort_rx = Some(query_folder_sort_async(dir.clone()));
         } else {
-            self.bg_channels.fm_sort_rx = None;
+            self.rt.channels.fm_sort_rx = None;
         }
 
         let (tx, rx) = mpsc::channel();
-        self.bg_channels.catalog_rx = Some(rx);
+        self.rt.channels.catalog_rx = Some(rx);
         let _ = thread::Builder::new()
             .name("kadrj-folder-scan".to_string())
             .spawn(move || {
@@ -602,10 +602,10 @@ impl KadrjApp {
     }
 
     pub(super) fn poll_catalog_and_watcher(&mut self, tasks: &mut Vec<Task<Message>>) {
-        if let Some(rx) = &self.bg_channels.catalog_rx
+        if let Some(rx) = &self.rt.channels.catalog_rx
             && let Ok(scan) = rx.try_recv()
         {
-            self.bg_channels.catalog_rx = None;
+            self.rt.channels.catalog_rx = None;
             let same_folder =
                 self.catalog.dir().is_some() && self.catalog.dir() == scan.catalog.dir();
             self.catalog = scan.catalog;
@@ -626,10 +626,10 @@ impl KadrjApp {
             }
         }
 
-        if let Some(rx) = &self.bg_channels.fm_sort_rx
+        if let Some(rx) = &self.rt.channels.fm_sort_rx
             && let Ok(sort_opt) = rx.try_recv()
         {
-            self.bg_channels.fm_sort_rx = None;
+            self.rt.channels.fm_sort_rx = None;
             if let Some(fm_sort) = sort_opt {
                 self.catalog.apply_sort(fm_sort.into());
                 self.refocus_preloader();

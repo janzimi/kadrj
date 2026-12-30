@@ -19,9 +19,11 @@ use crate::document::{
 use crate::runtime::{
     PdfError, load_pdfium, map_open_error, panic_payload_message, read_pdf_bytes,
 };
+use crate::text::{PdfPageTextLayer, PdfSearchMatch, extract_page_text_layer};
 
 pub const WIDTH_BUCKET_STEP: u32 = 16;
 const REGION_UV_SCALE: f32 = 10_000.0;
+const MAX_CACHED_TEXT_PAGES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PdfRenderKey {
@@ -134,6 +136,16 @@ pub enum PdfCacheEvent {
         seq: u64,
         page_index: usize,
         page: Arc<PdfRgbaPage>,
+    },
+    TextReady {
+        generation: u64,
+        page_index: usize,
+        layer: Arc<PdfPageTextLayer>,
+    },
+    SearchFinished {
+        generation: u64,
+        seq: u64,
+        matches: Vec<PdfSearchMatch>,
     },
 }
 
@@ -271,6 +283,13 @@ struct ExportPagesTask {
     tx: mpsc::SyncSender<Result<PdfRgbaPage, PdfError>>,
 }
 
+struct SearchJob {
+    generation: u64,
+    seq: u64,
+    query: String,
+    case_sensitive: bool,
+}
+
 struct OpenDocRequest {
     generation: u64,
     path: PathBuf,
@@ -290,6 +309,12 @@ struct WorkerState {
     pending_export: Option<ExportPagesTask>,
     export_in_flight: bool,
     export_cancel: Option<Arc<AtomicBool>>,
+    text_queue: VecDeque<(u64, usize)>,
+    text_in_flight: Option<usize>,
+    text_cache: HashMap<usize, Arc<PdfPageTextLayer>>,
+    search_seq: u64,
+    pending_search: Option<SearchJob>,
+    search_in_flight: bool,
     thumb_generation: u64,
     file_thumb_in_flight: bool,
     file_thumb_queue: VecDeque<(u64, PathBuf, u32)>,
@@ -321,6 +346,8 @@ enum SessionTask {
     RenderRegion(PdfRegionKey, PdfReadingMode),
     RenderPreview(PreviewJob),
     ExportPages(ExportPagesTask),
+    ExtractText(usize),
+    Search(SearchJob),
     FileThumb(u64, PathBuf, u32),
 }
 
@@ -345,6 +372,23 @@ fn wait_for_idle_task(shared: &Shared) -> Option<IdleTask> {
             .wait(guard)
             .unwrap_or_else(PoisonError::into_inner);
     }
+}
+
+fn pop_next_queued_page(
+    guard: &mut WorkerState,
+    active_gen: u64,
+    thumbs_allowed: bool,
+) -> Option<PdfRenderKey> {
+    while let Some(&(job_gen, key)) = guard.queue.front() {
+        if !thumbs_allowed && key.is_thumb {
+            return None;
+        }
+        guard.queue.pop_front();
+        if job_gen == active_gen && !guard.cache.contains(&key) {
+            return Some(key);
+        }
+    }
+    None
 }
 
 fn next_session_task(shared: &Shared, active_gen: u64) -> Option<SessionTask> {
@@ -374,10 +418,26 @@ fn next_session_task(shared: &Shared, active_gen: u64) -> Option<SessionTask> {
             guard.region_in_flight = Some(key);
             return Some(SessionTask::RenderRegion(key, mode));
         }
-        while let Some((job_gen, key)) = guard.queue.pop_front() {
-            if job_gen != active_gen || guard.cache.contains(&key) {
+        if let Some(key) = pop_next_queued_page(&mut guard, active_gen, false) {
+            let mode = guard.reading_mode;
+            guard.in_flight = Some(key);
+            return Some(SessionTask::RenderPage(key, mode));
+        }
+        while let Some((job_gen, page_index)) = guard.text_queue.pop_front() {
+            if job_gen != active_gen || guard.text_cache.contains_key(&page_index) {
                 continue;
             }
+            guard.text_in_flight = Some(page_index);
+            return Some(SessionTask::ExtractText(page_index));
+        }
+        if let Some(job) = guard.pending_search.take()
+            && job.generation == active_gen
+            && job.seq == guard.search_seq
+        {
+            guard.search_in_flight = true;
+            return Some(SessionTask::Search(job));
+        }
+        if let Some(key) = pop_next_queued_page(&mut guard, active_gen, true) {
             let mode = guard.reading_mode;
             guard.in_flight = Some(key);
             return Some(SessionTask::RenderPage(key, mode));
@@ -539,6 +599,122 @@ fn handle_render_page(
     }
 }
 
+fn handle_render_region(
+    shared: &Shared,
+    document: &PdfDocument<'_>,
+    generation: u64,
+    key: PdfRegionKey,
+    reading_mode: PdfReadingMode,
+) -> bool {
+    let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut page = render_page_region_rgba(
+            document,
+            key.page_index,
+            key.region_uv(),
+            key.out_width,
+            key.out_height,
+        )?;
+        apply_reading_mode_rgba(&mut page.pixels, reading_mode);
+        Ok::<_, PdfError>(page)
+    }));
+
+    let mut guard = shared.lock_state();
+    guard.region_in_flight = None;
+    if guard.doc_generation != generation {
+        return false;
+    }
+    if guard.reading_mode == reading_mode
+        && let Ok(Ok(page)) = render_res
+    {
+        guard.events.push_back(PdfCacheEvent::RegionReady {
+            generation,
+            key,
+            page: Arc::new(page),
+        });
+    }
+    true
+}
+
+fn store_text_layer(guard: &mut WorkerState, page_index: usize, layer: Arc<PdfPageTextLayer>) {
+    if guard.text_cache.len() >= MAX_CACHED_TEXT_PAGES
+        && !guard.text_cache.contains_key(&page_index)
+        && let Some(&victim) = guard.text_cache.keys().next()
+    {
+        guard.text_cache.remove(&victim);
+    }
+    guard.text_cache.insert(page_index, layer);
+}
+
+fn handle_extract_text(
+    shared: &Shared,
+    document: &PdfDocument<'_>,
+    generation: u64,
+    page_index: usize,
+) -> bool {
+    let extract_res = panic::catch_unwind(AssertUnwindSafe(|| {
+        extract_page_text_layer(document, page_index)
+    }));
+    let mut guard = shared.lock_state();
+    guard.text_in_flight = None;
+    if guard.doc_generation != generation {
+        return false;
+    }
+    match extract_res {
+        Ok(Ok(layer)) => {
+            let shared_layer = Arc::new(layer);
+            store_text_layer(&mut guard, page_index, Arc::clone(&shared_layer));
+            guard.events.push_back(PdfCacheEvent::TextReady {
+                generation,
+                page_index,
+                layer: shared_layer,
+            });
+            true
+        }
+        Ok(Err(_)) => true,
+        Err(_) => false,
+    }
+}
+
+fn handle_search_job(shared: &Shared, document: &PdfDocument<'_>, job: &SearchJob) {
+    let page_count = usize::from(document.pages().len());
+    let mut matches = Vec::new();
+    for page_index in 0..page_count {
+        let cached = {
+            let mut guard = shared.lock_state();
+            if guard.shutdown
+                || guard.doc_generation != job.generation
+                || guard.search_seq != job.seq
+                || guard.pending_open.is_some()
+            {
+                guard.search_in_flight = false;
+                return;
+            }
+            guard.text_cache.get(&page_index).cloned()
+        };
+        if let Some(layer) = cached {
+            matches.extend(layer.search(&job.query, job.case_sensitive));
+        } else if let Ok(Ok(layer)) = panic::catch_unwind(AssertUnwindSafe(|| {
+            extract_page_text_layer(document, page_index)
+        })) {
+            let shared_layer = Arc::new(layer);
+            matches.extend(shared_layer.search(&job.query, job.case_sensitive));
+            let mut guard = shared.lock_state();
+            if guard.doc_generation == job.generation {
+                store_text_layer(&mut guard, page_index, shared_layer);
+            }
+        }
+    }
+    let mut guard = shared.lock_state();
+    guard.search_in_flight = false;
+    if guard.doc_generation == job.generation && guard.search_seq == job.seq {
+        guard.events.push_back(PdfCacheEvent::SearchFinished {
+            generation: job.generation,
+            seq: job.seq,
+            matches,
+        });
+    }
+}
+
 fn run_document_session(shared: &Shared, pdfium: &Pdfium, req: &OpenDocRequest) {
     let generation = req.generation;
     let path = req.path.as_path();
@@ -607,31 +783,8 @@ fn run_document_session(shared: &Shared, pdfium: &Pdfium, req: &OpenDocRequest) 
                 }
             }
             SessionTask::RenderRegion(key, reading_mode) => {
-                let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
-                    let mut page = render_page_region_rgba(
-                        &document,
-                        key.page_index,
-                        key.region_uv(),
-                        key.out_width,
-                        key.out_height,
-                    )?;
-                    apply_reading_mode_rgba(&mut page.pixels, reading_mode);
-                    Ok::<_, PdfError>(page)
-                }));
-
-                let mut guard = shared.lock_state();
-                guard.region_in_flight = None;
-                if guard.doc_generation != generation {
+                if !handle_render_region(shared, &document, generation, key, reading_mode) {
                     break;
-                }
-                if guard.reading_mode == reading_mode
-                    && let Ok(Ok(page)) = render_res
-                {
-                    guard.events.push_back(PdfCacheEvent::RegionReady {
-                        generation,
-                        key,
-                        page: Arc::new(page),
-                    });
                 }
             }
             SessionTask::RenderPreview(job) => {
@@ -639,6 +792,14 @@ fn run_document_session(shared: &Shared, pdfium: &Pdfium, req: &OpenDocRequest) 
             }
             SessionTask::ExportPages(job) => {
                 handle_export_pages(shared, &document, &job);
+            }
+            SessionTask::ExtractText(page_index) => {
+                if !handle_extract_text(shared, &document, generation, page_index) {
+                    break;
+                }
+            }
+            SessionTask::Search(job) => {
+                handle_search_job(shared, &document, &job);
             }
             SessionTask::FileThumb(thumb_gen, thumb_path, width) => {
                 render_external_file_thumb(shared, pdfium, thumb_gen, &thumb_path, width);
@@ -698,6 +859,12 @@ impl PdfPageCache {
                 pending_export: None,
                 export_in_flight: false,
                 export_cancel: None,
+                text_queue: VecDeque::new(),
+                text_in_flight: None,
+                text_cache: HashMap::new(),
+                search_seq: 0,
+                pending_search: None,
+                search_in_flight: false,
                 thumb_generation: 0,
                 file_thumb_in_flight: false,
                 file_thumb_queue: VecDeque::new(),
@@ -737,6 +904,10 @@ impl PdfPageCache {
         guard.queue.clear();
         guard.region_queue.clear();
         guard.pending_preview = None;
+        guard.text_queue.clear();
+        guard.text_cache.clear();
+        guard.search_seq = guard.search_seq.saturating_add(1);
+        guard.pending_search = None;
         cancel_active_exports(&mut guard);
         guard.cache.clear();
         self.shared.wake.notify_one();
@@ -750,6 +921,10 @@ impl PdfPageCache {
         guard.queue.clear();
         guard.region_queue.clear();
         guard.pending_preview = None;
+        guard.text_queue.clear();
+        guard.text_cache.clear();
+        guard.search_seq = guard.search_seq.saturating_add(1);
+        guard.pending_search = None;
         cancel_active_exports(&mut guard);
         guard.cache.clear();
         self.shared.wake.notify_one();
@@ -878,6 +1053,63 @@ impl PdfPageCache {
         rx
     }
 
+    pub fn request_text_pages(&self, generation: u64, page_indices: &[usize]) {
+        let mut guard = self.shared.lock_state();
+        if guard.doc_generation != generation {
+            return;
+        }
+        guard.text_queue.clear();
+        for &page_index in page_indices {
+            if !guard.text_cache.contains_key(&page_index)
+                && guard.text_in_flight != Some(page_index)
+                && !guard.text_queue.iter().any(|&(_, idx)| idx == page_index)
+            {
+                guard.text_queue.push_back((generation, page_index));
+            }
+        }
+        if !guard.text_queue.is_empty() {
+            self.shared.wake.notify_one();
+        }
+    }
+
+    #[must_use]
+    pub fn get_cached_text(&self, page_index: usize) -> Option<Arc<PdfPageTextLayer>> {
+        self.shared
+            .lock_state()
+            .text_cache
+            .get(&page_index)
+            .cloned()
+    }
+
+    #[must_use]
+    pub fn request_search(
+        &self,
+        generation: u64,
+        query: String,
+        case_sensitive: bool,
+    ) -> Option<u64> {
+        let mut guard = self.shared.lock_state();
+        if guard.doc_generation != generation {
+            return None;
+        }
+        guard.search_seq = guard.search_seq.saturating_add(1);
+        let seq = guard.search_seq;
+        guard.pending_search = Some(SearchJob {
+            generation,
+            seq,
+            query,
+            case_sensitive,
+        });
+        self.shared.wake.notify_one();
+        Some(seq)
+    }
+
+    pub fn cancel_search(&self) {
+        let mut guard = self.shared.lock_state();
+        guard.search_seq = guard.search_seq.saturating_add(1);
+        guard.pending_search = None;
+    }
+
     #[must_use]
     pub fn get_cached(&self, key: PdfRenderKey) -> Option<Arc<PdfRgbaPage>> {
         self.shared.lock_state().cache.get(&key)
@@ -900,8 +1132,12 @@ impl PdfPageCache {
             || guard.pending_preview.is_some()
             || guard.export_in_flight
             || guard.pending_export.is_some()
+            || guard.text_in_flight.is_some()
+            || guard.search_in_flight
+            || guard.pending_search.is_some()
             || !guard.queue.is_empty()
             || !guard.region_queue.is_empty()
+            || !guard.text_queue.is_empty()
             || !guard.file_thumb_queue.is_empty()
             || !guard.events.is_empty()
     }
@@ -920,6 +1156,9 @@ impl Drop for PdfPageCache {
             guard.queue.clear();
             guard.region_queue.clear();
             guard.pending_preview = None;
+            guard.text_queue.clear();
+            guard.search_seq = guard.search_seq.saturating_add(1);
+            guard.pending_search = None;
             cancel_active_exports(&mut guard);
             guard.file_thumb_queue.clear();
             self.shared.wake.notify_all();
@@ -1017,5 +1256,15 @@ mod tests {
             2,
         );
         assert!(matches!(rx.recv(), Ok(Err(PdfError::InvalidDocument(_)))));
+    }
+
+    #[test]
+    fn search_and_text_requests_ignore_stale_generation() {
+        let cache = PdfPageCache::spawn(1024);
+        assert_eq!(cache.request_search(999, "abc".to_string(), false), None);
+        cache.request_text_pages(999, &[0, 1]);
+        assert!(cache.get_cached_text(0).is_none());
+        cache.cancel_search();
+        assert!(!cache.has_pending_work());
     }
 }

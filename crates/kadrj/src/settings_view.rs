@@ -297,9 +297,27 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::Viewer,
+        title_key: "settings.pdf_current_page_color",
+        desc_key: Some("settings.pdf_current_page_color_desc"),
+        keywords: "pdf current page border color pastel subtle рамка текущий лист цвет пастельный",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
         title_key: "settings.pdf_reading_mode",
         desc_key: Some("settings.pdf_reading_mode_desc"),
         keywords: "pdf reading mode paper sepia night dark invert режим чтения бумага сепия ночь",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "settings.pdf_text_select_mode",
+        desc_key: Some("settings.pdf_text_select_mode_desc"),
+        keywords: "pdf text select hover toggle copy ocr выделение текста наведение кнопка копировать",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
+        title_key: "settings.pdf_selection_color",
+        desc_key: Some("settings.pdf_selection_color_desc"),
+        keywords: "pdf text selection color pastel highlight выделение текста цвет пастельный",
     },
     SearchEntry {
         tab: SettingsTab::Viewer,
@@ -544,9 +562,12 @@ fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.viewer.pdf_mode_switcher_style != def.viewer.pdf_mode_switcher_style)
         + usize::from(cfg.viewer.pdf_cover_separate != def.viewer.pdf_cover_separate)
         + usize::from(cfg.viewer.pdf_reading_mode != def.viewer.pdf_reading_mode)
+        + usize::from(cfg.viewer.pdf_text_select_mode != def.viewer.pdf_text_select_mode)
+        + usize::from(cfg.viewer.pdf_selection_color != def.viewer.pdf_selection_color)
         + usize::from(
             cfg.viewer.pdf_highlight_current_page != def.viewer.pdf_highlight_current_page,
         )
+        + usize::from(cfg.viewer.pdf_current_page_color != def.viewer.pdf_current_page_color)
         + usize::from(cfg.viewer.edge_nav_mode != def.viewer.edge_nav_mode)
         + usize::from(cfg.viewer.edge_nav_backdrop != def.viewer.edge_nav_backdrop)
         + usize::from(cfg.viewer.edge_nav_shadow != def.viewer.edge_nav_shadow)
@@ -737,7 +758,10 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.viewer.pdf_mode_switcher_style = def.viewer.pdf_mode_switcher_style;
             cfg.viewer.pdf_cover_separate = def.viewer.pdf_cover_separate;
             cfg.viewer.pdf_highlight_current_page = def.viewer.pdf_highlight_current_page;
+            cfg.viewer.pdf_current_page_color = def.viewer.pdf_current_page_color;
             cfg.viewer.pdf_reading_mode = def.viewer.pdf_reading_mode;
+            cfg.viewer.pdf_text_select_mode = def.viewer.pdf_text_select_mode;
+            cfg.viewer.pdf_selection_color = def.viewer.pdf_selection_color;
             cfg.viewer.edge_nav_mode = def.viewer.edge_nav_mode;
             cfg.viewer.edge_nav_backdrop = def.viewer.edge_nav_backdrop;
             cfg.viewer.edge_nav_shadow = def.viewer.edge_nav_shadow;
