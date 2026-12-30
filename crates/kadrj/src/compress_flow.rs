@@ -516,9 +516,6 @@ impl KadrjApp {
         reopen: Option<CompressReopenSpec>,
     ) -> Task<Message> {
         self.close_all_menus_and_popovers();
-        if self.is_pdf_active() {
-            return self.open_pdf_compress_panel();
-        }
         if self.is_non_rotate_save_busy() {
             return Task::none();
         }
@@ -527,6 +524,9 @@ impl KadrjApp {
             reopen,
         }) {
             return task;
+        }
+        if self.is_pdf_active() {
+            return self.open_pdf_compress_panel();
         }
         if !from_edit_flow && self.has_pending_tool_changes() {
             self.edit.pending_unsaved = Some(PendingUnsavedAction::OpenCompress {

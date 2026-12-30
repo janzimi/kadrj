@@ -10,14 +10,17 @@ mod view;
 mod window_input;
 
 pub(crate) use self::media::{TiffEditUpdate, reindex_tiff_after_edit_bg};
+pub(crate) use self::pdf::{pdf_password_input_id, pdf_reading_mode_label_key};
 pub(crate) use self::types::{
-    ActiveToast, GPU_SYNC_UPLOAD_LIMIT, PDF_RESERVED, PendingBoundaryNav, PendingImageZoom,
+    ActiveToast, GPU_SYNC_UPLOAD_LIMIT, PDF_RESERVED, PdfPasswordPrompt, PendingBoundaryNav,
+    PendingImageZoom,
 };
 pub use self::types::{AppBoot, FilmstripTab, Message, PopoverKind};
 
 use self::types::{
     AnimPlaybackState, BgChannels, DeferredTimers, FeedbackState, FloatingDragState,
-    FrameTransitionState, FullscreenReturnState, HoverMenusState, SvgRenderState, TiffRuntime,
+    FrameTransitionState, FullscreenReturnState, HoverMenusState, PdfAuthState, SvgRenderState,
+    TiffRuntime,
 };
 use self::window_input::{
     listen_events_dragging, listen_events_idle, listen_events_menu_open, sync_linux_maximized_task,
@@ -132,6 +135,7 @@ pub struct KadrjApp {
     pub(crate) pdf_wheel_accum: (f32, Instant),
     pub(crate) pdf_scroll_x: f32,
     pub(crate) pdf_scroll_y: f32,
+    pub(crate) pdf_auth: PdfAuthState,
 
     pub(crate) fitter: ImageFitter,
     pub(crate) viewport_size: ViewportSize,
@@ -243,6 +247,7 @@ impl KadrjApp {
             decode_image_path(path).map_err(|err| err.to_string())
         });
         let pdf_cache = PdfPageCache::spawn(budget);
+        pdf_cache.set_reading_mode(boot.config.viewer.pdf_reading_mode);
         let tiff = TiffRuntime::spawn(budget);
         let taskbar = TaskbarProgress::new(boot.config.viewer.taskbar_progress);
         let (file_states, pending_states_rx) = match boot.states_rx.try_recv() {
@@ -372,6 +377,7 @@ impl KadrjApp {
             pdf_wheel_accum: (0.0, init.now),
             pdf_scroll_x: 0.0,
             pdf_scroll_y: 0.0,
+            pdf_auth: PdfAuthState::default(),
             fitter: ImageFitter::default(),
             viewport_size: init.viewport_size,
             window_pos: (0, 0),
@@ -807,6 +813,8 @@ impl KadrjApp {
             self.keymap = Keymap::from_config(&disk_config.keymap, &disk_config.viewer);
             self.taskbar
                 .set_enabled(disk_config.viewer.taskbar_progress, None);
+            self.pdf_cache
+                .set_reading_mode(disk_config.viewer.pdf_reading_mode);
             self.store = Some(ConfigStore::open(disk_config.clone()));
             self.settings_accent_hex = disk_config
                 .accent_color
@@ -1055,10 +1063,21 @@ impl KadrjApp {
             }
             Message::ConfirmDeleteToTrash => self.confirm_delete_to_trash(),
             Message::ConfirmDeleteTiffPage => self.confirm_delete_tiff_page(),
+            Message::DeleteCurrentTiffPage => self.start_delete_tiff_page(self.current_page),
             Message::CancelDeleteToTrash => {
                 self.pending_delete_confirm = None;
                 Task::none()
             }
+            Message::PdfPasswordChanged(val) => {
+                self.handle_pdf_password_changed(val);
+                Task::none()
+            }
+            Message::PdfPasswordSubmit => self.submit_pdf_password(),
+            Message::PdfPasswordCancel => {
+                self.cancel_pdf_password_prompt();
+                Task::none()
+            }
+            Message::ReopenPdfPasswordPrompt => self.reopen_pdf_password_prompt(),
             Message::FilmstripScrolled(viewport) => {
                 let offset = viewport.absolute_offset();
                 let bounds = viewport.bounds();
@@ -1156,6 +1175,7 @@ impl KadrjApp {
                 self.config.viewer.pdf_view_mode = mode;
                 self.refresh_pdf_view_mode()
             }
+            Message::SetPdfReadingMode(mode) => self.set_pdf_reading_mode(mode, false),
             Message::TogglePdfCoverSeparate => {
                 self.config.viewer.pdf_cover_separate = !self.config.viewer.pdf_cover_separate;
                 self.refresh_pdf_view_mode()

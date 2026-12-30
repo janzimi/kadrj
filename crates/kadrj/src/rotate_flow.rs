@@ -1,5 +1,10 @@
 //! Non-blocking debounced `±90°`/`180°` rotation controller for `KadrjApp`.
 
+mod pdf;
+
+use self::pdf::PdfRotatePreview;
+pub use self::pdf::PdfRotateSaveResult;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -64,6 +69,7 @@ pub(crate) struct RotateState {
     pub(crate) save_progress: Option<ActiveProgress>,
     batch_disk_undo: Option<DiskReplaceUndo>,
     after_flush: Option<AfterRotateFlush>,
+    pub(crate) pdf_preview: Option<PdfRotatePreview>,
 }
 
 impl RotateState {
@@ -90,6 +96,7 @@ impl RotateState {
         self.queue.reset();
         self.batch_disk_undo = None;
         self.after_flush = None;
+        self.pdf_preview = None;
     }
 }
 
@@ -314,6 +321,11 @@ impl KadrjApp {
             return None;
         }
         self.show_osd(t!("edit.undone"));
+        if self.rotate.pdf_preview.is_some() {
+            let task = self.apply_pdf_rotate_preview(0);
+            self.rotate.pdf_preview = None;
+            return Some(task);
+        }
         Some(
             self.render_history_and_commit()
                 .map_or_else(Task::none, |(_, task)| task),
@@ -390,6 +402,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn spawn_rotate_save(&mut self, job: RotateSaveJob) -> Task<Message> {
+        if self.is_pdf_active() {
+            return self.spawn_pdf_rotate_save(job);
+        }
         let (Some(target), Some(base)) = (self.active_path.clone(), self.current_base_rgba())
         else {
             self.rotate.reset();

@@ -3,19 +3,22 @@
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Column, Row, Space, button, container, mouse_area, opaque, row, slider, text};
 use iced::{Background, Border, Color, Element, Length, Padding};
-use kadrj_platform::{ActionPlacement, BottomBarStyle, PdfViewMode, UiShadowLevel};
+use kadrj_platform::{ActionPlacement, BottomBarStyle, PdfReadingMode, PdfViewMode, UiShadowLevel};
 use kadrj_ui::{IconName, UiTheme, divider, icon, ui_slider};
 use kadrj_viewer::{
     ActionId, DecodedMedia, QatActionId, ToolActionId, ZoomMode, active_qat_actions,
 };
 use rust_i18n::t;
 
-use crate::app::{KadrjApp, Message, PopoverKind};
+use crate::app::{KadrjApp, Message, PopoverKind, pdf_reading_mode_label_key};
 use crate::bottom_bar::{pdf_mode_icon, tool_icon};
 use crate::settings_view::SettingsTab;
 use crate::top_bar::qat_icon;
 
-use super::{PanelShadowKind, qat_label, tool_label, ui_panel_shadow, visible_tools_in_placement};
+use super::{
+    ActiveMediaClass, PanelShadowKind, active_media_class, qat_label, tool_label, ui_panel_shadow,
+    visible_tools_in_placement,
+};
 
 const SLIDESHOW_INTERVALS: &[u16] = &[2, 3, 5, 10, 15, 30];
 const URL_RELEASES: &str = "https://github.com/janzimi/kadrj/releases";
@@ -391,10 +394,21 @@ fn view_more_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
         visible_tools_in_placement(app, ActionPlacement::More)
             .into_iter()
             .map(|tool| {
+                let label = if tool == ToolActionId::PdfReadingMode {
+                    format!(
+                        "{}: {}",
+                        tool_label(tool),
+                        t!(pdf_reading_mode_label_key(
+                            app.config.viewer.pdf_reading_mode
+                        ))
+                    )
+                } else {
+                    tool_label(tool)
+                };
                 pop_item(
                     ui,
                     Some(tool_icon(tool)),
-                    tool_label(tool),
+                    label,
                     None,
                     false,
                     Some(Message::RunToolAction(tool)),
@@ -557,6 +571,14 @@ fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Me
         pop_item(
             ui,
             Some(IconName::FolderOpen),
+            t!("menu.batch"),
+            Some("G"),
+            false,
+            has_file.then_some(Message::RunToolAction(ToolActionId::BatchMode)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::FolderOpen),
             t!("file.open_folder"),
             None,
             false,
@@ -612,6 +634,259 @@ fn view_file_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message
                 right: 0.0,
                 bottom: 0.0,
                 left: ui.tokens.scaled(34.0),
+            },
+        },
+        Message::TopPopoverHover,
+    )
+}
+
+fn edit_image_items<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    is_multipage_tiff: bool,
+) -> Vec<Element<'a, Message>> {
+    let mut items = vec![
+        pop_item(
+            ui,
+            Some(IconName::Undo),
+            t!("keyact.undo"),
+            Some("Ctrl+Z"),
+            false,
+            app.can_undo_active()
+                .then_some(Message::TriggerAction(ActionId::Undo)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Redo),
+            t!("keyact.redo"),
+            Some("Ctrl+Y"),
+            false,
+            app.can_redo_active()
+                .then_some(Message::TriggerAction(ActionId::Redo)),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::RotateCcw),
+            t!("action.rot_left"),
+            Some("L"),
+            false,
+            Some(Message::RunToolAction(ToolActionId::RotateLeft)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::RotateCw),
+            t!("action.rot_right"),
+            Some("R"),
+            false,
+            Some(Message::RunToolAction(ToolActionId::RotateRight)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::FlipHorizontal),
+            t!("action.flip_h"),
+            Some("H"),
+            false,
+            Some(Message::RunToolAction(ToolActionId::FlipHorizontal)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::FlipVertical),
+            t!("action.flip_v"),
+            Some("V"),
+            false,
+            Some(Message::RunToolAction(ToolActionId::FlipVertical)),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::Crop),
+            t!("action.crop"),
+            Some("C"),
+            app.is_editing_tool_active(),
+            Some(Message::RunToolAction(ToolActionId::CropAndHorizon)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Compress),
+            t!("action.compress"),
+            Some("E"),
+            app.is_compress_panel_open(),
+            Some(Message::RunToolAction(ToolActionId::CompressResize)),
+        ),
+    ];
+    if is_multipage_tiff {
+        items.push(divider(ui));
+        if app.total_pages() > 1 {
+            items.push(pop_item(
+                ui,
+                Some(IconName::Trash),
+                t!("delete.tiff_delete_page"),
+                None,
+                false,
+                Some(Message::DeleteCurrentTiffPage),
+            ));
+        }
+        items.push(pop_item(
+            ui,
+            Some(IconName::FilePdf),
+            t!("file.export_tiff_pdf"),
+            None,
+            false,
+            Some(Message::OpenTiffPdfExport),
+        ));
+        items.push(pop_item(
+            ui,
+            Some(IconName::Image),
+            t!("file.export_tiff_images"),
+            None,
+            false,
+            Some(Message::OpenTiffExport),
+        ));
+    }
+    items
+}
+
+fn edit_pdf_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Message>> {
+    let reading = app.config.viewer.pdf_reading_mode;
+    vec![
+        pop_item(
+            ui,
+            Some(IconName::Undo),
+            t!("keyact.undo"),
+            Some("Ctrl+Z"),
+            false,
+            app.can_undo_active()
+                .then_some(Message::TriggerAction(ActionId::Undo)),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::RotateCcw),
+            t!("action.rot_left"),
+            Some("L"),
+            false,
+            Some(Message::RunToolAction(ToolActionId::RotateLeft)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::RotateCw),
+            t!("action.rot_right"),
+            Some("R"),
+            false,
+            Some(Message::RunToolAction(ToolActionId::RotateRight)),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::Compress),
+            t!("pdf_compress.title"),
+            Some("E"),
+            app.compress.pdf_panel.is_some(),
+            Some(Message::RunToolAction(ToolActionId::CompressResize)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Image),
+            t!("file.export_pdf_images"),
+            None,
+            app.compress.pdf_export.is_some(),
+            app.active_path.is_some().then_some(Message::OpenPdfExport),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::Check),
+            tool_label(ToolActionId::PdfStampSign),
+            None,
+            false,
+            Some(Message::RunToolAction(ToolActionId::PdfStampSign)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::PdfSpreadContinuous),
+            tool_label(ToolActionId::PdfPageOrganizer),
+            None,
+            false,
+            Some(Message::RunToolAction(ToolActionId::PdfPageOrganizer)),
+        ),
+        divider(ui),
+        pop_item(
+            ui,
+            Some(IconName::Sun),
+            format!(
+                "{}: {}",
+                t!("action.pdf_reading_mode"),
+                t!("pdf.reading_paper")
+            ),
+            None,
+            reading == PdfReadingMode::Paper,
+            Some(Message::SetPdfReadingMode(PdfReadingMode::Paper)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::FilePdf),
+            format!(
+                "{}: {}",
+                t!("action.pdf_reading_mode"),
+                t!("pdf.reading_sepia")
+            ),
+            None,
+            reading == PdfReadingMode::Sepia,
+            Some(Message::SetPdfReadingMode(PdfReadingMode::Sepia)),
+        ),
+        pop_item(
+            ui,
+            Some(IconName::Moon),
+            format!(
+                "{}: {}",
+                t!("action.pdf_reading_mode"),
+                t!("pdf.reading_night")
+            ),
+            None,
+            reading == PdfReadingMode::Night,
+            Some(Message::SetPdfReadingMode(PdfReadingMode::Night)),
+        ),
+    ]
+}
+
+fn view_edit_popover<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let top_h = ui.tokens.scaled(36.0);
+    let is_multipage_tiff = matches!(
+        app.active_media.as_deref(),
+        Some(DecodedMedia::MultiPageTiff(_))
+    );
+    let items = match active_media_class(app) {
+        ActiveMediaClass::Pdf => edit_pdf_items(app, ui),
+        ActiveMediaClass::Image { .. } => edit_image_items(app, ui, is_multipage_tiff),
+        ActiveMediaClass::Empty => vec![pop_item(
+            ui,
+            Some(IconName::Plus),
+            t!("file.paste_image"),
+            Some("Ctrl+V"),
+            false,
+            Some(Message::TriggerAction(ActionId::PasteImage)),
+        )],
+    };
+    hover_popover_shell(
+        ui,
+        app.config.ui_layout.panel_shadows,
+        items,
+        HoverPopoverLayout {
+            align_x: Horizontal::Left,
+            align_y: Vertical::Top,
+            panel_width: 280.0,
+            outer_pad: Padding {
+                top: top_h,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            },
+            inner_pad: Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: ui.tokens.scaled(86.0),
             },
         },
         Message::TopPopoverHover,
@@ -892,6 +1167,7 @@ pub fn view_active_popover<'a>(
 ) -> Element<'a, Message> {
     match kind {
         PopoverKind::File => view_file_popover(app, ui),
+        PopoverKind::Edit => view_edit_popover(app, ui),
         PopoverKind::Qat => {
             let active = active_qat_actions(&app.config.ui_layout);
             let items = QatActionId::ALL

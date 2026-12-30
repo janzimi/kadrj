@@ -11,9 +11,9 @@ pub use cache::{
 };
 pub use document::{
     DEFAULT_THUMB_WIDTH, MAX_REGION_DIM, MAX_RENDER_DIM, MIN_RENDER_DIM, POINTS_PER_INCH,
-    PdfDocumentInfo, PdfPageMetric, PdfRgbaPage, SCREEN_BASE_DPI, collect_document_info,
-    compute_region_transform, inspect_pdf_file, inspect_pdf_with_pdfium, pack_rgba_bitmap,
-    render_page_region_rgba, render_page_rgba,
+    PdfDocumentInfo, PdfPageMetric, PdfRgbaPage, SCREEN_BASE_DPI, apply_reading_mode_rgba,
+    collect_document_info, compute_region_transform, inspect_pdf_file, inspect_pdf_with_pdfium,
+    pack_rgba_bitmap, render_page_region_rgba, render_page_rgba,
 };
 pub use layout::{
     DEFAULT_PAGE_GAP, DEFAULT_SPREAD_GAP, PdfDocumentLayout, PdfLayoutPage, PdfLayoutRow,

@@ -412,6 +412,9 @@ impl KadrjApp {
 
     pub(crate) fn apply_edit_op(&mut self, op: EditOp) -> Task<Message> {
         if self.is_pdf_active() {
+            if op.is_quarter_rotation() {
+                return self.handle_pdf_quarter_rotation(op);
+            }
             self.show_toast(ToastTone::Info, t!("msg.future_feature"), None);
             return Task::none();
         }

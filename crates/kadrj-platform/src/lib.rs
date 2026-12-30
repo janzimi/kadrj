@@ -76,8 +76,8 @@ pub use viewer_config::{
     MAX_BINDINGS_PER_ACTION, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH,
     MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
     MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom,
-    PdfModeSwitcherStyle, PdfViewMode, SidebarDefaultTab, SidebarDocAutoOpen, UiLayoutConfig,
-    UiShadowLevel, ViewerConfig, WheelAction, WindowBehaviorMode,
+    PdfModeSwitcherStyle, PdfReadingMode, PdfViewMode, SidebarDefaultTab, SidebarDocAutoOpen,
+    UiLayoutConfig, UiShadowLevel, ViewerConfig, WheelAction, WindowBehaviorMode,
 };
 pub use win_chrome::{ChromeHitZone, Win32Chrome, Win32ChromeMetrics};
 pub use window_place::{

@@ -201,7 +201,7 @@ impl KadrjApp {
         let was_open = self.inline_menu_open
             || matches!(
                 self.active_popover,
-                Some(PopoverKind::File | PopoverKind::Help)
+                Some(PopoverKind::File | PopoverKind::Edit | PopoverKind::Help)
             );
         self.inline_menu_open = false;
         self.hover_menus.inline_menu_pinned = false;
@@ -211,7 +211,7 @@ impl KadrjApp {
         self.hover_menus.top_menu_close_due = None;
         if matches!(
             self.active_popover,
-            Some(PopoverKind::File | PopoverKind::Help)
+            Some(PopoverKind::File | PopoverKind::Edit | PopoverKind::Help)
         ) {
             self.active_popover = None;
         }
@@ -374,7 +374,7 @@ impl KadrjApp {
                     }
                 } else if matches!(
                     self.active_popover,
-                    Some(PopoverKind::File | PopoverKind::Help)
+                    Some(PopoverKind::File | PopoverKind::Edit | PopoverKind::Help)
                 ) {
                     self.active_popover = None;
                     self.sync_win32_chrome();
@@ -1212,7 +1212,9 @@ impl KadrjApp {
                 self.settings_pdf_dpi = self.config.resizer.pdf_compress_dpi.to_string();
                 self.settings_pdf_export_dpi = self.config.resizer.pdf_export_dpi.to_string();
                 self.settings_notif_duration = self.config.notifications.duration_secs.to_string();
-                if *tab == SettingsTab::Sidebar {
+                if *tab == SettingsTab::Viewer {
+                    self.sync_pdf_reading_mode_after_reset();
+                } else if *tab == SettingsTab::Sidebar {
                     self.filmstrip_last_revealed = None;
                     self.apply_filmstrip_auto_visibility(self.is_multipage_active());
                 } else if *tab == SettingsTab::Actions {
@@ -1247,6 +1249,7 @@ impl KadrjApp {
                 self.settings_reset_confirm = false;
                 self.filmstrip_last_revealed = None;
                 self.apply_filmstrip_auto_visibility(self.is_multipage_active());
+                self.sync_pdf_reading_mode_after_reset();
                 self.floating_bar_hovered = false;
                 self.reset_floating_bar_autohide();
                 self.persist();

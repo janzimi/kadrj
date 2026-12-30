@@ -354,6 +354,8 @@ impl KadrjApp {
             ActionId::EscapeOrExit => {
                 if self.is_progress_overlay_visible() {
                     self.cancel_active_progress();
+                } else if self.pdf_auth.prompt.is_some() {
+                    self.cancel_pdf_password_prompt();
                 } else if self.pending_delete_confirm.is_some() {
                     self.pending_delete_confirm = None;
                 } else if self.edit.pending_unsaved.is_some() {
@@ -402,6 +404,7 @@ impl KadrjApp {
                     self.open_compress_panel(false)
                 }
             }
+            ToolActionId::PdfReadingMode => self.cycle_pdf_reading_mode(),
             _ => {
                 self.show_toast(ToastTone::Info, t!("msg.future_feature"), None);
                 Task::none()
@@ -589,6 +592,22 @@ impl KadrjApp {
         }
     }
 
+    fn handle_pdf_password_dialog_key(
+        &mut self,
+        physical_key: keyboard::key::Physical,
+    ) -> Task<Message> {
+        match physical_key {
+            keyboard::key::Physical::Code(keyboard::key::Code::Escape) => {
+                self.cancel_pdf_password_prompt();
+                Task::none()
+            }
+            keyboard::key::Physical::Code(
+                keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
+            ) if self.held_modifiers == Modifiers::NONE => self.submit_pdf_password(),
+            _ => Task::none(),
+        }
+    }
+
     fn handle_cursor_left(&mut self) {
         self.win_chrome.clear_max_hover();
         self.win_max_hovered = false;
@@ -631,6 +650,9 @@ impl KadrjApp {
                 self.cancel_active_progress();
             }
             return Task::none();
+        }
+        if self.pdf_auth.prompt.is_some() {
+            return self.handle_pdf_password_dialog_key(physical_key);
         }
         if self.pending_delete_confirm.is_some() {
             return self.handle_delete_dialog_key(physical_key);
@@ -1013,6 +1035,8 @@ impl KadrjApp {
     fn flush_before_exit(&mut self) {
         self.timers.file_states_save = None;
         self.timers.window_placement_save = None;
+        self.pdf_auth.passwords.clear();
+        self.pdf_auth.prompt = None;
         self.rotate.reset();
         self.compress.clear_all_disk_undos();
         self.record_active_file_state();

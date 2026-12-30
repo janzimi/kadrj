@@ -17,7 +17,7 @@ use crate::edit_panels::view_active_edit_panel;
 use crate::notifications::view_in_app_toast;
 use crate::overlays::{
     view_active_popover, view_boundary_nav_confirm_dialog, view_edge_nav_buttons,
-    view_floating_toolbar, view_unsaved_edits_dialog,
+    view_floating_toolbar, view_pdf_password_dialog, view_unsaved_edits_dialog,
 };
 use crate::progress::view_progress_overlay;
 use crate::settings_view::{view_reset_all_confirm_dialog, view_settings_overlay};
@@ -298,6 +298,7 @@ impl KadrjApp {
             && self.frame_state.stale_visual.is_none()
             && self.frame_state.pending_image.is_none()
             && !self.is_loading
+            && self.pdf_auth.prompt.is_none()
         {
             layers = layers.push(self.view_empty_state(ui));
         }
@@ -369,18 +370,40 @@ impl KadrjApp {
 
     fn view_empty_state(&self, ui: &UiTheme) -> Element<'_, Message> {
         let content = if let Some(err) = &self.load_error {
-            column![
-                icon(IconName::Warning, 36.0, ui.palette.danger.to_iced()),
-                text(err.clone())
-                    .size(ui.tokens.text.body)
-                    .color(ui.palette.text_primary.to_iced()),
+            let actions: Element<'_, Message> = if self.pdf_auth.password_needed {
+                row![
+                    action_button(
+                        ui,
+                        t!("empty.open_btn"),
+                        Some(IconName::FolderOpen),
+                        ButtonTone::Secondary,
+                        Some(Message::OpenFileDialog),
+                    ),
+                    action_button(
+                        ui,
+                        t!("pdf.password_retry_btn"),
+                        Some(IconName::Check),
+                        ButtonTone::Primary,
+                        Some(Message::ReopenPdfPasswordPrompt),
+                    ),
+                ]
+                .spacing(ui.tokens.spacing.sm)
+                .into()
+            } else {
                 action_button(
                     ui,
                     t!("empty.open_btn"),
                     Some(IconName::FolderOpen),
                     ButtonTone::Primary,
                     Some(Message::OpenFileDialog),
-                ),
+                )
+            };
+            column![
+                icon(IconName::Warning, 36.0, ui.palette.danger.to_iced()),
+                text(err.clone())
+                    .size(ui.tokens.text.body)
+                    .color(ui.palette.text_primary.to_iced()),
+                actions,
             ]
             .spacing(ui.tokens.spacing.md)
             .align_x(Horizontal::Center)
@@ -556,6 +579,9 @@ impl KadrjApp {
         }
         if let Some(pending) = &self.pending_delete_confirm {
             layers = layers.push(view_delete_confirm_dialog(pending, &ui));
+        }
+        if let Some(prompt) = &self.pdf_auth.prompt {
+            layers = layers.push(view_pdf_password_dialog(prompt, &ui));
         }
         if self.edit.pending_unsaved.is_some() {
             layers = layers.push(view_unsaved_edits_dialog(self, &ui));

@@ -45,8 +45,11 @@ pub const fn tool_icon(tool: ToolActionId) -> IconName {
         ToolActionId::CompressResize => IconName::Compress,
         ToolActionId::BatchMode => IconName::FolderOpen,
         ToolActionId::ContactSheet => IconName::Printer,
-        ToolActionId::PdfTextOcr => IconName::FilePdf,
+        ToolActionId::PdfTextOcr => IconName::Type,
+        ToolActionId::PdfSearch => IconName::Search,
         ToolActionId::PdfStampSign => IconName::Check,
+        ToolActionId::PdfPageOrganizer => IconName::PdfSpreadContinuous,
+        ToolActionId::PdfReadingMode => IconName::Moon,
     }
 }
 

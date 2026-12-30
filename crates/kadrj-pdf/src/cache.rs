@@ -9,11 +9,12 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
+use kadrj_platform::PdfReadingMode;
 use pdfium_render::prelude::{PdfDocument, Pdfium};
 
 use crate::document::{
-    MAX_REGION_DIM, MIN_RENDER_DIM, PdfDocumentInfo, PdfRgbaPage, collect_document_info,
-    render_page_region_rgba, render_page_rgba,
+    MAX_REGION_DIM, MIN_RENDER_DIM, PdfDocumentInfo, PdfRgbaPage, apply_reading_mode_rgba,
+    collect_document_info, render_page_region_rgba, render_page_rgba,
 };
 use crate::runtime::{
     PdfError, load_pdfium, map_open_error, panic_payload_message, read_pdf_bytes,
@@ -224,6 +225,12 @@ impl PdfMemoryCache {
         self.cached_bytes = 0;
     }
 
+    pub fn clear_pages(&mut self) {
+        self.entries.retain(|key, _| key.is_thumb);
+        self.pinned.retain(|key| key.is_thumb);
+        self.cached_bytes = self.entries.values().map(|item| item.bytes).sum();
+    }
+
     fn evict_to_budget(&mut self) {
         while self.cached_bytes > self.budget_bytes && self.entries.len() > 1 {
             let victim = self
@@ -264,10 +271,16 @@ struct ExportPagesTask {
     tx: mpsc::SyncSender<Result<PdfRgbaPage, PdfError>>,
 }
 
+struct OpenDocRequest {
+    generation: u64,
+    path: PathBuf,
+    password: Option<String>,
+}
+
 struct WorkerState {
     doc_generation: u64,
     doc_opening: bool,
-    pending_open: Option<(u64, PathBuf)>,
+    pending_open: Option<OpenDocRequest>,
     queue: VecDeque<(u64, PdfRenderKey)>,
     in_flight: Option<PdfRenderKey>,
     region_queue: VecDeque<(u64, PdfRegionKey)>,
@@ -281,6 +294,7 @@ struct WorkerState {
     file_thumb_in_flight: bool,
     file_thumb_queue: VecDeque<(u64, PathBuf, u32)>,
     file_thumb_seen: HashSet<PathBuf>,
+    reading_mode: PdfReadingMode,
     cache: PdfMemoryCache,
     events: VecDeque<PdfCacheEvent>,
     shutdown: bool,
@@ -298,13 +312,13 @@ impl Shared {
 }
 
 enum IdleTask {
-    OpenDocument(u64, PathBuf),
+    OpenDocument(OpenDocRequest),
     FileThumb(u64, PathBuf, u32),
 }
 
 enum SessionTask {
-    RenderPage(PdfRenderKey),
-    RenderRegion(PdfRegionKey),
+    RenderPage(PdfRenderKey, PdfReadingMode),
+    RenderRegion(PdfRegionKey, PdfReadingMode),
     RenderPreview(PreviewJob),
     ExportPages(ExportPagesTask),
     FileThumb(u64, PathBuf, u32),
@@ -316,9 +330,9 @@ fn wait_for_idle_task(shared: &Shared) -> Option<IdleTask> {
         if guard.shutdown {
             return None;
         }
-        if let Some((generation, path)) = guard.pending_open.take() {
+        if let Some(req) = guard.pending_open.take() {
             guard.doc_opening = true;
-            return Some(IdleTask::OpenDocument(generation, path));
+            return Some(IdleTask::OpenDocument(req));
         }
         while let Some((thumb_gen, path, width)) = guard.file_thumb_queue.pop_front() {
             if thumb_gen == guard.thumb_generation {
@@ -356,15 +370,17 @@ fn next_session_task(shared: &Shared, active_gen: u64) -> Option<SessionTask> {
             if job_gen != active_gen {
                 continue;
             }
+            let mode = guard.reading_mode;
             guard.region_in_flight = Some(key);
-            return Some(SessionTask::RenderRegion(key));
+            return Some(SessionTask::RenderRegion(key, mode));
         }
         while let Some((job_gen, key)) = guard.queue.pop_front() {
             if job_gen != active_gen || guard.cache.contains(&key) {
                 continue;
             }
+            let mode = guard.reading_mode;
             guard.in_flight = Some(key);
-            return Some(SessionTask::RenderPage(key));
+            return Some(SessionTask::RenderPage(key, mode));
         }
         while let Some((thumb_gen, path, width)) = guard.file_thumb_queue.pop_front() {
             if thumb_gen == guard.thumb_generation {
@@ -474,15 +490,23 @@ fn handle_render_page(
     document: &PdfDocument<'_>,
     generation: u64,
     key: PdfRenderKey,
+    reading_mode: PdfReadingMode,
 ) -> bool {
     let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
-        render_page_rgba(document, key.page_index, key.width_bucket)
+        let mut page = render_page_rgba(document, key.page_index, key.width_bucket)?;
+        if !key.is_thumb {
+            apply_reading_mode_rgba(&mut page.pixels, reading_mode);
+        }
+        Ok(page)
     }));
 
     let mut guard = shared.lock_state();
     guard.in_flight = None;
     if guard.doc_generation != generation {
         return false;
+    }
+    if !key.is_thumb && guard.reading_mode != reading_mode {
+        return true;
     }
 
     match render_res {
@@ -515,7 +539,9 @@ fn handle_render_page(
     }
 }
 
-fn run_document_session(shared: &Shared, pdfium: &Pdfium, generation: u64, path: &Path) {
+fn run_document_session(shared: &Shared, pdfium: &Pdfium, req: &OpenDocRequest) {
+    let generation = req.generation;
+    let path = req.path.as_path();
     let bytes = match read_pdf_bytes(path) {
         Ok(data) => data,
         Err(error) => {
@@ -532,7 +558,7 @@ fn run_document_session(shared: &Shared, pdfium: &Pdfium, generation: u64, path:
 
     let open_result = panic::catch_unwind(AssertUnwindSafe(|| {
         let document = pdfium
-            .load_pdf_from_byte_slice(&bytes, None)
+            .load_pdf_from_byte_slice(&bytes, req.password.as_deref())
             .map_err(|err| map_open_error(&err))?;
         let info = collect_document_info(&document, path, &bytes)?;
         Ok::<_, PdfError>((document, info))
@@ -575,20 +601,22 @@ fn run_document_session(shared: &Shared, pdfium: &Pdfium, generation: u64, path:
 
     while let Some(task) = next_session_task(shared, generation) {
         match task {
-            SessionTask::RenderPage(key) => {
-                if !handle_render_page(shared, &document, generation, key) {
+            SessionTask::RenderPage(key, reading_mode) => {
+                if !handle_render_page(shared, &document, generation, key, reading_mode) {
                     break;
                 }
             }
-            SessionTask::RenderRegion(key) => {
+            SessionTask::RenderRegion(key, reading_mode) => {
                 let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
-                    render_page_region_rgba(
+                    let mut page = render_page_region_rgba(
                         &document,
                         key.page_index,
                         key.region_uv(),
                         key.out_width,
                         key.out_height,
-                    )
+                    )?;
+                    apply_reading_mode_rgba(&mut page.pixels, reading_mode);
+                    Ok::<_, PdfError>(page)
                 }));
 
                 let mut guard = shared.lock_state();
@@ -596,7 +624,9 @@ fn run_document_session(shared: &Shared, pdfium: &Pdfium, generation: u64, path:
                 if guard.doc_generation != generation {
                     break;
                 }
-                if let Ok(Ok(page)) = render_res {
+                if guard.reading_mode == reading_mode
+                    && let Ok(Ok(page)) = render_res
+                {
                     guard.events.push_back(PdfCacheEvent::RegionReady {
                         generation,
                         key,
@@ -623,14 +653,14 @@ fn worker_loop(shared: &Shared) {
     while let Some(task) = wait_for_idle_task(shared) {
         let pdfium_res = pdfium_slot.get_or_insert_with(load_pdfium);
         match task {
-            IdleTask::OpenDocument(generation, path) => match pdfium_res {
-                Ok(pdfium) => run_document_session(shared, pdfium, generation, &path),
+            IdleTask::OpenDocument(req) => match pdfium_res {
+                Ok(pdfium) => run_document_session(shared, pdfium, &req),
                 Err(error) => {
                     let mut guard = shared.lock_state();
                     guard.doc_opening = false;
                     guard.events.push_back(PdfCacheEvent::DocumentFailed {
-                        generation,
-                        path,
+                        generation: req.generation,
+                        path: req.path,
                         error: error.clone(),
                     });
                 }
@@ -672,6 +702,7 @@ impl PdfPageCache {
                 file_thumb_in_flight: false,
                 file_thumb_queue: VecDeque::new(),
                 file_thumb_seen: HashSet::new(),
+                reading_mode: PdfReadingMode::Paper,
                 cache: PdfMemoryCache::new(budget_bytes),
                 events: VecDeque::new(),
                 shutdown: false,
@@ -690,10 +721,19 @@ impl PdfPageCache {
 
     #[must_use]
     pub fn open_document(&self, path: PathBuf) -> u64 {
+        self.open_document_with_password(path, None)
+    }
+
+    #[must_use]
+    pub fn open_document_with_password(&self, path: PathBuf, password: Option<String>) -> u64 {
         let mut guard = self.shared.lock_state();
         guard.doc_generation = guard.doc_generation.saturating_add(1);
         let generation = guard.doc_generation;
-        guard.pending_open = Some((generation, path));
+        guard.pending_open = Some(OpenDocRequest {
+            generation,
+            path,
+            password,
+        });
         guard.queue.clear();
         guard.region_queue.clear();
         guard.pending_preview = None;
@@ -712,6 +752,22 @@ impl PdfPageCache {
         guard.pending_preview = None;
         cancel_active_exports(&mut guard);
         guard.cache.clear();
+        self.shared.wake.notify_one();
+    }
+
+    pub fn set_reading_mode(&self, mode: PdfReadingMode) {
+        let mut guard = self.shared.lock_state();
+        if guard.reading_mode == mode {
+            return;
+        }
+        guard.reading_mode = mode;
+        guard.cache.clear_pages();
+        guard.queue.retain(|(_, key)| key.is_thumb);
+        guard.region_queue.clear();
+        guard.events.retain(|ev| {
+            !matches!(ev, PdfCacheEvent::PageReady { key, .. } if !key.is_thumb)
+                && !matches!(ev, PdfCacheEvent::RegionReady { .. })
+        });
         self.shared.wake.notify_one();
     }
 
@@ -923,6 +979,20 @@ mod tests {
         assert!(cache.contains(&key2));
         assert!(cache.contains(&key0));
         assert!(!cache.contains(&key1));
+    }
+
+    #[test]
+    fn memory_cache_clear_pages_preserves_thumbnails() {
+        let mut cache = PdfMemoryCache::new(1024);
+        let page_key = PdfRenderKey::page(0, 640);
+        let thumb_key = PdfRenderKey::thumb(0, 180);
+        cache.insert(page_key, dummy_page(0, 200));
+        cache.insert(thumb_key, dummy_page(0, 80));
+
+        cache.clear_pages();
+        assert!(!cache.contains(&page_key));
+        assert!(cache.contains(&thumb_key));
+        assert_eq!(cache.cached_bytes(), 80);
     }
 
     #[test]

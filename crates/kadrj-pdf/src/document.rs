@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use kadrj_platform::PdfReadingMode;
 use pdfium_render::prelude::{
     PdfColor, PdfDocument, PdfPageIndex, PdfRenderConfig, Pdfium, Pixels,
 };
@@ -200,6 +201,33 @@ pub fn pack_rgba_bitmap(
     })
 }
 
+pub fn apply_reading_mode_rgba(pixels: &mut [u8], mode: PdfReadingMode) {
+    match mode {
+        PdfReadingMode::Paper => {}
+        PdfReadingMode::Sepia => {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[0] = (34 + (u16::from(px[0]) * 210 + 127) / 255) as u8;
+                px[1] = (28 + (u16::from(px[1]) * 208 + 127) / 255) as u8;
+                px[2] = (20 + (u16::from(px[2]) * 196 + 127) / 255) as u8;
+            }
+        }
+        PdfReadingMode::Night => {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                let red = i32::from(px[0]);
+                let green = i32::from(px[1]);
+                let blue = i32::from(px[2]);
+                let delta = 255 - (red.max(green).max(blue) + red.min(green).min(blue));
+                let inv_red = (red + delta).clamp(0, 255);
+                let inv_green = (green + delta).clamp(0, 255);
+                let inv_blue = (blue + delta).clamp(0, 255);
+                px[0] = (30 + (inv_red * 194 + 127) / 255) as u8;
+                px[1] = (31 + (inv_green * 195 + 127) / 255) as u8;
+                px[2] = (34 + (inv_blue * 196 + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
 pub fn collect_document_info(
     document: &PdfDocument<'_>,
     path: &Path,
@@ -356,7 +384,12 @@ pub fn inspect_pdf_file(path: &Path) -> Result<PdfDocumentInfo, PdfError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_RENDER_DIM, PdfPageMetric, compute_region_transform, pack_rgba_bitmap};
+    use kadrj_platform::PdfReadingMode;
+
+    use super::{
+        MAX_RENDER_DIM, PdfPageMetric, apply_reading_mode_rgba, compute_region_transform,
+        pack_rgba_bitmap,
+    };
 
     #[test]
     fn page_metric_computes_paper_labels_and_capped_render_widths() {
@@ -401,5 +434,30 @@ mod tests {
         assert!(top_left_y.abs() < 1e-3);
         assert!((bottom_right_x - 900.0).abs() < 1e-3);
         assert!((bottom_right_y - 1200.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reading_mode_transforms_paper_sepia_and_night_preserving_hue() {
+        let sample = vec![
+            255, 255, 255, 255, // white paper
+            0, 0, 0, 255, // black text
+            255, 0, 0, 255, // pure red accent
+        ];
+
+        let mut paper = sample.clone();
+        apply_reading_mode_rgba(&mut paper, PdfReadingMode::Paper);
+        assert_eq!(paper, sample);
+
+        let mut sepia = sample.clone();
+        apply_reading_mode_rgba(&mut sepia, PdfReadingMode::Sepia);
+        assert_eq!(&sepia[0..4], &[244, 236, 216, 255]);
+        assert_eq!(&sepia[4..8], &[34, 28, 20, 255]);
+        assert!(sepia[8] > sepia[9] && sepia[8] > sepia[10]);
+
+        let mut night = sample;
+        apply_reading_mode_rgba(&mut night, PdfReadingMode::Night);
+        assert_eq!(&night[0..4], &[30, 31, 34, 255]);
+        assert_eq!(&night[4..8], &[224, 226, 230, 255]);
+        assert!(night[8] > 200 && night[9] < 40 && night[10] < 40);
     }
 }

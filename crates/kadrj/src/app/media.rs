@@ -238,12 +238,19 @@ impl KadrjApp {
 
         if is_pdf_target {
             self.clear_pdf_buffers();
+            if self.pdf_auth.prompt.take().is_some() {
+                self.sync_win32_chrome();
+            }
+            self.pdf_auth.password_needed = false;
             self.filmstrip_tab = FilmstripTab::Pages;
             self.is_loading = true;
-            self.pdf_generation = self.pdf_cache.open_document(path);
+            let password = self.session_pdf_password(&path);
+            self.pdf_generation = self.pdf_cache.open_document_with_password(path, password);
             return props_task;
         }
 
+        self.pdf_auth.prompt = None;
+        self.pdf_auth.password_needed = false;
         self.pdf_cache.close_document();
         self.clear_pdf_buffers();
 
@@ -756,6 +763,8 @@ impl KadrjApp {
         self.capture_stale_visual();
         self.pdf_cache.close_document();
         self.clear_pdf_buffers();
+        self.pdf_auth.prompt = None;
+        self.pdf_auth.password_needed = false;
         self.tiff.cache.close_document();
         self.tiff.pending_state = None;
         self.frame_state.active_is_pdf = false;
@@ -793,6 +802,8 @@ impl KadrjApp {
         self.frame_state = FrameTransitionState::default();
         self.pdf_cache.close_document();
         self.clear_pdf_buffers();
+        self.pdf_auth.prompt = None;
+        self.pdf_auth.password_needed = false;
         self.pdf_zoom_debounce = None;
         self.svg_state.clear();
         self.maybe_restore_sidebar_after_edit();
@@ -949,20 +960,22 @@ impl KadrjApp {
             }
             Message::PdfPageAllocated {
                 generation,
+                reading_mode,
                 key,
                 handle,
                 allocation,
             } => {
-                self.handle_pdf_page_allocated(generation, key, handle, allocation);
+                self.handle_pdf_page_allocated(generation, reading_mode, key, handle, allocation);
                 Task::none()
             }
             Message::PdfRegionAllocated {
                 generation,
+                reading_mode,
                 key,
                 handle,
                 allocation,
             } => {
-                self.handle_pdf_region_allocated(generation, key, handle, allocation);
+                self.handle_pdf_region_allocated(generation, reading_mode, key, handle, allocation);
                 Task::none()
             }
             Message::PropertiesLoaded { generation, props } => {
@@ -974,6 +987,9 @@ impl KadrjApp {
             Message::SaveAsDialogPicked(path) => self.handle_save_as_picked(path),
             Message::EditSaveCompleted(result) => self.handle_save_completed(result),
             Message::RotateSaveCompleted(result) => self.handle_rotate_save_completed(result),
+            Message::PdfRotateSaveCompleted(result) => {
+                self.handle_pdf_rotate_save_completed(result)
+            }
             Message::TiffPageDeleteCompleted(result) => {
                 self.handle_tiff_page_delete_completed(result)
             }

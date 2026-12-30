@@ -553,11 +553,12 @@ impl KadrjApp {
             return Task::none();
         }
         let page_changed = page_index != self.current_page;
+        if page_changed
+            && let Some(task) = self.flush_rotation_before(AfterRotateFlush::SelectPage(page_index))
+        {
+            return task;
+        }
         if !self.is_pdf_active() && page_changed {
-            if let Some(task) = self.flush_rotation_before(AfterRotateFlush::SelectPage(page_index))
-            {
-                return task;
-            }
             if self.has_uncommitted_changes() {
                 self.edit.pending_unsaved = Some(PendingUnsavedAction::SelectPage(page_index));
                 return Task::none();

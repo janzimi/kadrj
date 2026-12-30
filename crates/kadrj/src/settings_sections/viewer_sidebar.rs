@@ -6,8 +6,8 @@ use iced::{Background, Border, Color, Element, Length, Padding};
 use kadrj_platform::{
     DEFAULT_TITLE_TEMPLATE, EdgeNavIconStyle, EdgeNavMode, FilmstripThumbSize, ImageDefaultZoom,
     KadrjConfig, MAX_EDGE_NAV_SIZE_PX, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
-    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, SidebarDefaultTab,
-    SidebarDocAutoOpen, always_on_top_supported,
+    MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle, PdfReadingMode, PdfViewMode,
+    SidebarDefaultTab, SidebarDocAutoOpen, always_on_top_supported,
 };
 use kadrj_ui::{
     ButtonTone, DropdownOption, IconName, SegmentedOption, UiTheme, action_button, dropdown, icon,
@@ -476,9 +476,11 @@ fn view_default_zoom_group<'a>(
     )
 }
 
-#[must_use]
-pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
-    let def = KadrjConfig::default();
+fn view_pdf_settings_group<'a>(
+    app: &'a KadrjApp,
+    def: &KadrjConfig,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
     let pdf_opts = vec![
         DropdownOption::new(PdfViewMode::Single, t!("pdf.single")),
         DropdownOption::new(PdfViewMode::Continuous, t!("pdf.continuous")),
@@ -499,17 +501,13 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
             t!("settings.pdf_switcher_expanded"),
         ),
     ];
+    let reading_opts = [
+        SegmentedOption::new(PdfReadingMode::Paper, t!("pdf.reading_paper")),
+        SegmentedOption::new(PdfReadingMode::Sepia, t!("pdf.reading_sepia")),
+        SegmentedOption::new(PdfReadingMode::Night, t!("pdf.reading_night")),
+    ];
 
-    let header_group = settings_group(
-        ui,
-        Some(t!("settings.group_header").into_owned()),
-        vec![
-            view_qat_block(app, &def, ui),
-            view_title_builder_block(app, &def, ui),
-        ],
-    );
-
-    let pdf_group = settings_group(
+    settings_group(
         ui,
         Some(t!("settings.group_pdf").into_owned()),
         vec![
@@ -525,6 +523,19 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
                     Some(&app.config.viewer.pdf_view_mode),
                     Length::Fixed(ui.tokens.scaled(220.0)),
                     Message::SetPdfViewMode,
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Moon),
+                t!("settings.pdf_reading_mode"),
+                Some(t!("settings.pdf_reading_mode_desc").into_owned()),
+                app.config.viewer.pdf_reading_mode != def.viewer.pdf_reading_mode,
+                segmented_control(
+                    ui,
+                    &reading_opts,
+                    &app.config.viewer.pdf_reading_mode,
+                    Message::SetPdfReadingMode,
                 ),
             ),
             setting_row_item(
@@ -567,6 +578,19 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
                 ),
             ),
         ],
+    )
+}
+
+#[must_use]
+pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let def = KadrjConfig::default();
+    let header_group = settings_group(
+        ui,
+        Some(t!("settings.group_header").into_owned()),
+        vec![
+            view_qat_block(app, &def, ui),
+            view_title_builder_block(app, &def, ui),
+        ],
     );
 
     column![
@@ -575,7 +599,7 @@ pub fn view_viewer_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
         header_group,
         view_top_right_buttons_group(app, &def, ui),
         view_edge_nav_group(app, &def, ui),
-        pdf_group,
+        view_pdf_settings_group(app, &def, ui),
     ]
     .spacing(ui.tokens.spacing.lg)
     .width(Length::Fill)

@@ -9,6 +9,7 @@ pub mod image_io;
 pub mod jpeg_opt;
 pub mod live;
 pub mod pdf_compress;
+pub mod pdf_edit;
 pub mod pdf_merge;
 pub mod pdf_render;
 pub mod pipeline;
@@ -35,6 +36,10 @@ pub use live::{
 pub use pdf_compress::{
     PdfCompressOptions, PdfCompressOutcome, compress_pdf_bytes, compress_pdf_bytes_with_progress,
     compress_pdf_file_to_bytes, compress_pdf_file_with_progress, format_compressed_stem,
+};
+pub use pdf_edit::{
+    PdfEditError, PdfRotateOutcome, compose_pdf_rotation, rotate_pdf_page_bytes_with_progress,
+    rotate_pdf_page_file_with_progress,
 };
 pub use pdf_merge::{
     PreparedPage, compute_dpi_target_dimensions, prepare_dynamic_page_for_dpi,

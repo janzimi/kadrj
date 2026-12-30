@@ -3,7 +3,9 @@
 mod popovers;
 
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{Column, Row, Space, button, container, mouse_area, opaque, row, stack, text};
+use iced::widget::{
+    Column, Row, Space, button, container, mouse_area, opaque, row, stack, text, text_input,
+};
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector, mouse};
 use kadrj_platform::{
     ActionPlacement, EdgeNavIconStyle, EdgeNavMode, FloatingBarOrientation, UiLayoutConfig,
@@ -15,7 +17,7 @@ use kadrj_ui::{
 use kadrj_viewer::{ActionId, QatActionId, ToolActionId, actions_in_placement};
 use rust_i18n::t;
 
-use crate::app::{KadrjApp, Message, PendingBoundaryNav};
+use crate::app::{KadrjApp, Message, PdfPasswordPrompt, PendingBoundaryNav, pdf_password_input_id};
 use crate::bottom_bar::tool_icon;
 use crate::settings_view::SettingsTab;
 use crate::viewer_canvas::EdgeHoverZone;
@@ -95,18 +97,20 @@ pub(crate) const fn is_tool_supported_for_media(
                 ActiveMediaClass::Empty => false,
             }
         }
-        ToolActionId::RotateLeft
-        | ToolActionId::RotateRight
-        | ToolActionId::FlipHorizontal
+        ToolActionId::FlipHorizontal
         | ToolActionId::FlipVertical
         | ToolActionId::CropAndHorizon => matches!(media, ActiveMediaClass::Image { .. }),
-        ToolActionId::CompressResize => {
+        ToolActionId::RotateLeft | ToolActionId::RotateRight | ToolActionId::CompressResize => {
             matches!(
                 media,
                 ActiveMediaClass::Image { .. } | ActiveMediaClass::Pdf
             )
         }
-        ToolActionId::PdfTextOcr | ToolActionId::PdfStampSign => {
+        ToolActionId::PdfTextOcr
+        | ToolActionId::PdfSearch
+        | ToolActionId::PdfStampSign
+        | ToolActionId::PdfPageOrganizer
+        | ToolActionId::PdfReadingMode => {
             matches!(media, ActiveMediaClass::Pdf)
         }
     }
@@ -140,7 +144,10 @@ pub(crate) fn tool_label(tool: ToolActionId) -> String {
         ToolActionId::BatchMode => "action.batch",
         ToolActionId::ContactSheet => "action.contact_sheet",
         ToolActionId::PdfTextOcr => "action.pdf_text",
+        ToolActionId::PdfSearch => "action.pdf_search",
         ToolActionId::PdfStampSign => "action.pdf_stamp",
+        ToolActionId::PdfPageOrganizer => "action.pdf_organizer",
+        ToolActionId::PdfReadingMode => "action.pdf_reading_mode",
     };
     let base = t!(key).into_owned();
     if tool.is_planned() {
@@ -901,6 +908,102 @@ pub fn view_unsaved_edits_dialog<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element
     )
 }
 
+#[must_use]
+pub fn view_pdf_password_dialog<'a>(
+    prompt: &PdfPasswordPrompt,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let text_primary = ui.palette.text_primary.to_iced();
+    let text_muted = ui.palette.text_muted.to_iced();
+    let accent_sel = ui.palette.accent.to_iced_alpha(0.35);
+    let input_bg = ui.palette.surface_sunken.to_iced();
+    let input_border = if prompt.wrong_password {
+        ui.palette.danger.to_iced()
+    } else {
+        ui.palette.border_strong.to_iced()
+    };
+    let input_radius = ui.tokens.radius.sm;
+    let placeholder = t!("pdf.password_placeholder").into_owned();
+
+    let pw_field = text_input(&placeholder, &prompt.input)
+        .id(pdf_password_input_id())
+        .secure(true)
+        .on_input(Message::PdfPasswordChanged)
+        .on_submit(Message::PdfPasswordSubmit)
+        .size(ui.tokens.text.body)
+        .font(ui.tokens.fonts.regular)
+        .width(Length::Fill)
+        .padding(Padding::from([4.0, 2.0]))
+        .style(move |theme, status| {
+            let mut style = text_input::default(theme, status);
+            style.background = Background::Color(Color::TRANSPARENT);
+            style.border = Border::default();
+            style.value = text_primary;
+            style.placeholder = text_muted;
+            style.selection = accent_sel;
+            style
+        });
+    let pw_box = container(pw_field)
+        .width(Length::Fill)
+        .padding(Padding::from([4.0, 8.0]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(input_bg)),
+            border: Border {
+                color: input_border,
+                width: 1.0,
+                radius: input_radius.into(),
+            },
+            ..container::Style::default()
+        });
+
+    let body_text = format!("{}: «{}»", t!("pdf.password_body"), prompt.file_name);
+    let mut body = Column::new()
+        .spacing(ui.tokens.spacing.sm)
+        .push(
+            text(body_text)
+                .size(ui.tokens.text.body)
+                .color(ui.palette.text_secondary.to_iced()),
+        )
+        .push(pw_box);
+    if prompt.wrong_password {
+        body = body.push(
+            text(t!("pdf.password_wrong").into_owned())
+                .size(ui.tokens.text.caption)
+                .color(ui.palette.danger.to_iced()),
+        );
+    }
+
+    let can_submit = !prompt.input.is_empty() && !prompt.submitting;
+    let footer = row![
+        action_button(
+            ui,
+            t!("edit.cancel"),
+            None,
+            ButtonTone::Secondary,
+            Some(Message::PdfPasswordCancel),
+        ),
+        action_button(
+            ui,
+            t!("pdf.password_open"),
+            Some(IconName::Check),
+            ButtonTone::Primary,
+            can_submit.then_some(Message::PdfPasswordSubmit),
+        ),
+    ]
+    .spacing(ui.tokens.spacing.sm);
+
+    modal_dialog(
+        ui,
+        t!("pdf.password_title"),
+        body,
+        footer,
+        Some((
+            Message::PdfPasswordCancel,
+            t!("edit.unsaved_cancel").into_owned(),
+        )),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use kadrj_viewer::ToolActionId;
@@ -945,8 +1048,12 @@ mod tests {
             ToolActionId::CropAndHorizon,
             ActiveMediaClass::Pdf
         ));
-        assert!(!is_tool_supported_for_media(
+        assert!(is_tool_supported_for_media(
             ToolActionId::RotateLeft,
+            ActiveMediaClass::Pdf
+        ));
+        assert!(!is_tool_supported_for_media(
+            ToolActionId::FlipHorizontal,
             ActiveMediaClass::Pdf
         ));
         assert!(!is_tool_supported_for_media(
@@ -954,14 +1061,16 @@ mod tests {
             ActiveMediaClass::Empty
         ));
 
-        assert!(is_tool_supported_for_media(
+        for pdf_tool in [
             ToolActionId::PdfTextOcr,
-            ActiveMediaClass::Pdf
-        ));
-        assert!(!is_tool_supported_for_media(
-            ToolActionId::PdfTextOcr,
-            img_file
-        ));
+            ToolActionId::PdfSearch,
+            ToolActionId::PdfStampSign,
+            ToolActionId::PdfPageOrganizer,
+            ToolActionId::PdfReadingMode,
+        ] {
+            assert!(is_tool_supported_for_media(pdf_tool, ActiveMediaClass::Pdf));
+            assert!(!is_tool_supported_for_media(pdf_tool, img_file));
+        }
 
         assert!(is_tool_supported_for_media(
             ToolActionId::DeleteToTrash,

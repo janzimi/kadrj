@@ -14,10 +14,10 @@ use kadrj_platform::{
     EdgeNavIconStyle, EdgeNavMode, EditPanelPosition, FallbackSortField, FileManagerSort,
     FileNavBoundaryMode, FileStateStore, FileViewState, FilmstripThumbSize, FloatingBarOrientation,
     FullscreenClickNav, ImageDefaultZoom, KadrjConfig, KeymapPreset, LanguageMode,
-    NotificationCategory, PdfDefaultZoom, PdfModeSwitcherStyle, PdfViewMode, ResizerFormat,
-    ResizerResizeMode, SidebarDefaultTab, SidebarDocAutoOpen, StartupConfigLoader, ThemePreference,
-    ToastCardPreset, ToastPosition, ToastSize, ToastTextSize, ToastTextStyle, ToastTextWrap,
-    UiShadowLevel, WheelAction, WindowBehaviorMode,
+    NotificationCategory, PdfDefaultZoom, PdfModeSwitcherStyle, PdfReadingMode, PdfViewMode,
+    ResizerFormat, ResizerResizeMode, SidebarDefaultTab, SidebarDocAutoOpen, StartupConfigLoader,
+    ThemePreference, ToastCardPreset, ToastPosition, ToastSize, ToastTextSize, ToastTextStyle,
+    ToastTextWrap, UiShadowLevel, WheelAction, WindowBehaviorMode,
 };
 use kadrj_resizer::{OutputFormat, ResizeMode};
 use kadrj_ui::{IconName, ToastDelta, ToastTone};
@@ -36,7 +36,7 @@ use crate::pdf_compress_flow::{
 };
 use crate::pdf_export_flow::PdfExportCompletedResult;
 use crate::progress::ProgressOverlayTracker;
-use crate::rotate_flow::RotateSaveResult;
+use crate::rotate_flow::{PdfRotateSaveResult, RotateSaveResult};
 use crate::settings_view::SettingsTab;
 use crate::viewer_canvas::{CanvasEvent, EdgeHoverZone};
 
@@ -46,6 +46,7 @@ pub(crate) const GPU_SYNC_UPLOAD_LIMIT: usize = 1_500_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverKind {
     File,
+    Edit,
     Qat,
     Zoom,
     PdfModes,
@@ -77,6 +78,7 @@ pub enum Message {
     PageInputSubmit,
     SetZoomPercent(u32),
     SetPdfViewMode(PdfViewMode),
+    SetPdfReadingMode(PdfReadingMode),
     SetPdfModeSwitcherStyle(PdfModeSwitcherStyle),
     TogglePdfCoverSeparate,
     TogglePdfHighlightCurrentPage,
@@ -123,6 +125,7 @@ pub enum Message {
     ToggleDeleteDontAskAgain,
     ConfirmDeleteToTrash,
     ConfirmDeleteTiffPage,
+    DeleteCurrentTiffPage,
     CancelDeleteToTrash,
     RunToolAction(ToolActionId),
     ToggleSlideshow,
@@ -263,12 +266,14 @@ pub enum Message {
     },
     PdfPageAllocated {
         generation: u64,
+        reading_mode: PdfReadingMode,
         key: PdfRenderKey,
         handle: ImageHandle,
         allocation: Option<Allocation>,
     },
     PdfRegionAllocated {
         generation: u64,
+        reading_mode: PdfReadingMode,
         key: PdfRegionKey,
         handle: ImageHandle,
         allocation: Option<Allocation>,
@@ -280,6 +285,7 @@ pub enum Message {
     SaveAsDialogPicked(Option<PathBuf>),
     EditSaveCompleted(EditSaveResult),
     RotateSaveCompleted(RotateSaveResult),
+    PdfRotateSaveCompleted(PdfRotateSaveResult),
     TiffPageDeleteCompleted(TiffPageDeleteResult),
     CompressEstimateReady(CompressEstimateResult),
     CompressPreviewAllocated {
@@ -379,6 +385,10 @@ pub enum Message {
     PdfExportCommit,
     PdfExportTargetPicked(Option<PathBuf>),
     PdfExportCompleted(PdfExportCompletedResult),
+    PdfPasswordChanged(String),
+    PdfPasswordSubmit,
+    PdfPasswordCancel,
+    ReopenPdfPasswordPrompt,
 }
 
 pub(super) struct BgScanResult {
@@ -611,6 +621,23 @@ pub(crate) struct PendingBoundaryNav {
     pub(crate) file_name: String,
     pub(crate) target_page: TargetPage,
     pub(crate) forward: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PdfPasswordPrompt {
+    pub(crate) path: PathBuf,
+    pub(crate) file_name: String,
+    pub(crate) input: String,
+    pub(crate) attempted_password: Option<String>,
+    pub(crate) wrong_password: bool,
+    pub(crate) submitting: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PdfAuthState {
+    pub(crate) passwords: HashMap<String, String>,
+    pub(crate) prompt: Option<PdfPasswordPrompt>,
+    pub(crate) password_needed: bool,
 }
 
 pub(crate) struct TiffRuntime {

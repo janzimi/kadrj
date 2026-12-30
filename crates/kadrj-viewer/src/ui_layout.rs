@@ -8,33 +8,39 @@ pub const SEPARATOR_ITEM: &str = "|";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolActionId {
     Properties,
+    BatchMode,
     DeleteToTrash,
     RotateLeft,
     RotateRight,
     FlipHorizontal,
     FlipVertical,
     CropAndHorizon,
-    CompressResize,
-    BatchMode,
-    ContactSheet,
-    PdfTextOcr,
     PdfStampSign,
+    CompressResize,
+    PdfTextOcr,
+    PdfSearch,
+    PdfPageOrganizer,
+    PdfReadingMode,
+    ContactSheet,
 }
 
 impl ToolActionId {
     pub const ALL: &'static [Self] = &[
         Self::Properties,
+        Self::BatchMode,
         Self::DeleteToTrash,
         Self::RotateLeft,
         Self::RotateRight,
         Self::FlipHorizontal,
         Self::FlipVertical,
         Self::CropAndHorizon,
-        Self::CompressResize,
-        Self::BatchMode,
-        Self::ContactSheet,
-        Self::PdfTextOcr,
         Self::PdfStampSign,
+        Self::CompressResize,
+        Self::PdfTextOcr,
+        Self::PdfSearch,
+        Self::PdfPageOrganizer,
+        Self::PdfReadingMode,
+        Self::ContactSheet,
     ];
 
     #[must_use]
@@ -51,7 +57,10 @@ impl ToolActionId {
             Self::BatchMode => "batch",
             Self::ContactSheet => "contact_sheet",
             Self::PdfTextOcr => "pdf_text",
+            Self::PdfSearch => "pdf_search",
             Self::PdfStampSign => "pdf_stamp",
+            Self::PdfPageOrganizer => "pdf_organizer",
+            Self::PdfReadingMode => "pdf_reading_mode",
         }
     }
 
@@ -70,17 +79,18 @@ impl ToolActionId {
     #[must_use]
     pub const fn default_placement(self) -> ActionPlacement {
         match self {
-            Self::Properties | Self::DeleteToTrash => ActionPlacement::Right,
+            Self::Properties | Self::BatchMode | Self::DeleteToTrash => ActionPlacement::Right,
             Self::RotateLeft
             | Self::RotateRight
             | Self::FlipHorizontal
             | Self::FlipVertical
             | Self::CropAndHorizon
-            | Self::CompressResize => ActionPlacement::Floating,
-            // Future v0.4+ tools stay hidden by default until explicitly enabled in settings.
-            Self::BatchMode | Self::ContactSheet | Self::PdfTextOcr | Self::PdfStampSign => {
-                ActionPlacement::Hidden
-            }
+            | Self::PdfStampSign
+            | Self::CompressResize
+            | Self::PdfTextOcr
+            | Self::PdfSearch => ActionPlacement::Floating,
+            Self::PdfPageOrganizer | Self::PdfReadingMode => ActionPlacement::More,
+            Self::ContactSheet => ActionPlacement::Hidden,
         }
     }
 
@@ -88,7 +98,12 @@ impl ToolActionId {
     pub const fn is_planned(self) -> bool {
         matches!(
             self,
-            Self::BatchMode | Self::ContactSheet | Self::PdfTextOcr | Self::PdfStampSign
+            Self::BatchMode
+                | Self::ContactSheet
+                | Self::PdfTextOcr
+                | Self::PdfSearch
+                | Self::PdfStampSign
+                | Self::PdfPageOrganizer
         )
     }
 }
@@ -425,9 +440,16 @@ mod tests {
         let mut cfg = UiLayoutConfig::default();
         assert_eq!(
             actions_in_placement(&cfg, ActionPlacement::Right),
-            vec![ToolActionId::Properties, ToolActionId::DeleteToTrash]
+            vec![
+                ToolActionId::Properties,
+                ToolActionId::BatchMode,
+                ToolActionId::DeleteToTrash,
+            ]
         );
-        assert_eq!(actions_in_placement(&cfg, ActionPlacement::More), vec![]);
+        assert_eq!(
+            actions_in_placement(&cfg, ActionPlacement::More),
+            vec![ToolActionId::PdfPageOrganizer, ToolActionId::PdfReadingMode]
+        );
         assert_eq!(
             actions_in_placement(&cfg, ActionPlacement::Floating),
             vec![
@@ -436,14 +458,20 @@ mod tests {
                 ToolActionId::FlipHorizontal,
                 ToolActionId::FlipVertical,
                 ToolActionId::CropAndHorizon,
+                ToolActionId::PdfStampSign,
                 ToolActionId::CompressResize,
+                ToolActionId::PdfTextOcr,
+                ToolActionId::PdfSearch,
             ]
         );
         assert_eq!(
-            effective_action_placement(&cfg, ToolActionId::BatchMode),
+            effective_action_placement(&cfg, ToolActionId::ContactSheet),
             ActionPlacement::Hidden
         );
         assert!(ToolActionId::BatchMode.is_planned());
+        assert!(ToolActionId::PdfSearch.is_planned());
+        assert!(ToolActionId::PdfPageOrganizer.is_planned());
+        assert!(!ToolActionId::PdfReadingMode.is_planned());
         assert!(!ToolActionId::CompressResize.is_planned());
 
         cfg.floating_toolbar_enabled = false;
@@ -455,7 +483,12 @@ mod tests {
                 ToolActionId::FlipHorizontal,
                 ToolActionId::FlipVertical,
                 ToolActionId::CropAndHorizon,
+                ToolActionId::PdfStampSign,
                 ToolActionId::CompressResize,
+                ToolActionId::PdfTextOcr,
+                ToolActionId::PdfSearch,
+                ToolActionId::PdfPageOrganizer,
+                ToolActionId::PdfReadingMode,
             ]
         );
 
@@ -467,7 +500,11 @@ mod tests {
         ));
         assert_eq!(
             actions_in_placement(&cfg, ActionPlacement::Right),
-            vec![ToolActionId::DeleteToTrash, ToolActionId::Properties]
+            vec![
+                ToolActionId::Properties,
+                ToolActionId::DeleteToTrash,
+                ToolActionId::BatchMode,
+            ]
         );
 
         assert!(reorder_tool_action(
@@ -490,6 +527,10 @@ mod tests {
         assert_eq!(ordered_tool_actions(&cfg), ToolActionId::ALL);
         assert_eq!(
             effective_action_placement(&cfg, ToolActionId::BatchMode),
+            ActionPlacement::Right
+        );
+        assert_eq!(
+            effective_action_placement(&cfg, ToolActionId::ContactSheet),
             ActionPlacement::Hidden
         );
         assert_eq!(

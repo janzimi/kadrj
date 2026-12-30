@@ -1,27 +1,48 @@
 //! PDF layout, viewport scrolling, zoom anchoring, page/region caching, and `PdfPageCache` polling.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use iced::widget::image::{Allocation, Handle as ImageHandle, allocate as allocate_image};
+use iced::widget::{Id, operation};
 use iced::{Point, Size, Task};
 use kadrj_pdf::{
-    DEFAULT_THUMB_WIDTH, MAX_REGION_DIM, PdfCacheEvent, PdfDocumentInfo, PdfPageMetric,
+    DEFAULT_THUMB_WIDTH, MAX_REGION_DIM, PdfCacheEvent, PdfDocumentInfo, PdfError, PdfPageMetric,
     PdfRegionKey, PdfRenderKey, PdfRgbaPage, WIDTH_BUCKET_STEP, build_layout,
 };
-use kadrj_platform::PdfViewMode;
+use kadrj_platform::{PdfReadingMode, PdfViewMode, normalize_file_state_key};
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{ImageFitter, ReservedSpace, TargetPage, ViewportSize};
+use rust_i18n::t;
 
 use crate::viewer_canvas::{PDF_VIEWPORT_PADDING, pdf_layout_origin};
 
-use super::{KadrjApp, Message, PDF_RESERVED};
+use super::{KadrjApp, Message, PDF_RESERVED, PdfPasswordPrompt};
 
 pub(super) const PDF_ZOOM_DEBOUNCE_MS: u64 = 180;
 const PDF_INTERACTIVE_MAX_SIDE: u32 = 1920;
 const PDF_REGION_DEBOUNCE_MS: u64 = 90;
 const PDF_REGION_SUPERSAMPLE: f32 = 1.5;
 const PDF_REGION_OVERSCAN_PX: f32 = 96.0;
+
+#[must_use]
+pub(crate) fn pdf_password_input_id() -> Id {
+    Id::new("kadrj_pdf_password_input")
+}
+
+fn focus_pdf_password_input() -> Task<Message> {
+    operation::focus(pdf_password_input_id())
+}
+
+#[must_use]
+pub(crate) const fn pdf_reading_mode_label_key(mode: PdfReadingMode) -> &'static str {
+    match mode {
+        PdfReadingMode::Paper => "pdf.reading_paper",
+        PdfReadingMode::Sepia => "pdf.reading_sepia",
+        PdfReadingMode::Night => "pdf.reading_night",
+    }
+}
 
 impl KadrjApp {
     pub(super) fn clear_pdf_buffers(&mut self) {
@@ -40,15 +61,181 @@ impl KadrjApp {
         self.pdf_region_debounce = None;
     }
 
+    fn invalidate_pdf_pages_for_reading_mode(&mut self) {
+        self.pdf_rendered_widths.clear();
+        self.pdf_allocating.clear();
+        self.pdf_last_request.clear();
+        self.pdf_regions.clear();
+        self.pdf_region_allocs.clear();
+        self.pdf_last_region_request.clear();
+        self.pdf_region_allocating.clear();
+        self.pdf_region_debounce = None;
+    }
+
+    pub(crate) fn set_pdf_reading_mode(
+        &mut self,
+        mode: PdfReadingMode,
+        show_osd: bool,
+    ) -> Task<Message> {
+        self.close_all_menus_and_popovers();
+        let changed = self.config.viewer.pdf_reading_mode != mode;
+        self.config.viewer.pdf_reading_mode = mode;
+        if show_osd {
+            self.show_osd(format!(
+                "{}: {}",
+                t!("action.pdf_reading_mode"),
+                t!(pdf_reading_mode_label_key(mode))
+            ));
+        }
+        if !changed {
+            return Task::none();
+        }
+        self.persist();
+        self.pdf_cache.set_reading_mode(mode);
+        self.invalidate_pdf_pages_for_reading_mode();
+        if self.pdf_info.is_some() {
+            let pages_task = self.sync_pdf_visible_pages(true);
+            self.sync_pdf_highres_regions();
+            return pages_task;
+        }
+        Task::none()
+    }
+
+    pub(crate) fn cycle_pdf_reading_mode(&mut self) -> Task<Message> {
+        let next = self.config.viewer.pdf_reading_mode.cycle();
+        self.set_pdf_reading_mode(next, true)
+    }
+
+    pub(super) fn sync_pdf_reading_mode_after_reset(&mut self) {
+        self.pdf_cache
+            .set_reading_mode(self.config.viewer.pdf_reading_mode);
+        if self.pdf_info.is_some() {
+            self.invalidate_pdf_pages_for_reading_mode();
+            self.pdf_zoom_debounce = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn session_pdf_password(&self, path: &Path) -> Option<String> {
+        let key = normalize_file_state_key(path);
+        self.pdf_auth.passwords.get(&key).cloned()
+    }
+
+    pub(super) fn handle_pdf_password_changed(&mut self, value: String) {
+        if let Some(prompt) = self.pdf_auth.prompt.as_mut() {
+            prompt.input = value;
+            prompt.wrong_password = false;
+        }
+    }
+
+    pub(super) fn submit_pdf_password(&mut self) -> Task<Message> {
+        let Some(prompt) = self.pdf_auth.prompt.as_mut() else {
+            return Task::none();
+        };
+        if prompt.input.is_empty() || prompt.submitting {
+            return Task::none();
+        }
+        let path = prompt.path.clone();
+        let password = prompt.input.clone();
+        prompt.attempted_password = Some(password.clone());
+        prompt.submitting = true;
+        prompt.wrong_password = false;
+        self.is_loading = true;
+        self.load_error = None;
+        self.pdf_generation = self
+            .pdf_cache
+            .open_document_with_password(path, Some(password));
+        Task::none()
+    }
+
+    pub(super) fn cancel_pdf_password_prompt(&mut self) {
+        if self.pdf_auth.prompt.take().is_some() {
+            self.is_loading = false;
+            self.pdf_auth.password_needed = true;
+            self.load_error = Some(t!("pdf.password_required").into_owned());
+            self.sync_win32_chrome();
+        }
+    }
+
+    pub(super) fn reopen_pdf_password_prompt(&mut self) -> Task<Message> {
+        let Some(path) = self.active_path.clone() else {
+            return Task::none();
+        };
+        let file_name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        self.load_error = None;
+        self.pdf_auth.prompt = Some(PdfPasswordPrompt {
+            path,
+            file_name,
+            input: String::new(),
+            attempted_password: None,
+            wrong_password: false,
+            submitting: false,
+        });
+        self.sync_win32_chrome();
+        focus_pdf_password_input()
+    }
+
+    fn handle_pdf_password_required(&mut self, path: PathBuf, tasks: &mut Vec<Task<Message>>) {
+        self.is_loading = false;
+        self.frame_state.stale_visual = None;
+        self.load_error = None;
+        self.edit.active_tool = None;
+        self.compress.close_panel();
+        self.edit.pending_reopen_mode = None;
+        self.maybe_restore_sidebar_after_edit();
+        self.pdf_auth.password_needed = true;
+        self.pdf_auth
+            .passwords
+            .remove(&normalize_file_state_key(&path));
+        if let Some(prompt) = self.pdf_auth.prompt.as_mut()
+            && normalize_file_state_key(&prompt.path) == normalize_file_state_key(&path)
+        {
+            prompt.submitting = false;
+            prompt.wrong_password = true;
+            prompt.input.clear();
+            prompt.attempted_password = None;
+            tasks.push(focus_pdf_password_input());
+            return;
+        }
+        let file_name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        self.pdf_auth.prompt = Some(PdfPasswordPrompt {
+            path,
+            file_name,
+            input: String::new(),
+            attempted_password: None,
+            wrong_password: false,
+            submitting: false,
+        });
+        self.sync_win32_chrome();
+        tasks.push(focus_pdf_password_input());
+    }
+
+    fn handle_pdf_document_failed(&mut self, error: &PdfError) {
+        self.is_loading = false;
+        self.pdf_auth.prompt = None;
+        self.pdf_auth.password_needed = false;
+        self.load_error = Some(error.to_string());
+        self.frame_state.stale_visual = None;
+        self.edit.active_tool = None;
+        self.compress.close_panel();
+        self.edit.pending_reopen_mode = None;
+        self.maybe_restore_sidebar_after_edit();
+        self.sync_win32_chrome();
+    }
+
     pub(crate) fn reopen_pdf_handle_silently(&mut self) {
         if let Some(path) = self.active_path.clone()
             && self.pdf_info.is_some()
         {
-            self.pdf_generation = self.pdf_cache.open_document(path);
+            let password = self.session_pdf_password(&path);
+            self.pdf_generation = self.pdf_cache.open_document_with_password(path, password);
         }
     }
 
-    pub(super) fn sync_pdf_fitter_for_mode(&mut self) {
+    pub(crate) fn sync_pdf_fitter_for_mode(&mut self) {
         let Some(info) = &self.pdf_info else {
             return;
         };
@@ -73,7 +260,7 @@ impl KadrjApp {
             .set_content_size(content_w.round() as u32, h.round() as u32);
     }
 
-    pub(super) fn clamp_pdf_scroll(&mut self) {
+    pub(crate) fn clamp_pdf_scroll(&mut self) {
         let Some(layout) = &self.pdf_layout else {
             self.pdf_scroll_x = 0.0;
             self.pdf_scroll_y = 0.0;
@@ -86,7 +273,7 @@ impl KadrjApp {
         self.pdf_scroll_y = self.pdf_scroll_y.clamp(0.0, max_y);
     }
 
-    pub(super) fn rebuild_pdf_layout_only(&mut self) {
+    pub(crate) fn rebuild_pdf_layout_only(&mut self) {
         let Some(info) = &self.pdf_info else {
             return;
         };
@@ -245,9 +432,11 @@ impl KadrjApp {
         let handle = ImageHandle::from_rgba(page.width, page.height, page.pixels.clone());
         let alloc_handle = handle.clone();
         let generation = self.pdf_generation;
+        let reading_mode = self.config.viewer.pdf_reading_mode;
         tasks.push(
             allocate_image(alloc_handle).map(move |res| Message::PdfPageAllocated {
                 generation,
+                reading_mode,
                 key,
                 handle: handle.clone(),
                 allocation: res.ok(),
@@ -262,6 +451,14 @@ impl KadrjApp {
         keys: &mut Vec<PdfRenderKey>,
         tasks: &mut Vec<Task<Message>>,
     ) {
+        if self
+            .rotate
+            .pdf_preview
+            .as_ref()
+            .is_some_and(|preview| preview.page_index == idx)
+        {
+            return;
+        }
         let Some(metric) = self
             .pdf_info
             .as_ref()
@@ -538,6 +735,14 @@ impl KadrjApp {
             self.pdf_thumbs.insert(key.page_index, handle);
             return;
         }
+        if self
+            .rotate
+            .pdf_preview
+            .as_ref()
+            .is_some_and(|preview| preview.page_index == key.page_index)
+        {
+            return;
+        }
         let is_requested = self.pdf_last_request.contains(&key);
         let missing = !self.pdf_rendered.contains_key(&key.page_index);
         let same_width = self.pdf_rendered_widths.get(&key.page_index) == Some(&key.width_bucket);
@@ -552,9 +757,21 @@ impl KadrjApp {
         tasks: &mut Vec<Task<Message>>,
     ) {
         self.is_loading = false;
+        self.pdf_auth.password_needed = false;
+        if let Some(prompt) = self.pdf_auth.prompt.take() {
+            if let Some(password) = prompt.attempted_password {
+                self.pdf_auth
+                    .passwords
+                    .insert(normalize_file_state_key(&prompt.path), password);
+            }
+            self.sync_win32_chrome();
+        }
         if self.pdf_info.is_some() {
             self.pdf_info = Some(info);
             self.pdf_last_region_request.clear();
+            self.sync_pdf_fitter_for_mode();
+            self.rebuild_pdf_layout_only();
+            self.clamp_pdf_scroll();
             tasks.push(self.sync_pdf_visible_pages(true));
             self.sync_pdf_highres_regions();
             return;
@@ -619,15 +836,15 @@ impl KadrjApp {
                     self.handle_pdf_document_opened(info, tasks);
                 }
                 PdfCacheEvent::DocumentFailed {
-                    generation, error, ..
+                    generation,
+                    path,
+                    error,
                 } if generation == self.pdf_generation => {
-                    self.is_loading = false;
-                    self.load_error = Some(error.to_string());
-                    self.frame_state.stale_visual = None;
-                    self.edit.active_tool = None;
-                    self.compress.close_panel();
-                    self.edit.pending_reopen_mode = None;
-                    self.maybe_restore_sidebar_after_edit();
+                    if error == PdfError::PasswordProtected {
+                        self.handle_pdf_password_required(path, tasks);
+                    } else {
+                        self.handle_pdf_document_failed(&error);
+                    }
                 }
                 PdfCacheEvent::PageReady {
                     generation,
@@ -647,9 +864,11 @@ impl KadrjApp {
                         let handle =
                             ImageHandle::from_rgba(page.width, page.height, page.pixels.clone());
                         let alloc_handle = handle.clone();
+                        let reading_mode = self.config.viewer.pdf_reading_mode;
                         tasks.push(allocate_image(alloc_handle).map(move |res| {
                             Message::PdfRegionAllocated {
                                 generation,
+                                reading_mode,
                                 key,
                                 handle: handle.clone(),
                                 allocation: res.ok(),
@@ -691,12 +910,14 @@ impl KadrjApp {
     pub(super) fn handle_pdf_page_allocated(
         &mut self,
         generation: u64,
+        reading_mode: PdfReadingMode,
         key: PdfRenderKey,
         handle: ImageHandle,
         allocation: Option<Allocation>,
     ) {
-        self.pdf_allocating.remove(&key);
-        if generation == self.pdf_generation {
+        if generation == self.pdf_generation && reading_mode == self.config.viewer.pdf_reading_mode
+        {
+            self.pdf_allocating.remove(&key);
             self.pdf_rendered.insert(key.page_index, handle);
             self.pdf_rendered_widths
                 .insert(key.page_index, key.width_bucket);
@@ -715,12 +936,16 @@ impl KadrjApp {
     pub(super) fn handle_pdf_region_allocated(
         &mut self,
         generation: u64,
+        reading_mode: PdfReadingMode,
         key: PdfRegionKey,
         handle: ImageHandle,
         allocation: Option<Allocation>,
     ) {
-        self.pdf_region_allocating.remove(&key);
-        if generation == self.pdf_generation && self.pdf_last_region_request.contains(&key) {
+        if generation == self.pdf_generation
+            && reading_mode == self.config.viewer.pdf_reading_mode
+            && self.pdf_last_region_request.contains(&key)
+        {
+            self.pdf_region_allocating.remove(&key);
             self.pdf_regions
                 .insert(key.page_index, (handle, key.region_uv()));
             if let Some(gpu_alloc) = allocation {

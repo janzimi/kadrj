@@ -78,7 +78,9 @@ pub fn top_bar_chrome_metrics(app: &KadrjApp, ui: &UiTheme) -> Win32ChromeMetric
         max_btn_right_offset: if custom_controls { ctrl_w } else { 0.0 },
         max_btn_width: if custom_controls { ctrl_w } else { 0.0 },
         fullscreen: app.fullscreen,
-        overlay_active: app.active_popover.is_some() || app.settings_open,
+        overlay_active: app.active_popover.is_some()
+            || app.settings_open
+            || app.pdf_auth.prompt.is_some(),
     }
 }
 
@@ -310,13 +312,13 @@ fn build_inline_menu_zone<'a>(
         Message::OpenTopSubmenu(PopoverKind::File),
     ))
     .on_enter(Message::TopMenuSubHover(Some(PopoverKind::File)));
-    let batch_btn = mouse_area(inline_menu_button(
+    let edit_btn = mouse_area(inline_menu_button(
         ui,
-        t!("menu.batch"),
-        false,
-        Message::RunToolAction(kadrj_viewer::ToolActionId::BatchMode),
+        t!("menu.edit"),
+        app.active_popover == Some(PopoverKind::Edit),
+        Message::OpenTopSubmenu(PopoverKind::Edit),
     ))
-    .on_enter(Message::TopMenuSubHover(None));
+    .on_enter(Message::TopMenuSubHover(Some(PopoverKind::Edit)));
     let settings_btn = mouse_area(inline_menu_button(
         ui,
         t!("menu.settings"),
@@ -333,7 +335,7 @@ fn build_inline_menu_zone<'a>(
     .on_enter(Message::TopMenuSubHover(Some(PopoverKind::Help)));
 
     let menu_box = container(
-        row![hamburger_btn, file_btn, batch_btn, settings_btn, help_btn]
+        row![hamburger_btn, file_btn, edit_btn, settings_btn, help_btn]
             .spacing(2)
             .align_y(Vertical::Center),
     )

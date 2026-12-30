@@ -297,6 +297,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::Viewer,
+        title_key: "settings.pdf_reading_mode",
+        desc_key: Some("settings.pdf_reading_mode_desc"),
+        keywords: "pdf reading mode paper sepia night dark invert режим чтения бумага сепия ночь",
+    },
+    SearchEntry {
+        tab: SettingsTab::Viewer,
         title_key: "settings.edge_nav_mode",
         desc_key: Some("settings.edge_nav_mode_desc"),
         keywords: "arrows edge overlay chevron triangle backdrop shadow стрелки края значки подложка тень",
@@ -537,6 +543,7 @@ fn viewer_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.viewer.pdf_view_mode != def.viewer.pdf_view_mode)
         + usize::from(cfg.viewer.pdf_mode_switcher_style != def.viewer.pdf_mode_switcher_style)
         + usize::from(cfg.viewer.pdf_cover_separate != def.viewer.pdf_cover_separate)
+        + usize::from(cfg.viewer.pdf_reading_mode != def.viewer.pdf_reading_mode)
         + usize::from(
             cfg.viewer.pdf_highlight_current_page != def.viewer.pdf_highlight_current_page,
         )
@@ -730,6 +737,7 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.viewer.pdf_mode_switcher_style = def.viewer.pdf_mode_switcher_style;
             cfg.viewer.pdf_cover_separate = def.viewer.pdf_cover_separate;
             cfg.viewer.pdf_highlight_current_page = def.viewer.pdf_highlight_current_page;
+            cfg.viewer.pdf_reading_mode = def.viewer.pdf_reading_mode;
             cfg.viewer.edge_nav_mode = def.viewer.edge_nav_mode;
             cfg.viewer.edge_nav_backdrop = def.viewer.edge_nav_backdrop;
             cfg.viewer.edge_nav_shadow = def.viewer.edge_nav_shadow;
@@ -1182,7 +1190,8 @@ pub fn view_settings_overlay<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a,
 #[cfg(test)]
 mod tests {
     use kadrj_platform::{
-        AppNotificationMode, KadrjConfig, LanguageMode, ThemePreference, ToastPosition,
+        AppNotificationMode, KadrjConfig, LanguageMode, PdfReadingMode, ThemePreference,
+        ToastPosition,
     };
 
     use crate::app::apply_locale;
@@ -1198,6 +1207,7 @@ mod tests {
         cfg.language = LanguageMode::En;
         cfg.viewer.loop_folder = true;
         cfg.theme = ThemePreference::Light;
+        cfg.viewer.pdf_reading_mode = PdfReadingMode::Night;
         cfg.resizer.quality = 80;
         cfg.resizer.pdf_compress_dpi = 200;
         cfg.resizer.pdf_export_dpi = 300;
@@ -1210,9 +1220,12 @@ mod tests {
 
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 2);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Viewer), 1);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 7);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Notifications), 2);
 
+        reset_tab_defaults(&mut cfg, SettingsTab::Viewer);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Viewer), 0);
         reset_tab_defaults(&mut cfg, SettingsTab::Compression);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 0);
         reset_tab_defaults(&mut cfg, SettingsTab::Notifications);
@@ -1237,6 +1250,8 @@ mod tests {
                 .iter()
                 .any(|e| e.tab == SettingsTab::Notifications)
         );
+        let sepia_hits = filter_search_entries("сепия");
+        assert!(sepia_hits.iter().any(|e| e.tab == SettingsTab::Viewer));
 
         apply_locale(LanguageMode::En);
         let pdf_hits = filter_search_entries("pdf");

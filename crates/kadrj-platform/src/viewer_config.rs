@@ -86,6 +86,26 @@ pub enum PdfModeSwitcherStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PdfReadingMode {
+    #[default]
+    Paper,
+    Sepia,
+    Night,
+}
+
+impl PdfReadingMode {
+    #[must_use]
+    pub const fn cycle(self) -> Self {
+        match self {
+            Self::Paper => Self::Sepia,
+            Self::Sepia => Self::Night,
+            Self::Night => Self::Paper,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WheelAction {
     #[default]
     Zoom,
@@ -374,6 +394,8 @@ pub struct ViewerConfig {
     pub pdf_mode_switcher_style: PdfModeSwitcherStyle,
     pub pdf_cover_separate: bool,
     pub pdf_highlight_current_page: bool,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub pdf_reading_mode: PdfReadingMode,
     pub slideshow_interval_secs: u16,
     pub slideshow_loop: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
@@ -427,6 +449,7 @@ impl Default for ViewerConfig {
             pdf_mode_switcher_style: PdfModeSwitcherStyle::DropdownHover,
             pdf_cover_separate: true,
             pdf_highlight_current_page: true,
+            pdf_reading_mode: PdfReadingMode::Paper,
             slideshow_interval_secs: DEFAULT_SLIDESHOW_INTERVAL_SECS,
             slideshow_loop: true,
             wheel_image: WheelAction::Zoom,
@@ -637,8 +660,8 @@ mod tests {
         MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS,
         MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT,
         MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom, PdfModeSwitcherStyle,
-        PdfViewMode, SidebarDefaultTab, SidebarDocAutoOpen, UiLayoutConfig, UiShadowLevel,
-        ViewerConfig, WheelAction, WindowBehaviorMode,
+        PdfReadingMode, PdfViewMode, SidebarDefaultTab, SidebarDocAutoOpen, UiLayoutConfig,
+        UiShadowLevel, ViewerConfig, WheelAction, WindowBehaviorMode,
     };
 
     #[test]
@@ -673,6 +696,10 @@ mod tests {
         );
         assert!(def.pdf_cover_separate);
         assert!(def.pdf_highlight_current_page);
+        assert_eq!(def.pdf_reading_mode, PdfReadingMode::Paper);
+        assert_eq!(PdfReadingMode::Paper.cycle(), PdfReadingMode::Sepia);
+        assert_eq!(PdfReadingMode::Sepia.cycle(), PdfReadingMode::Night);
+        assert_eq!(PdfReadingMode::Night.cycle(), PdfReadingMode::Paper);
         assert!(def.taskbar_progress);
 
         let clamped = ViewerConfig {
