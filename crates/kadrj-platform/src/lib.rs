@@ -56,8 +56,13 @@ pub use notification_config::{
 };
 pub use sys_mem::{
     BUDGET_HIGH_RAM_BYTES, BUDGET_LOW_RAM_BYTES, BUDGET_MID_RAM_BYTES, BUDGET_UNKNOWN_RAM_BYTES,
-    detect_preloader_budget_bytes, parse_proc_meminfo_mib, recommended_preloader_budget_bytes,
-    total_memory_mib,
+    PDF_CACHE_HIGH_RAM_BYTES, PDF_CACHE_LOW_RAM_BYTES, PDF_CACHE_MID_RAM_BYTES,
+    PDF_CACHE_UNKNOWN_RAM_BYTES, PDF_MAX_SIDE_HIGH_RAM, PDF_MAX_SIDE_LOW_RAM,
+    PDF_RENDERED_HIGH_RAM_BYTES, PDF_RENDERED_LOW_RAM_BYTES, detect_pdf_cache_budget_bytes,
+    detect_pdf_max_interactive_side, detect_pdf_rendered_budget_bytes,
+    detect_preloader_budget_bytes, parse_proc_meminfo_mib, recommended_pdf_cache_budget_bytes,
+    recommended_pdf_max_interactive_side, recommended_pdf_rendered_budget_bytes,
+    recommended_preloader_budget_bytes, total_memory_mib,
 };
 pub use system_prefs::{
     DarkVariant, SystemPrefs, SystemTheme, ThemePreference, detect_reduced_motion,

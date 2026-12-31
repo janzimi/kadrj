@@ -10,7 +10,7 @@ use iced::widget::canvas::{
 };
 use iced::widget::image::{FilterMethod, Handle as ImageHandle};
 use iced::{Color, Event, Point, Rectangle, Renderer, Size, Theme, mouse};
-use kadrj_pdf::{PdfDocumentLayout, PdfPageTextLayer, PdfSearchMatch};
+use kadrj_pdf::{PdfDocumentLayout, PdfLayoutPage, PdfPageTextLayer, PdfSearchMatch};
 use kadrj_platform::viewer_config::PdfHighlightColor;
 use kadrj_platform::{BackdropMode, PdfReadingMode};
 use kadrj_ui::UiTheme;
@@ -103,9 +103,11 @@ pub struct PdfDrawData<'a> {
     pub layout: &'a PdfDocumentLayout,
     pub scroll_x: f32,
     pub scroll_y: f32,
+    pub scale_factor: f32,
     pub rendered_pages: &'a HashMap<usize, ImageHandle>,
     pub thumb_pages: &'a HashMap<usize, ImageHandle>,
     pub region_overlays: &'a HashMap<usize, (ImageHandle, [f32; 4])>,
+    pub rendered_sizes: &'a HashMap<usize, (u32, u32)>,
     pub preview_page: Option<(usize, &'a ImageHandle)>,
     pub text_layers: &'a HashMap<usize, Arc<PdfPageTextLayer>>,
     pub text_select_enabled: bool,
@@ -116,6 +118,7 @@ pub struct PdfOverlayData<'a> {
     pub layout: &'a PdfDocumentLayout,
     pub scroll_x: f32,
     pub scroll_y: f32,
+    pub scale_factor: f32,
     pub current_page: usize,
     pub highlight_current_page: bool,
     pub current_page_color: PdfHighlightColor,
@@ -298,6 +301,29 @@ pub fn pdf_layout_origin(
         PDF_VIEWPORT_PADDING - scroll.1
     };
     (origin_x, origin_y)
+}
+
+#[must_use]
+pub(crate) fn snap_pdf_page_rect(
+    bounds_pos: Point,
+    origin: (f32, f32),
+    page: &PdfLayoutPage,
+    scale: f32,
+) -> (Rectangle, u32, u32) {
+    let s = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+    let phys_left = ((bounds_pos.x + origin.0 + page.left) * s).round();
+    let phys_top = ((bounds_pos.y + origin.1 + page.top) * s).round();
+    let phys_w = (page.width * s).round().max(1.0);
+    let phys_h = (page.height * s).round().max(1.0);
+    let rect = Rectangle::new(
+        Point::new(phys_left / s - bounds_pos.x, phys_top / s - bounds_pos.y),
+        Size::new(phys_w / s, phys_h / s),
+    );
+    (rect, phys_w as u32, phys_h as u32)
 }
 
 fn pdf_selection_fill(ui: &UiTheme, mode: PdfReadingMode, preset: PdfHighlightColor) -> Color {
@@ -496,27 +522,30 @@ fn draw_pdf_text_selection(
     }
 }
 
-fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDrawData<'_>) {
-    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
+fn draw_pdf_content(frame: &mut Frame, bounds: Rectangle, ui: &UiTheme, pdf: &PdfDrawData<'_>) {
+    let size = bounds.size();
+    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, size, (pdf.scroll_x, pdf.scroll_y));
+    let scale = if pdf.scale_factor.is_finite() && pdf.scale_factor > 0.25 {
+        pdf.scale_factor
+    } else {
+        1.0
+    };
 
     let shadow_color = Color::from_rgba(0.0, 0.0, 0.0, 0.28);
     let placeholder_bg = ui.palette.surface_sunken.to_iced();
 
     for row in &pdf.layout.rows {
         let row_y = origin_y + row.top;
-        if row_y + row.height < -40.0 || row_y > bounds.height + 40.0 {
+        if row_y + row.height < -40.0 || row_y > size.height + 40.0 {
             continue;
         }
         for page in &row.pages {
-            let px = (origin_x + page.left).round();
-            let py = (origin_y + page.top).round();
-            let pw = page.width.round().max(1.0);
-            let ph = page.height.round().max(1.0);
-            let rect = Rectangle::new(Point::new(px, py), Size::new(pw, ph));
+            let (rect, phys_w, phys_h) =
+                snap_pdf_page_rect(bounds.position(), (origin_x, origin_y), page, scale);
 
             frame.fill_rectangle(
-                Point::new(px + 2.0, py + 4.0),
-                Size::new(pw, ph),
+                Point::new(rect.x + 2.0, rect.y + 4.0),
+                rect.size(),
                 shadow_color,
             );
 
@@ -529,7 +558,15 @@ fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDraw
                 .or_else(|| pdf.rendered_pages.get(&page.page_index))
                 .or_else(|| pdf.thumb_pages.get(&page.page_index))
             {
-                frame.draw_image(rect, CanvasImage::new(handle.clone()));
+                let is_exact_1to1 = preview_override.is_none()
+                    && pdf.rendered_pages.contains_key(&page.page_index)
+                    && pdf.rendered_sizes.get(&page.page_index) == Some(&(phys_w, phys_h));
+                let filter = if is_exact_1to1 {
+                    FilterMethod::Nearest
+                } else {
+                    FilterMethod::Linear
+                };
+                frame.draw_image(rect, CanvasImage::new(handle.clone()).filter_method(filter));
             } else {
                 frame.fill_rectangle(rect.position(), rect.size(), placeholder_bg);
             }
@@ -538,10 +575,14 @@ fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDraw
                 && let Some((ov_handle, [uv_left, uv_top, uv_right, uv_bottom])) =
                     pdf.region_overlays.get(&page.page_index)
             {
-                let ov_x = px + uv_left * pw;
-                let ov_y = py + uv_top * ph;
-                let ov_w = ((uv_right - uv_left) * pw).max(1.0);
-                let ov_h = ((uv_bottom - uv_top) * ph).max(1.0);
+                let phys_left = ((bounds.x + rect.x + uv_left * rect.width) * scale).round();
+                let phys_top = ((bounds.y + rect.y + uv_top * rect.height) * scale).round();
+                let phys_right = ((bounds.x + rect.x + uv_right * rect.width) * scale).round();
+                let phys_bottom = ((bounds.y + rect.y + uv_bottom * rect.height) * scale).round();
+                let ov_x = phys_left / scale - bounds.x;
+                let ov_y = phys_top / scale - bounds.y;
+                let ov_w = ((phys_right - phys_left).max(1.0)) / scale;
+                let ov_h = ((phys_bottom - phys_top).max(1.0)) / scale;
                 let ov_rect = Rectangle::new(Point::new(ov_x, ov_y), Size::new(ov_w, ov_h));
                 frame.draw_image(ov_rect, CanvasImage::new(ov_handle.clone()));
             }
@@ -549,22 +590,24 @@ fn draw_pdf_content(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfDraw
     }
 }
 
-fn draw_pdf_overlay(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfOverlayData<'_>) {
-    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
+fn draw_pdf_overlay(frame: &mut Frame, bounds: Rectangle, ui: &UiTheme, pdf: &PdfOverlayData<'_>) {
+    let size = bounds.size();
+    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, size, (pdf.scroll_x, pdf.scroll_y));
     let page_outline = pdf_current_page_outline_color(ui, pdf.current_page_color);
     let total_layout_pages: usize = pdf.layout.rows.iter().map(|r| r.pages.len()).sum();
 
     for row in &pdf.layout.rows {
         let row_y = origin_y + row.top;
-        if row_y + row.height < -40.0 || row_y > bounds.height + 40.0 {
+        if row_y + row.height < -40.0 || row_y > size.height + 40.0 {
             continue;
         }
         for page in &row.pages {
-            let px = (origin_x + page.left).round();
-            let py = (origin_y + page.top).round();
-            let pw = page.width.round().max(1.0);
-            let ph = page.height.round().max(1.0);
-            let rect = Rectangle::new(Point::new(px, py), Size::new(pw, ph));
+            let (rect, _, _) = snap_pdf_page_rect(
+                bounds.position(),
+                (origin_x, origin_y),
+                page,
+                pdf.scale_factor,
+            );
 
             draw_pdf_search_highlights(frame, pdf, page.page_index, rect);
             draw_pdf_text_selection(frame, ui, pdf, page.page_index, rect);
@@ -574,8 +617,8 @@ fn draw_pdf_overlay(frame: &mut Frame, bounds: Size, ui: &UiTheme, pdf: &PdfOver
                 && total_layout_pages > 1
             {
                 let outline = CanvasPath::rectangle(
-                    Point::new(px - 2.0, py - 2.0),
-                    Size::new(pw + 4.0, ph + 4.0),
+                    Point::new(rect.x - 2.0, rect.y - 2.0),
+                    Size::new(rect.width + 4.0, rect.height + 4.0),
                 );
                 frame.stroke(
                     &outline,
@@ -600,7 +643,7 @@ impl<Message> canvas::Program<Message> for PdfOverlayCanvas<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        draw_pdf_overlay(&mut frame, bounds.size(), &self.ui, &self.data);
+        draw_pdf_overlay(&mut frame, bounds, &self.ui, &self.data);
         vec![frame.into_geometry()]
     }
 }
@@ -1069,7 +1112,7 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
                 );
             }
             CanvasContent::Pdf(pdf) => {
-                draw_pdf_content(&mut frame, bounds.size(), &self.ui, pdf);
+                draw_pdf_content(&mut frame, bounds, &self.ui, pdf);
             }
         }
 
@@ -1122,8 +1165,9 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
 #[cfg(test)]
 mod tests {
     use iced::{Point, Rectangle, Size, mouse};
+    use kadrj_pdf::PdfLayoutPage;
 
-    use super::local_cursor_from_window;
+    use super::{local_cursor_from_window, snap_pdf_page_rect};
 
     #[test]
     fn local_cursor_tracks_pointer_beyond_canvas_bounds() {
@@ -1140,5 +1184,26 @@ mod tests {
             local_cursor_from_window(mouse::Cursor::Unavailable, bounds),
             None
         );
+    }
+
+    #[test]
+    fn snap_pdf_page_rect_aligns_to_physical_pixel_grid() {
+        let page = PdfLayoutPage {
+            page_index: 0,
+            left: 10.3,
+            top: 20.7,
+            width: 794.0,
+            height: 1123.0,
+        };
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let bounds_pos = Point::new(41.0, 33.0);
+            let (rect, phys_w, phys_h) = snap_pdf_page_rect(bounds_pos, (13.2, -5.4), &page, scale);
+            let abs_left = (bounds_pos.x + rect.x) * scale;
+            let abs_top = (bounds_pos.y + rect.y) * scale;
+            assert!((abs_left - abs_left.round()).abs() < 1e-3);
+            assert!((abs_top - abs_top.round()).abs() < 1e-3);
+            assert!(((rect.width * scale) - phys_w as f32).abs() < 1e-3);
+            assert!(((rect.height * scale) - phys_h as f32).abs() < 1e-3);
+        }
     }
 }

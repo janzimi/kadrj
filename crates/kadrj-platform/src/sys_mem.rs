@@ -5,6 +5,17 @@ pub const BUDGET_MID_RAM_BYTES: usize = 256 * 1024 * 1024;
 pub const BUDGET_HIGH_RAM_BYTES: usize = 448 * 1024 * 1024;
 pub const BUDGET_UNKNOWN_RAM_BYTES: usize = 192 * 1024 * 1024;
 
+pub const PDF_CACHE_LOW_RAM_BYTES: usize = 32 * 1024 * 1024;
+pub const PDF_CACHE_MID_RAM_BYTES: usize = 48 * 1024 * 1024;
+pub const PDF_CACHE_HIGH_RAM_BYTES: usize = 64 * 1024 * 1024;
+pub const PDF_CACHE_UNKNOWN_RAM_BYTES: usize = 48 * 1024 * 1024;
+
+pub const PDF_RENDERED_LOW_RAM_BYTES: usize = 64 * 1024 * 1024;
+pub const PDF_RENDERED_HIGH_RAM_BYTES: usize = 128 * 1024 * 1024;
+
+pub const PDF_MAX_SIDE_LOW_RAM: u32 = 2560;
+pub const PDF_MAX_SIDE_HIGH_RAM: u32 = 3520;
+
 const LOW_RAM_THRESHOLD_MIB: u64 = 4_608;
 const MID_RAM_THRESHOLD_MIB: u64 = 7_168;
 
@@ -38,6 +49,32 @@ pub const fn recommended_preloader_budget_bytes(total_mib: Option<u64>) -> usize
         Some(mib) if mib <= LOW_RAM_THRESHOLD_MIB => BUDGET_LOW_RAM_BYTES,
         Some(mib) if mib <= MID_RAM_THRESHOLD_MIB => BUDGET_MID_RAM_BYTES,
         Some(_) => BUDGET_HIGH_RAM_BYTES,
+    }
+}
+
+#[must_use]
+pub const fn recommended_pdf_cache_budget_bytes(total_mib: Option<u64>) -> usize {
+    match total_mib {
+        None => PDF_CACHE_UNKNOWN_RAM_BYTES,
+        Some(mib) if mib <= LOW_RAM_THRESHOLD_MIB => PDF_CACHE_LOW_RAM_BYTES,
+        Some(mib) if mib <= MID_RAM_THRESHOLD_MIB => PDF_CACHE_MID_RAM_BYTES,
+        Some(_) => PDF_CACHE_HIGH_RAM_BYTES,
+    }
+}
+
+#[must_use]
+pub const fn recommended_pdf_rendered_budget_bytes(total_mib: Option<u64>) -> usize {
+    match total_mib {
+        Some(mib) if mib <= LOW_RAM_THRESHOLD_MIB => PDF_RENDERED_LOW_RAM_BYTES,
+        _ => PDF_RENDERED_HIGH_RAM_BYTES,
+    }
+}
+
+#[must_use]
+pub const fn recommended_pdf_max_interactive_side(total_mib: Option<u64>) -> u32 {
+    match total_mib {
+        Some(mib) if mib <= LOW_RAM_THRESHOLD_MIB => PDF_MAX_SIDE_LOW_RAM,
+        _ => PDF_MAX_SIDE_HIGH_RAM,
     }
 }
 
@@ -78,11 +115,31 @@ pub fn detect_preloader_budget_bytes() -> usize {
     recommended_preloader_budget_bytes(total_memory_mib())
 }
 
+#[must_use]
+pub fn detect_pdf_cache_budget_bytes() -> usize {
+    recommended_pdf_cache_budget_bytes(total_memory_mib())
+}
+
+#[must_use]
+pub fn detect_pdf_rendered_budget_bytes() -> usize {
+    recommended_pdf_rendered_budget_bytes(total_memory_mib())
+}
+
+#[must_use]
+pub fn detect_pdf_max_interactive_side() -> u32 {
+    recommended_pdf_max_interactive_side(total_memory_mib())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         BUDGET_HIGH_RAM_BYTES, BUDGET_LOW_RAM_BYTES, BUDGET_MID_RAM_BYTES,
-        BUDGET_UNKNOWN_RAM_BYTES, parse_proc_meminfo_mib, recommended_preloader_budget_bytes,
+        BUDGET_UNKNOWN_RAM_BYTES, PDF_CACHE_HIGH_RAM_BYTES, PDF_CACHE_LOW_RAM_BYTES,
+        PDF_CACHE_MID_RAM_BYTES, PDF_CACHE_UNKNOWN_RAM_BYTES, PDF_MAX_SIDE_HIGH_RAM,
+        PDF_MAX_SIDE_LOW_RAM, PDF_RENDERED_HIGH_RAM_BYTES, PDF_RENDERED_LOW_RAM_BYTES,
+        parse_proc_meminfo_mib, recommended_pdf_cache_budget_bytes,
+        recommended_pdf_max_interactive_side, recommended_pdf_rendered_budget_bytes,
+        recommended_preloader_budget_bytes,
     };
 
     #[test]
@@ -126,6 +183,42 @@ MemAvailable:   11020000 kB
         assert_eq!(
             recommended_preloader_budget_bytes(None),
             BUDGET_UNKNOWN_RAM_BYTES
+        );
+    }
+
+    #[test]
+    fn pdf_budgets_and_max_side_scale_with_system_ram() {
+        assert_eq!(
+            recommended_pdf_cache_budget_bytes(Some(4_096)),
+            PDF_CACHE_LOW_RAM_BYTES
+        );
+        assert_eq!(
+            recommended_pdf_cache_budget_bytes(Some(6_144)),
+            PDF_CACHE_MID_RAM_BYTES
+        );
+        assert_eq!(
+            recommended_pdf_cache_budget_bytes(Some(16_384)),
+            PDF_CACHE_HIGH_RAM_BYTES
+        );
+        assert_eq!(
+            recommended_pdf_cache_budget_bytes(None),
+            PDF_CACHE_UNKNOWN_RAM_BYTES
+        );
+        assert_eq!(
+            recommended_pdf_rendered_budget_bytes(Some(4_096)),
+            PDF_RENDERED_LOW_RAM_BYTES
+        );
+        assert_eq!(
+            recommended_pdf_rendered_budget_bytes(Some(8_192)),
+            PDF_RENDERED_HIGH_RAM_BYTES
+        );
+        assert_eq!(
+            recommended_pdf_max_interactive_side(Some(4_096)),
+            PDF_MAX_SIDE_LOW_RAM
+        );
+        assert_eq!(
+            recommended_pdf_max_interactive_side(Some(8_192)),
+            PDF_MAX_SIDE_HIGH_RAM
         );
     }
 }

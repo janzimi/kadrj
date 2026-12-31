@@ -165,18 +165,27 @@ impl KadrjApp {
     fn capture_pdf_rotate_preview(&self, page_index: usize) -> Option<PdfRotatePreview> {
         let orig_metric = self.pdf_info.as_ref()?.pages.get(page_index).copied()?;
         let base_page = self
-            .pdf_rendered_widths
+            .pdf_rendered_sizes
             .get(&page_index)
             .copied()
-            .and_then(|width| {
+            .and_then(|(w, h)| {
                 self.pdf_cache
-                    .get_cached(PdfRenderKey::page(page_index, width))
+                    .get_cached(PdfRenderKey::page_exact(page_index, w, h))
             })
-            .and_then(|page| RgbaFrame::new(page.width, page.height, page.pixels.clone()).ok());
+            .or_else(|| {
+                self.pdf_rendered_widths
+                    .get(&page_index)
+                    .copied()
+                    .and_then(|width| {
+                        self.pdf_cache
+                            .get_cached(PdfRenderKey::page(page_index, width))
+                    })
+            })
+            .and_then(|page| RgbaFrame::new(page.width, page.height, page.pixels.to_vec()).ok());
         let base_thumb = self
             .pdf_cache
             .get_cached(PdfRenderKey::thumb(page_index, DEFAULT_THUMB_WIDTH))
-            .and_then(|page| RgbaFrame::new(page.width, page.height, page.pixels.clone()).ok());
+            .and_then(|page| RgbaFrame::new(page.width, page.height, page.pixels.to_vec()).ok());
         Some(PdfRotatePreview {
             page_index,
             orig_metric,
@@ -391,6 +400,7 @@ impl KadrjApp {
         let mut tasks = Vec::new();
         if !leaves_file {
             self.pdf_rendered_widths.remove(&page_index);
+            self.pdf_rendered_sizes.remove(&page_index);
             self.pdf_allocating
                 .retain(|key| key.page_index != page_index);
             self.pdf_regions.remove(&page_index);

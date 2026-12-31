@@ -15,6 +15,7 @@ use kadrj_platform::{
     ClipboardRgba, NotificationCategory, TaskbarState, copy_rgba_image, folder_position_state,
     paste_rgba_image, query_folder_sort_async,
 };
+use kadrj_resizer::resize_rgba_raw;
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     CatalogSort, DEFAULT_SVG_MAX_RENDER_SIDE, DecodedMedia, FolderCatalog, FolderWatcher,
@@ -29,12 +30,15 @@ use crate::rotate_flow::AfterRotateFlush;
 
 use super::types::{
     BgScanResult, FilmstripTab, FrameTransitionState, PendingImageCommit, StaleVisual, SvgOverlay,
+    TiffDownscaleOverlay,
 };
 use super::{GPU_SYNC_UPLOAD_LIMIT, KadrjApp, Message, PendingImageZoom};
 
 const SVG_RERENDER_DEBOUNCE_MS: u64 = 60;
 const SVG_SUPERSAMPLE: f32 = 1.5;
 const SVG_OVERSCAN_PX: f32 = 96.0;
+const TIFF_DOWNSCALE_DEBOUNCE_MS: u64 = 50;
+const TIFF_DOWNSCALE_MAX_SIDE: u32 = 4096;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TiffEditUpdate {
@@ -192,6 +196,11 @@ impl KadrjApp {
         self.pending_delete_confirm = None;
         self.tiff.cache.close_document();
         self.tiff.pending_state = None;
+        self.tiff.active_is_tiff = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff"));
+        self.tiff.clear_downscale();
         let saved_state = self
             .config
             .viewer
@@ -319,6 +328,7 @@ impl KadrjApp {
         self.active_handle = Some(commit.handle);
         self.frame_state.active_allocation = allocation;
         self.active_rgba = Some(commit.transformed);
+        self.tiff.clear_downscale();
 
         match commit.zoom {
             PendingImageZoom::DefaultImage => {
@@ -359,6 +369,9 @@ impl KadrjApp {
         }
         if commit.rerender_svg {
             tasks.push(self.maybe_rerender_svg());
+        }
+        if self.tiff.active_is_tiff {
+            tasks.push(self.maybe_downscale_tiff());
         }
         Task::batch(tasks)
     }
@@ -471,6 +484,58 @@ impl KadrjApp {
             self.svg_state.debounce =
                 Some(Instant::now() + Duration::from_millis(SVG_RERENDER_DEBOUNCE_MS));
         }
+    }
+
+    pub(crate) fn schedule_tiff_downscale(&mut self) {
+        if self.tiff.active_is_tiff && !self.is_pdf_active() && self.is_image_unedited() {
+            self.tiff.downscale_debounce =
+                Some(Instant::now() + Duration::from_millis(TIFF_DOWNSCALE_DEBOUNCE_MS));
+        }
+    }
+
+    pub(super) fn maybe_downscale_tiff(&mut self) -> Task<Message> {
+        if !self.tiff.active_is_tiff
+            || self.is_pdf_active()
+            || !self.is_image_unedited()
+            || self.is_compress_panel_open()
+        {
+            self.tiff.clear_downscale();
+            return Task::none();
+        }
+        let Some(frame) = self.active_rgba.as_ref() else {
+            return Task::none();
+        };
+        let fit = self
+            .fitter
+            .compute(self.viewport_size, self.active_image_reserved_space());
+        let scale = self.pdf_render_scale();
+        let target_w = ((fit.display_width as f32) * scale).round().max(16.0) as u32;
+        let target_h = ((fit.display_height as f32) * scale).round().max(16.0) as u32;
+        let target_w = target_w.min(TIFF_DOWNSCALE_MAX_SIDE);
+        let target_h = target_h.min(TIFF_DOWNSCALE_MAX_SIDE);
+        if target_w + 4 >= frame.width && target_h + 4 >= frame.height {
+            self.tiff.clear_downscale();
+            return Task::none();
+        }
+        let seq = self.frame_state.active_image_seq;
+        let key = (seq, target_w, target_h);
+        if self.tiff.downscale_last_target == Some(key) {
+            return Task::none();
+        }
+        self.tiff.downscale_last_target = Some(key);
+        let src = frame.clone();
+        let generation = self.media_generation;
+        Task::perform(
+            async move {
+                resize_rgba_raw(src.width, src.height, src.as_bytes(), target_w, target_h)
+                    .and_then(|pixels| RgbaFrame::new(target_w, target_h, pixels).ok())
+            },
+            move |frame| Message::TiffDownscaled {
+                generation,
+                seq,
+                frame,
+            },
+        )
     }
 
     pub(super) fn maybe_rerender_svg(&mut self) -> Task<Message> {
@@ -767,6 +832,8 @@ impl KadrjApp {
         self.pdf_auth.password_needed = false;
         self.tiff.cache.close_document();
         self.tiff.pending_state = None;
+        self.tiff.active_is_tiff = false;
+        self.tiff.clear_downscale();
         self.frame_state.active_is_pdf = false;
         self.active_path = None;
         self.svg_state.clear();
@@ -799,6 +866,8 @@ impl KadrjApp {
         self.reset_edit_state();
         self.tiff.cache.close_document();
         self.tiff.pending_state = None;
+        self.tiff.active_is_tiff = false;
+        self.tiff.clear_downscale();
         self.frame_state = FrameTransitionState::default();
         self.pdf_cache.close_document();
         self.clear_pdf_buffers();
@@ -901,6 +970,30 @@ impl KadrjApp {
         }
     }
 
+    fn handle_tiff_downscaled(
+        &self,
+        generation: u64,
+        seq: u64,
+        frame: Option<RgbaFrame>,
+    ) -> Task<Message> {
+        if generation == self.media_generation
+            && seq == self.frame_state.active_image_seq
+            && self.tiff.active_is_tiff
+            && self.is_image_unedited()
+            && let Some(rgba) = frame
+        {
+            let handle = ImageHandle::from_rgba(rgba.width, rgba.height, rgba.into_pixels_vec());
+            let alloc_handle = handle.clone();
+            return allocate_image(alloc_handle).map(move |res| Message::TiffDownscaleAllocated {
+                generation,
+                seq,
+                handle: handle.clone(),
+                allocation: res.ok(),
+            });
+        }
+        Task::none()
+    }
+
     pub(super) fn handle_async_media_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::SvgRerendered {
@@ -953,6 +1046,25 @@ impl KadrjApp {
                     self.svg_state.overlay = Some(SvgOverlay {
                         handle,
                         region_uv,
+                        _allocation: allocation,
+                    });
+                }
+                Task::none()
+            }
+            Message::TiffDownscaled {
+                generation,
+                seq,
+                frame,
+            } => self.handle_tiff_downscaled(generation, seq, frame),
+            Message::TiffDownscaleAllocated {
+                generation,
+                seq,
+                handle,
+                allocation,
+            } => {
+                if generation == self.media_generation && seq == self.frame_state.active_image_seq {
+                    self.tiff.downscale_overlay = Some(TiffDownscaleOverlay {
+                        handle,
                         _allocation: allocation,
                     });
                 }

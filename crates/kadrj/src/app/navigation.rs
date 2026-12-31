@@ -668,6 +668,7 @@ impl KadrjApp {
         let pct = self.fitter.zoom_percent(self.viewport_size, reserved);
         self.show_osd(format!("{pct}%"));
         self.schedule_svg_rerender();
+        self.schedule_tiff_downscale();
         Task::none()
     }
 }

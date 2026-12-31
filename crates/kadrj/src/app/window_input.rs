@@ -41,6 +41,12 @@ pub(super) fn sync_linux_maximized_task(window_id: Option<window::Id>) -> Task<M
     }
 }
 
+pub(super) fn sync_window_scale_task(window_id: Option<window::Id>) -> Task<Message> {
+    window_id.map_or_else(Task::none, |id| {
+        window::scale_factor(id).map(Message::WindowScaleFactorSynced)
+    })
+}
+
 fn filter_global_event(
     event: Event,
     status: iced::event::Status,
@@ -189,8 +195,25 @@ impl KadrjApp {
             && mon.scale_factor.is_finite()
             && mon.scale_factor > 0.25
         {
-            self.display_scale_factor = (mon.scale_factor as f32).clamp(1.0, 2.0);
+            self.display_scale_factor = (mon.scale_factor as f32).clamp(1.0, 3.0);
         }
+    }
+
+    pub(super) fn handle_window_scale_synced(&mut self, scale: f32) -> Task<Message> {
+        if !scale.is_finite() || scale <= 0.25 {
+            return Task::none();
+        }
+        let clamped = scale.clamp(1.0, 3.0);
+        if (clamped - self.display_scale_factor).abs() > 0.01 {
+            self.display_scale_factor = clamped;
+            if self.is_pdf_active() {
+                return self.sync_pdf_visible_pages(true);
+            }
+            if self.tiff.active_is_tiff {
+                return self.maybe_downscale_tiff();
+            }
+        }
+        Task::none()
     }
 
     pub(super) fn maybe_autofit_window(&mut self, content_dims: (u32, u32)) -> Task<Message> {
@@ -246,6 +269,7 @@ impl KadrjApp {
                 self.fitter
                     .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
                 self.fitter.set_fit_window();
+                self.schedule_tiff_downscale();
                 self.maybe_rerender_svg()
             }
             ActionId::ZoomActual100 => {
@@ -254,6 +278,7 @@ impl KadrjApp {
                 }
                 self.fitter
                     .set_actual_size(self.viewport_size, self.active_image_reserved_space());
+                self.schedule_tiff_downscale();
                 self.maybe_rerender_svg()
             }
             ActionId::ZoomFitWidth => {
@@ -263,6 +288,7 @@ impl KadrjApp {
                     );
                 }
                 self.fitter.set_fit_width();
+                self.schedule_tiff_downscale();
                 self.maybe_rerender_svg()
             }
             ActionId::ScrollUp => self.scroll_pdf_by(0.0, -PDF_KEY_SCROLL_PX),
@@ -496,6 +522,7 @@ impl KadrjApp {
                 self.fitter
                     .clamp_pan(self.viewport_size, self.active_image_reserved_space());
                 self.schedule_svg_rerender();
+                self.schedule_tiff_downscale();
             }
         } else {
             self.slideshow_playing = false;
@@ -532,6 +559,7 @@ impl KadrjApp {
                     Some(Instant::now() + Duration::from_millis(PDF_ZOOM_DEBOUNCE_MS));
             } else {
                 self.schedule_svg_rerender();
+                self.schedule_tiff_downscale();
             }
         } else {
             self.pending_pdf_scroll_restore = None;
@@ -541,6 +569,7 @@ impl KadrjApp {
             } else {
                 self.apply_default_zoom_for_image();
                 self.schedule_svg_rerender();
+                self.schedule_tiff_downscale();
             }
         }
     }
@@ -587,6 +616,7 @@ impl KadrjApp {
                 .set_allow_upscale_on_fit(self.image_fit_allows_upscale());
             self.fitter.set_fit_window();
             self.schedule_svg_rerender();
+            self.schedule_tiff_downscale();
         }
     }
 
@@ -760,13 +790,13 @@ impl KadrjApp {
                 }
                 self.sync_win32_chrome();
                 self.schedule_window_placement_save();
-                Task::none()
+                sync_window_scale_task(self.window_id)
             }
             Event::Window(window::Event::Moved(point)) => {
                 self.window_pos = (point.x.round() as i32, point.y.round() as i32);
                 self.refresh_display_scale_factor();
                 self.schedule_window_placement_save();
-                Task::none()
+                sync_window_scale_task(self.window_id)
             }
             Event::Window(window::Event::FileHovered(_)) => {
                 if !self.is_non_rotate_save_busy() {
@@ -844,6 +874,53 @@ impl KadrjApp {
         }
     }
 
+    fn handle_multipage_tiff_wheel(
+        &mut self,
+        delta_y: f32,
+        is_pixel: bool,
+        cursor: Point,
+    ) -> Task<Message> {
+        let wheel_step = if is_pixel { 1.08 } else { 1.20 };
+        if self.held_modifiers.ctrl {
+            let factor = if delta_y > 0.0 {
+                wheel_step
+            } else {
+                1.0 / wheel_step
+            };
+            return self.apply_zoom_factor(factor, Some(cursor));
+        }
+        let reserved = self.active_image_reserved_space();
+        let (_, prev_pan_y) = self.fitter.pan();
+        let scroll_px = if is_pixel {
+            delta_y * PDF_TOUCHPAD_GAIN
+        } else {
+            delta_y * PDF_WHEEL_LINE_PX
+        };
+        self.fitter
+            .pan_by(0.0, f64::from(scroll_px), self.viewport_size, reserved);
+        let (_, next_pan_y) = self.fitter.pan();
+        if (next_pan_y - prev_pan_y).abs() > 0.5 {
+            return Task::none();
+        }
+        if is_pixel {
+            let now = Instant::now();
+            if now.duration_since(self.pdf_wheel_accum.1)
+                > Duration::from_millis(WHEEL_PAGE_ACCUM_RESET_MS)
+                || self.pdf_wheel_accum.0.signum() != delta_y.signum()
+            {
+                self.pdf_wheel_accum.0 = 0.0;
+            }
+            self.pdf_wheel_accum.0 += delta_y / 40.0;
+            self.pdf_wheel_accum.1 = now;
+            if self.pdf_wheel_accum.0.abs() < 1.0 {
+                return Task::none();
+            }
+            self.pdf_wheel_accum.0 = 0.0;
+        }
+        let step = if delta_y > 0.0 { -1 } else { 1 };
+        self.step_navigation(step, false)
+    }
+
     fn handle_canvas_wheel(
         &mut self,
         delta_y: f32,
@@ -865,6 +942,15 @@ impl KadrjApp {
                 -delta_y * PDF_WHEEL_LINE_PX
             };
             return self.scroll_pdf_by(0.0, dy);
+        }
+        if !self.is_pdf_active()
+            && self.is_multipage_active()
+            && !self.is_editing_tool_active()
+            && chord_button.is_none()
+            && !self.held_modifiers.alt
+            && !self.held_modifiers.shift
+        {
+            return self.handle_multipage_tiff_wheel(delta_y, is_pixel, cursor);
         }
 
         let input = match (chord_button, delta_y > 0.0) {
@@ -1022,6 +1108,7 @@ impl KadrjApp {
                     self.fitter
                         .clamp_pan(self.viewport_size, self.active_image_reserved_space());
                     self.schedule_svg_rerender();
+                    self.schedule_tiff_downscale();
                 }
                 Task::none()
             }

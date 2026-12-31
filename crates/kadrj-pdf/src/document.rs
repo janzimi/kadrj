@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
 use kadrj_platform::PdfReadingMode;
 use pdfium_render::prelude::{
     PdfColor, PdfDocument, PdfPageIndex, PdfRenderConfig, Pdfium, Pixels,
@@ -18,7 +19,7 @@ pub const MIN_RENDER_DIM: u32 = 16;
 pub const MAX_RENDER_DIM: u32 = 8192;
 pub const MAX_REGION_DIM: u32 = 2048;
 const MAX_REGION_FULL_SIDE: u32 = 4096;
-pub const DEFAULT_THUMB_WIDTH: u32 = 180;
+pub const DEFAULT_THUMB_WIDTH: u32 = 128;
 const MM_PER_INCH: f32 = 25.4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -146,7 +147,7 @@ pub struct PdfRgbaPage {
     pub page_index: usize,
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Bytes,
 }
 
 impl PdfRgbaPage {
@@ -154,13 +155,22 @@ impl PdfRgbaPage {
     pub fn estimated_bytes(&self) -> usize {
         self.pixels.len().max(1)
     }
+
+    pub fn apply_reading_mode(&mut self, mode: PdfReadingMode) {
+        if mode == PdfReadingMode::Paper {
+            return;
+        }
+        let mut owned = Vec::from(std::mem::take(&mut self.pixels));
+        apply_reading_mode_rgba(&mut owned, mode);
+        self.pixels = Bytes::from(owned);
+    }
 }
 
 pub fn pack_rgba_bitmap(
     page_index: usize,
     width: usize,
     height: usize,
-    raw: &[u8],
+    raw: Vec<u8>,
 ) -> Result<PdfRgbaPage, PdfError> {
     if width == 0 || height == 0 {
         return Err(PdfError::RenderFailed(
@@ -191,7 +201,7 @@ pub fn pack_rgba_bitmap(
         .checked_mul(height)
         .ok_or_else(|| PdfError::RenderFailed("PDF RGBA buffer size overflow".to_string()))?;
     let pixels = if stride == row_bytes {
-        raw.to_vec()
+        raw
     } else {
         let mut out = Vec::with_capacity(packed_len);
         for row_idx in 0..height {
@@ -205,7 +215,7 @@ pub fn pack_rgba_bitmap(
         page_index,
         width: width_u32,
         height: height_u32,
-        pixels,
+        pixels: Bytes::from(pixels),
     })
 }
 
@@ -269,10 +279,10 @@ pub fn collect_document_info(
     })
 }
 
-pub fn render_page_rgba(
+fn render_page_with_config(
     document: &PdfDocument<'_>,
     page_index: usize,
-    target_width: u32,
+    config: &PdfRenderConfig,
 ) -> Result<PdfRgbaPage, PdfError> {
     let total = usize::from(document.pages().len());
     let index_u16 = PdfPageIndex::try_from(page_index).map_err(|_| PdfError::PageOutOfBounds {
@@ -287,15 +297,8 @@ pub fn render_page_rgba(
             total,
         })?;
 
-    let clamped_w = target_width.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
-    // PdfRenderConfig::new() enables FPDF_REVERSE_BYTE_ORDER; bitmap buffer is already RGBA.
-    let config = PdfRenderConfig::new()
-        .set_target_width(clamped_w as Pixels)
-        .set_maximum_height(MAX_RENDER_DIM as Pixels)
-        .set_clear_color(PdfColor::WHITE);
-
     let bitmap = page
-        .render_with_config(&config)
+        .render_with_config(config)
         .map_err(|err| PdfError::RenderFailed(format!("page {}: {err}", page_index + 1)))?;
 
     let width = usize::try_from(bitmap.width())
@@ -304,7 +307,36 @@ pub fn render_page_rgba(
         .map_err(|_| PdfError::RenderFailed("invalid PDF bitmap height".to_string()))?;
     let raw = bitmap.as_rgba_bytes();
 
-    pack_rgba_bitmap(page_index, width, height, &raw)
+    pack_rgba_bitmap(page_index, width, height, raw)
+}
+
+pub fn render_page_rgba(
+    document: &PdfDocument<'_>,
+    page_index: usize,
+    target_width: u32,
+) -> Result<PdfRgbaPage, PdfError> {
+    let clamped_w = target_width.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
+    // PdfRenderConfig::new() enables FPDF_REVERSE_BYTE_ORDER; bitmap buffer is already RGBA.
+    let config = PdfRenderConfig::new()
+        .set_target_width(clamped_w as Pixels)
+        .set_maximum_height(MAX_RENDER_DIM as Pixels)
+        .set_clear_color(PdfColor::WHITE);
+    render_page_with_config(document, page_index, &config)
+}
+
+pub fn render_page_rgba_sized(
+    document: &PdfDocument<'_>,
+    page_index: usize,
+    width: u32,
+    height: u32,
+) -> Result<PdfRgbaPage, PdfError> {
+    let clamped_w = width.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
+    let clamped_h = height.clamp(MIN_RENDER_DIM, MAX_RENDER_DIM);
+    // PdfRenderConfig::new() enables FPDF_REVERSE_BYTE_ORDER; bitmap buffer is already RGBA.
+    let config = PdfRenderConfig::new()
+        .set_fixed_size(clamped_w as Pixels, clamped_h as Pixels)
+        .set_clear_color(PdfColor::WHITE);
+    render_page_with_config(document, page_index, &config)
 }
 
 #[must_use]
@@ -366,7 +398,7 @@ pub fn crop_rgba_region(page: &PdfRgbaPage, region_uv: [f32; 4]) -> Result<PdfRg
         page_index: page.page_index,
         width,
         height,
-        pixels,
+        pixels: Bytes::from(pixels),
     })
 }
 
@@ -425,7 +457,7 @@ pub fn render_page_region_rgba(
     let height = usize::try_from(bitmap.height())
         .map_err(|_| PdfError::RenderFailed("invalid PDF region bitmap height".to_string()))?;
     let raw = bitmap.as_rgba_bytes();
-    let full_page = pack_rgba_bitmap(page_index, width, height, &raw)?;
+    let full_page = pack_rgba_bitmap(page_index, width, height, raw)?;
     crop_rgba_region(&full_page, region_uv)
 }
 
@@ -444,6 +476,7 @@ pub fn inspect_pdf_file(path: &Path) -> Result<PdfDocumentInfo, PdfError> {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use kadrj_platform::PdfReadingMode;
 
     use super::{
@@ -472,10 +505,10 @@ mod tests {
             10, 20, 30, 255, 40, 50, 60, 255, 0, 0, 0, 0, 70, 80, 90, 255, 100, 110, 120, 255, 0,
             0, 0, 0,
         ];
-        let page = pack_rgba_bitmap(0, 2, 2, &raw).unwrap();
+        let page = pack_rgba_bitmap(0, 2, 2, raw).unwrap();
         assert_eq!((page.width, page.height), (2, 2));
         assert_eq!(
-            page.pixels,
+            page.pixels.as_ref(),
             vec![
                 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255
             ]
@@ -502,11 +535,11 @@ mod tests {
             page_index: 0,
             width: 4,
             height: 2,
-            pixels: (0u8..32).collect(),
+            pixels: Bytes::from((0u8..32).collect::<Vec<u8>>()),
         };
         let cropped = crop_rgba_region(&page, [0.5, 0.5, 1.0, 1.0]).unwrap();
         assert_eq!((cropped.width, cropped.height), (2, 1));
-        assert_eq!(cropped.pixels, vec![24, 25, 26, 27, 28, 29, 30, 31]);
+        assert_eq!(cropped.pixels.as_ref(), &[24, 25, 26, 27, 28, 29, 30, 31]);
     }
 
     #[test]

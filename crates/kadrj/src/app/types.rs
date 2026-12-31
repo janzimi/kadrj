@@ -141,6 +141,7 @@ pub enum Message {
     WindowDrag,
     WindowDragResize(window::Direction),
     WindowMaximizedSynced(bool),
+    WindowScaleFactorSynced(f32),
     WindowMinimize,
     WindowToggleMaximize,
     WindowClose,
@@ -253,6 +254,7 @@ pub enum Message {
     ToggleTopAccentCycle,
     ShowPlannedFeature,
     FilmstripScrolled(ScrollViewport),
+    DocScrollbarSetRatio(f32),
     SvgRerendered {
         generation: u64,
         region_uv: [f32; 4],
@@ -266,6 +268,17 @@ pub enum Message {
     SvgOverlayAllocated {
         generation: u64,
         region_uv: [f32; 4],
+        handle: ImageHandle,
+        allocation: Option<Allocation>,
+    },
+    TiffDownscaled {
+        generation: u64,
+        seq: u64,
+        frame: Option<RgbaFrame>,
+    },
+    TiffDownscaleAllocated {
+        generation: u64,
+        seq: u64,
         handle: ImageHandle,
         allocation: Option<Allocation>,
     },
@@ -657,9 +670,18 @@ pub(crate) struct PdfAuthState {
     pub(crate) password_needed: bool,
 }
 
+pub(crate) struct TiffDownscaleOverlay {
+    pub(crate) handle: ImageHandle,
+    pub(super) _allocation: Option<Allocation>,
+}
+
 pub(crate) struct TiffRuntime {
     pub(crate) cache: TiffPageCache,
     pub(crate) pending_state: Option<FileViewState>,
+    pub(crate) active_is_tiff: bool,
+    pub(crate) downscale_overlay: Option<TiffDownscaleOverlay>,
+    pub(crate) downscale_last_target: Option<(u64, u32, u32)>,
+    pub(crate) downscale_debounce: Option<Instant>,
 }
 
 impl TiffRuntime {
@@ -667,6 +689,16 @@ impl TiffRuntime {
         Self {
             cache: TiffPageCache::spawn(budget_bytes),
             pending_state: None,
+            active_is_tiff: false,
+            downscale_overlay: None,
+            downscale_last_target: None,
+            downscale_debounce: None,
         }
+    }
+
+    pub(crate) fn clear_downscale(&mut self) {
+        self.downscale_overlay = None;
+        self.downscale_last_target = None;
+        self.downscale_debounce = None;
     }
 }

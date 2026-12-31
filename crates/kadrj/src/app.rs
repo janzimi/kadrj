@@ -1,6 +1,7 @@
 //! Main KadrJ application state, non-blocking startup (`Window -> Image -> Navigation`),
 //! worker polling, input dispatch, and window lifecycle.
 
+mod doc_scrollbar;
 mod media;
 mod navigation;
 mod pdf;
@@ -24,6 +25,7 @@ use self::types::{
 };
 use self::window_input::{
     listen_events_dragging, listen_events_idle, listen_events_menu_open, sync_linux_maximized_task,
+    sync_window_scale_task,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -39,8 +41,9 @@ use kadrj_platform::{
     AppNotificationMode, BottomBarStyle, ConfigStore, DarkVariant, DisplayBackend,
     EditPanelPosition, FileStateStore, FileViewState, KadrjConfig, LanguageMode,
     NotificationCategory, SystemPrefs, SystemTheme, TaskbarProgress, Win32Chrome,
-    always_on_top_supported, copy_text, detect_display_backend, detect_preloader_budget_bytes,
-    detect_system_prefs, open_local_path,
+    always_on_top_supported, copy_text, detect_display_backend, detect_pdf_cache_budget_bytes,
+    detect_pdf_max_interactive_side, detect_pdf_rendered_budget_bytes,
+    detect_preloader_budget_bytes, detect_system_prefs, open_local_path,
 };
 use kadrj_ui::{
     DEFAULT_ACCENT, IconName, ThemePalette, ThemeVariant, ToastTone, UiTheme, UiTokens,
@@ -122,6 +125,9 @@ pub struct KadrjApp {
     pub(crate) pdf_rendered: HashMap<usize, ImageHandle>,
     pub(crate) pdf_rendered_allocs: HashMap<usize, Allocation>,
     pub(crate) pdf_rendered_widths: HashMap<usize, u32>,
+    pub(crate) pdf_rendered_sizes: HashMap<usize, (u32, u32)>,
+    pub(crate) pdf_rendered_budget_bytes: usize,
+    pub(crate) pdf_max_interactive_side: u32,
     pub(crate) pdf_allocating: HashSet<PdfRenderKey>,
     pub(crate) pdf_regions: HashMap<usize, (ImageHandle, [f32; 4])>,
     pub(crate) pdf_region_allocs: HashMap<usize, Allocation>,
@@ -228,6 +234,8 @@ struct BootInit {
     keymap: Keymap,
     preloader: Preloader<DecodedMedia>,
     pdf_cache: PdfPageCache,
+    pdf_rendered_budget_bytes: usize,
+    pdf_max_interactive_side: u32,
     tiff: TiffRuntime,
     taskbar: TaskbarProgress,
     now: Instant,
@@ -245,7 +253,9 @@ impl KadrjApp {
         let preloader = Preloader::spawn(budget, |path| {
             decode_image_path(path).map_err(|err| err.to_string())
         });
-        let pdf_cache = PdfPageCache::spawn(budget);
+        let pdf_cache = PdfPageCache::spawn(detect_pdf_cache_budget_bytes());
+        let pdf_rendered_budget_bytes = detect_pdf_rendered_budget_bytes();
+        let pdf_max_interactive_side = detect_pdf_max_interactive_side();
         pdf_cache.set_reading_mode(boot.config.viewer.pdf_reading_mode);
         let tiff = TiffRuntime::spawn(budget);
         let taskbar = TaskbarProgress::new(boot.config.viewer.taskbar_progress);
@@ -306,6 +316,8 @@ impl KadrjApp {
             keymap,
             preloader,
             pdf_cache,
+            pdf_rendered_budget_bytes,
+            pdf_max_interactive_side,
             tiff,
             taskbar,
             now,
@@ -317,6 +329,10 @@ impl KadrjApp {
         (app, init_tasks)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat KadrjApp struct literal in boot constructor"
+    )]
     fn from_boot(init: BootInit) -> Self {
         Self {
             window_id: None,
@@ -364,6 +380,9 @@ impl KadrjApp {
             pdf_rendered: HashMap::new(),
             pdf_rendered_allocs: HashMap::new(),
             pdf_rendered_widths: HashMap::new(),
+            pdf_rendered_sizes: HashMap::new(),
+            pdf_rendered_budget_bytes: init.pdf_rendered_budget_bytes,
+            pdf_max_interactive_side: init.pdf_max_interactive_side,
             pdf_allocating: HashSet::new(),
             pdf_regions: HashMap::new(),
             pdf_region_allocs: HashMap::new(),
@@ -515,6 +534,7 @@ impl KadrjApp {
                 || self.pdf_zoom_debounce.is_some()
                 || self.pdf_region_debounce.is_some()
                 || self.svg_state.debounce.is_some()
+                || self.tiff.downscale_debounce.is_some()
                 || self.feedback.osd_message.is_some()
                 || self.feedback.toast.as_ref().is_some_and(|toast| {
                     !(toast.hovered && self.config.notifications.pause_on_hover)
@@ -911,6 +931,12 @@ impl KadrjApp {
             self.svg_state.debounce = None;
             tasks.push(self.maybe_rerender_svg());
         }
+        if let Some(due) = self.tiff.downscale_debounce
+            && now >= due
+        {
+            self.tiff.downscale_debounce = None;
+            tasks.push(self.maybe_downscale_tiff());
+        }
         if let Some(task) = self.poll_compress_debounce(now) {
             tasks.push(task);
         }
@@ -1013,6 +1039,7 @@ impl KadrjApp {
                 self.window_maximized = maximized;
                 Task::none()
             }
+            Message::WindowScaleFactorSynced(scale) => self.handle_window_scale_synced(scale),
             Message::WindowMinimize => self
                 .window_id
                 .map_or_else(Task::none, |id| window::minimize(id, true)),
@@ -1097,6 +1124,7 @@ impl KadrjApp {
                 }
                 Task::none()
             }
+            Message::DocScrollbarSetRatio(ratio) => self.handle_doc_scrollbar_ratio(ratio),
             other => {
                 let mut slot = Some(other);
                 if let Some(task) = self.try_update_compress_message(&mut slot) {
@@ -1127,6 +1155,7 @@ impl KadrjApp {
                 self.sync_win32_chrome();
                 let mut tasks = Vec::new();
                 tasks.push(sync_linux_maximized_task(id));
+                tasks.push(sync_window_scale_task(id));
                 if self.config.viewer.always_on_top
                     && always_on_top_supported(self.backend)
                     && let Some(win) = id
@@ -1175,6 +1204,7 @@ impl KadrjApp {
                     self.active_image_reserved_space(),
                 );
                 self.schedule_svg_rerender();
+                self.schedule_tiff_downscale();
                 Task::none()
             }
             Message::SetFilmstripTab(tab) => {

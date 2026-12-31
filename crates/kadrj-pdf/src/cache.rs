@@ -13,8 +13,8 @@ use kadrj_platform::PdfReadingMode;
 use pdfium_render::prelude::{PdfDocument, Pdfium};
 
 use crate::document::{
-    MAX_REGION_DIM, MIN_RENDER_DIM, PdfDocumentInfo, PdfRgbaPage, apply_reading_mode_rgba,
-    collect_document_info, render_page_region_rgba, render_page_rgba,
+    MAX_REGION_DIM, MIN_RENDER_DIM, PdfDocumentInfo, PdfRgbaPage, collect_document_info,
+    render_page_region_rgba, render_page_rgba, render_page_rgba_sized,
 };
 use crate::runtime::{
     PdfError, load_pdfium, map_open_error, panic_payload_message, read_pdf_bytes,
@@ -29,6 +29,7 @@ const MAX_CACHED_TEXT_PAGES: usize = 256;
 pub struct PdfRenderKey {
     pub page_index: usize,
     pub width_bucket: u32,
+    pub height_px: u32,
     pub is_thumb: bool,
 }
 
@@ -37,7 +38,18 @@ impl PdfRenderKey {
     pub fn page(page_index: usize, target_width: u32) -> Self {
         Self {
             page_index,
-            width_bucket: bucket_render_width(target_width),
+            width_bucket: target_width.max(MIN_RENDER_DIM),
+            height_px: 0,
+            is_thumb: false,
+        }
+    }
+
+    #[must_use]
+    pub fn page_exact(page_index: usize, width: u32, height: u32) -> Self {
+        Self {
+            page_index,
+            width_bucket: width.max(MIN_RENDER_DIM),
+            height_px: height.max(MIN_RENDER_DIM),
             is_thumb: false,
         }
     }
@@ -47,6 +59,7 @@ impl PdfRenderKey {
         Self {
             page_index,
             width_bucket: bucket_render_width(thumb_width),
+            height_px: 0,
             is_thumb: true,
         }
     }
@@ -553,9 +566,13 @@ fn handle_render_page(
     reading_mode: PdfReadingMode,
 ) -> bool {
     let render_res = panic::catch_unwind(AssertUnwindSafe(|| {
-        let mut page = render_page_rgba(document, key.page_index, key.width_bucket)?;
+        let mut page = if !key.is_thumb && key.height_px > 0 {
+            render_page_rgba_sized(document, key.page_index, key.width_bucket, key.height_px)?
+        } else {
+            render_page_rgba(document, key.page_index, key.width_bucket)?
+        };
         if !key.is_thumb {
-            apply_reading_mode_rgba(&mut page.pixels, reading_mode);
+            page.apply_reading_mode(reading_mode);
         }
         Ok(page)
     }));
@@ -614,7 +631,7 @@ fn handle_render_region(
             key.out_width,
             key.out_height,
         )?;
-        apply_reading_mode_rgba(&mut page.pixels, reading_mode);
+        page.apply_reading_mode(reading_mode);
         Ok::<_, PdfError>(page)
     }));
 
@@ -1174,6 +1191,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
+    use bytes::Bytes;
+
     use crate::document::PdfRgbaPage;
     use crate::runtime::PdfError;
 
@@ -1187,7 +1206,7 @@ mod tests {
             page_index,
             width: 10,
             height: 10,
-            pixels: vec![255; bytes],
+            pixels: Bytes::from(vec![255; bytes]),
         })
     }
 
@@ -1196,6 +1215,22 @@ mod tests {
         assert_eq!(bucket_render_width(1), 16);
         assert_eq!(bucket_render_width(100), 112);
         assert_eq!(bucket_render_width(128), 128);
+    }
+
+    #[test]
+    fn page_render_key_keeps_exact_width_above_minimum() {
+        assert_eq!(PdfRenderKey::page(0, 7).width_bucket, 16);
+        assert_eq!(PdfRenderKey::page(0, 813).width_bucket, 813);
+        assert_eq!(PdfRenderKey::page(2, 1441).width_bucket, 1441);
+        assert_eq!(PdfRenderKey::thumb(0, 128).width_bucket, 128);
+
+        let exact = PdfRenderKey::page_exact(3, 1191, 1684);
+        assert_eq!(
+            (exact.page_index, exact.width_bucket, exact.height_px),
+            (3, 1191, 1684)
+        );
+        let clamped = PdfRenderKey::page_exact(0, 4, 8);
+        assert_eq!((clamped.width_bucket, clamped.height_px), (16, 16));
     }
 
     #[test]

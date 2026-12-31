@@ -752,7 +752,7 @@ mod tests {
             page_index,
             width,
             height,
-            pixels,
+            pixels: pixels.into(),
         }
     }
 

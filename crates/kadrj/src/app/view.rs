@@ -126,9 +126,11 @@ impl KadrjApp {
                     layout,
                     scroll_x: scroll.0,
                     scroll_y: scroll.1,
+                    scale_factor: self.pdf_render_scale(),
                     rendered_pages,
                     thumb_pages,
                     region_overlays,
+                    rendered_sizes: &self.pdf_rendered_sizes,
                     preview_page: None,
                     text_layers: &self.pdf_tools.text_layers,
                     text_select_enabled: false,
@@ -139,6 +141,7 @@ impl KadrjApp {
                     layout,
                     scroll_x: scroll.0,
                     scroll_y: scroll.1,
+                    scale_factor: self.pdf_render_scale(),
                     current_page: *current_page,
                     highlight_current_page: self.config.viewer.pdf_highlight_current_page,
                     current_page_color: self.config.viewer.pdf_current_page_color,
@@ -169,9 +172,11 @@ impl KadrjApp {
                     layout,
                     scroll_x: self.pdf_scroll_x,
                     scroll_y: self.pdf_scroll_y,
+                    scale_factor: self.pdf_render_scale(),
                     rendered_pages: &self.pdf_rendered,
                     thumb_pages: &self.pdf_thumbs,
                     region_overlays: &self.pdf_regions,
+                    rendered_sizes: &self.pdf_rendered_sizes,
                     preview_page,
                     text_layers: &self.pdf_tools.text_layers,
                     text_select_enabled: self.is_pdf_text_select_interactive(),
@@ -182,6 +187,7 @@ impl KadrjApp {
                     layout,
                     scroll_x: self.pdf_scroll_x,
                     scroll_y: self.pdf_scroll_y,
+                    scale_factor: self.pdf_render_scale(),
                     current_page: self.current_page,
                     highlight_current_page: self.config.viewer.pdf_highlight_current_page,
                     current_page_color: self.config.viewer.pdf_current_page_color,
@@ -229,6 +235,14 @@ impl KadrjApp {
             }
         }
         if let Some(handle) = &self.active_handle {
+            let display_handle = if self.tiff.active_is_tiff && !nearest_filter {
+                self.tiff
+                    .downscale_overlay
+                    .as_ref()
+                    .map_or(handle, |ov| &ov.handle)
+            } else {
+                handle
+            };
             let overlay = self
                 .svg_state
                 .overlay
@@ -236,7 +250,7 @@ impl KadrjApp {
                 .map(|ov| (&ov.handle, ov.region_uv));
             return ResolvedCanvas {
                 content: CanvasContent::Image {
-                    handle,
+                    handle: display_handle,
                     overlay,
                     fit,
                     nearest_filter,
@@ -368,6 +382,10 @@ impl KadrjApp {
 
         if let Some((img_fit, overlay)) = edit_overlay_layer {
             layers = layers.push(Self::view_edit_overlay_layer(ui, img_fit, overlay));
+        }
+
+        if let Some(scrollbar) = self.view_doc_scrollbar(ui) {
+            layers = layers.push(scrollbar);
         }
 
         if self.active_handle.is_none()
