@@ -73,6 +73,22 @@ resvg = "0.45"
 tiff = "0.11"
 webp = "0.3"
 
+# Pure-Rust PDF cryptography (kadrj-resizer)
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+des = "0.9"
+hmac = "0.13"
+pbkdf2 = "0.13"
+rand = "0.10"
+rc2 = "0.9"
+rsa = { version = "0.10", features = ["pkcs1v15"] }
+sha1 = "0.11"
+sha2 = { version = "0.11", features = ["oid"] }
+
+# TrueType font subsetting for vector PDF stamps (kadrj-resizer)
+subsetter = "0.2"
+ttf-parser = "0.25"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

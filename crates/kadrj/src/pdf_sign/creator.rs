@@ -1,37 +1,37 @@
 //! Interactive signature profile creator modal (`Stamp` with 4 templates and live preview +
 //! freehand `Draw` canvas) saving `PNG` assets into `SignatureStore`.
 
+mod draw_view;
+mod stamp_view;
+
 use std::path::PathBuf;
 
-use iced::alignment::{Horizontal, Vertical};
-use iced::widget::canvas::{self, Action, Frame, Geometry, Path as CanvasPath, Stroke};
-use iced::widget::image::{Handle as ImageHandle, Image as ImageWidget};
-use iced::widget::{Canvas, Row, Space, button, column, container, row, text};
-use iced::{
-    Background, Border, Color, ContentFit, Element, Event, Length, Padding, Point, Rectangle,
-    Renderer, Size, Task, Theme, mouse,
-};
+use iced::alignment::Vertical;
+use iced::widget::image::Handle as ImageHandle;
+use iced::widget::{row, text};
+use iced::{Element, Size, Task};
 use kadrj_platform::{
     DEFAULT_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT, MIN_STAMP_FONT_SCALE_PCT,
     ResolvedLanguage, SignatureKind, SignatureProfile, StampFields, StampTemplate,
     current_signing_timestamp,
 };
 use kadrj_ui::{
-    ButtonTone, IconName, ModalDialogSpec, SegmentedOption, Srgb, UiTheme, action_button,
-    best_text_on_accent, icon, icon_button, modal_dialog_custom, segmented_control, text_field,
+    ButtonTone, IconName, ModalDialogSpec, SegmentedOption, UiTheme, action_button,
+    modal_dialog_custom, segmented_control,
 };
 use kadrj_viewer::{
-    RgbaFrame, SIGNATURE_COLOR_PRESETS, StampLabels, generate_signature_id, load_signature_png,
-    normalize_signature_color, prepare_image_signature_rgba, render_drawn_strokes_rgba,
-    render_stamp_rgba, save_signature_png,
+    DEFAULT_STROKE_MIN_DIST, RgbaFrame, SIGNATURE_COLOR_PRESETS, StampLabels, StrokeBuffer,
+    generate_signature_id, load_signature_png, normalize_signature_color,
+    prepare_image_signature_rgba, render_drawn_strokes_rgba, render_stamp_rgba, save_signature_png,
 };
 use rust_i18n::t;
 
+use self::draw_view::view_draw_tab;
+use self::stamp_view::{labeled_field, view_stamp_tab};
 use super::PdfSignMessage;
 use crate::app::{KadrjApp, Message};
 
 const DRAW_CANVAS_ASPECT: f32 = 2.4;
-const DRAW_MIN_POINT_DIST: f32 = 0.004;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreatorTab {
@@ -205,7 +205,7 @@ pub(crate) struct PdfSignCreatorState {
     pub(crate) color_hex_input: String,
     pub(crate) font_scale_pct: u8,
     pub(crate) template: StampTemplate,
-    pub(crate) strokes: Vec<Vec<(f32, f32)>>,
+    pub(crate) strokes: StrokeBuffer,
     pub(crate) draw_width: u8,
     pub(crate) imported_facsimile: Option<RgbaFrame>,
     pub(crate) preview_handle: Option<ImageHandle>,
@@ -262,7 +262,7 @@ impl PdfSignCreatorState {
             color_hex: default_color,
             font_scale_pct: DEFAULT_STAMP_FONT_SCALE_PCT,
             template: StampTemplate::Classic,
-            strokes: Vec::new(),
+            strokes: StrokeBuffer::new(),
             draw_width: 7,
             imported_facsimile: None,
             preview_handle: None,
@@ -329,7 +329,7 @@ impl PdfSignCreatorState {
             color_hex: normalized_color,
             font_scale_pct,
             template: fields.template,
-            strokes: Vec::new(),
+            strokes: StrokeBuffer::new(),
             draw_width: 7,
             imported_facsimile: facsimile,
             preview_handle: None,
@@ -411,7 +411,7 @@ impl PdfSignCreatorState {
             return None;
         }
         render_drawn_strokes_rgba(
-            &self.strokes,
+            self.strokes.as_slice(),
             &self.color_hex,
             f32::from(self.draw_width),
             DRAW_CANVAS_ASPECT,
@@ -433,710 +433,12 @@ impl PdfSignCreatorState {
     }
 }
 
-fn wrap_msg(msg: PdfSignCreatorMessage) -> Message {
+pub(super) fn wrap_msg(msg: PdfSignCreatorMessage) -> Message {
     Message::PdfSign(PdfSignMessage::Creator(msg))
-}
-
-#[derive(Debug, Default)]
-struct DrawPadState {
-    drawing: bool,
-}
-
-struct DrawPadCanvas<'a> {
-    strokes: &'a [Vec<(f32, f32)>],
-    ink_color: Color,
-    stroke_width: f32,
-    guide_color: Color,
-}
-
-impl canvas::Program<Message> for DrawPadCanvas<'_> {
-    type State = DrawPadState;
-
-    fn update(
-        &self,
-        state: &mut Self::State,
-        event: &Event,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> Option<Action<Message>> {
-        if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
-            state.drawing = false;
-            return None;
-        }
-        let Event::Mouse(mouse_event) = event else {
-            return None;
-        };
-        let width = bounds.width.max(1.0);
-        let height = bounds.height.max(1.0);
-        match mouse_event {
-            mouse::Event::ButtonPressed(mouse::Button::Left) => {
-                let local = cursor.position_in(bounds)?;
-                state.drawing = true;
-                let norm_x = (local.x / width).clamp(0.0, 1.0);
-                let norm_y = (local.y / height).clamp(0.0, 1.0);
-                Some(
-                    Action::publish(wrap_msg(PdfSignCreatorMessage::DrawStart(norm_x, norm_y)))
-                        .and_capture(),
-                )
-            }
-            mouse::Event::CursorMoved { .. } => {
-                if !state.drawing {
-                    return None;
-                }
-                let pos = cursor.position()?;
-                let norm_x = ((pos.x - bounds.x) / width).clamp(0.0, 1.0);
-                let norm_y = ((pos.y - bounds.y) / height).clamp(0.0, 1.0);
-                Some(
-                    Action::publish(wrap_msg(PdfSignCreatorMessage::DrawMove(norm_x, norm_y)))
-                        .and_capture(),
-                )
-            }
-            mouse::Event::ButtonReleased(mouse::Button::Left) => {
-                if !state.drawing {
-                    return None;
-                }
-                state.drawing = false;
-                Some(Action::publish(wrap_msg(PdfSignCreatorMessage::DrawEnd)).and_capture())
-            }
-            _ => None,
-        }
-    }
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
-        let base_y = bounds.height * 0.78;
-        let guide = CanvasPath::line(
-            Point::new(16.0, base_y),
-            Point::new((bounds.width - 16.0).max(16.0), base_y),
-        );
-        frame.stroke(
-            &guide,
-            Stroke::default()
-                .with_color(self.guide_color)
-                .with_width(1.0),
-        );
-        let pen = Stroke::default()
-            .with_color(self.ink_color)
-            .with_width(self.stroke_width);
-        for stroke in self.strokes {
-            if stroke.is_empty() {
-                continue;
-            }
-            if stroke.len() == 1 {
-                let pt = Point::new(stroke[0].0 * bounds.width, stroke[0].1 * bounds.height);
-                frame.fill(
-                    &CanvasPath::circle(pt, self.stroke_width * 0.5),
-                    self.ink_color,
-                );
-                continue;
-            }
-            let path = CanvasPath::new(|builder| {
-                builder.move_to(Point::new(
-                    stroke[0].0 * bounds.width,
-                    stroke[0].1 * bounds.height,
-                ));
-                for &(nx, ny) in &stroke[1..] {
-                    builder.line_to(Point::new(nx * bounds.width, ny * bounds.height));
-                }
-            });
-            frame.stroke(&path, pen);
-        }
-        vec![frame.into_geometry()]
-    }
-
-    fn mouse_interaction(
-        &self,
-        state: &Self::State,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> mouse::Interaction {
-        if state.drawing || cursor.is_over(bounds) {
-            mouse::Interaction::Crosshair
-        } else {
-            mouse::Interaction::default()
-        }
-    }
-}
-
-fn view_color_swatches<'a>(
-    ui: &UiTheme,
-    active_hex: &str,
-    hex_input: &str,
-) -> Element<'a, Message> {
-    let size = ui.tokens.scaled(22.0);
-    let ring_active = ui.palette.text_primary.to_iced();
-    let ring_idle = ui.palette.border.to_iced();
-    let mut swatches = Row::new()
-        .spacing(ui.tokens.spacing.sm)
-        .align_y(Vertical::Center);
-    for &(hex, _) in SIGNATURE_COLOR_PRESETS {
-        let selected = hex.eq_ignore_ascii_case(active_hex);
-        let srgb = Srgb::from_hex(hex).unwrap_or(ui.palette.accent);
-        let fill = srgb.to_iced();
-        let (check_srgb, _) = best_text_on_accent(srgb);
-        let inner: Element<'a, Message> = if selected {
-            icon(
-                IconName::Check,
-                ui.tokens.scaled(11.0),
-                check_srgb.to_iced(),
-            )
-            .into()
-        } else {
-            Space::new().into()
-        };
-        let btn = button(
-            container(inner)
-                .width(Length::Fixed(size))
-                .height(Length::Fixed(size))
-                .align_x(Horizontal::Center)
-                .align_y(Vertical::Center),
-        )
-        .padding(0)
-        .on_press(wrap_msg(PdfSignCreatorMessage::SetColorHex(
-            hex.to_string(),
-        )))
-        .style(move |_, _| button::Style {
-            background: Some(Background::Color(fill)),
-            border: Border {
-                color: if selected { ring_active } else { ring_idle },
-                width: if selected { 2.0 } else { 1.0 },
-                radius: (size * 0.5).into(),
-            },
-            ..button::Style::default()
-        });
-        swatches = swatches.push(btn);
-    }
-    let hex_ph = t!("sign.color_hex_ph").into_owned();
-    let hex_box = container(text_field(
-        ui,
-        &hex_ph,
-        hex_input,
-        Length::Fill,
-        ui.tokens.fonts.tabular,
-        msg_color_hex_input,
-    ))
-    .width(Length::Fixed(ui.tokens.scaled(86.0)));
-
-    row![
-        text(t!("sign.color_label").into_owned())
-            .size(ui.tokens.text.caption)
-            .color(ui.palette.text_secondary.to_iced()),
-        Space::new().width(Length::Fill),
-        swatches,
-        hex_box,
-    ]
-    .spacing(8)
-    .align_y(Vertical::Center)
-    .into()
-}
-
-fn labeled_field<'a>(
-    ui: &UiTheme,
-    label_key: &'static str,
-    value: &str,
-    placeholder: &str,
-    on_input: fn(String) -> Message,
-) -> Element<'a, Message> {
-    column![
-        text(t!(label_key).into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-        text_field(
-            ui,
-            placeholder,
-            value,
-            Length::Fill,
-            ui.tokens.fonts.regular,
-            on_input,
-        ),
-    ]
-    .spacing(3)
-    .into()
 }
 
 fn msg_name(val: String) -> Message {
     wrap_msg(PdfSignCreatorMessage::NameChanged(val))
-}
-fn msg_title_top(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::TitleTopChanged(val))
-}
-fn msg_title_sub(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::TitleSubChanged(val))
-}
-fn msg_owner(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::OwnerChanged(val))
-}
-fn msg_position(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::PositionChanged(val))
-}
-fn msg_org(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::OrganizationChanged(val))
-}
-fn msg_certificate(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::CertificateChanged(val))
-}
-fn msg_validity(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::ValidityChanged(val))
-}
-fn msg_issuer(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::IssuerChanged(val))
-}
-fn msg_note(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::NoteChanged(val))
-}
-fn msg_color_hex_input(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::SetColorHexInput(val))
-}
-
-fn view_stamp_preview<'a>(
-    creator: &'a PdfSignCreatorState,
-    ui: &UiTheme,
-    modal_height: f32,
-) -> Element<'a, Message> {
-    let preview_height = if modal_height < 520.0 {
-        ui.tokens.scaled(96.0)
-    } else {
-        ui.tokens.scaled(120.0)
-    };
-    let border_col = ui.palette.border.to_iced();
-    if let Some(handle) = &creator.preview_handle {
-        container(
-            ImageWidget::new(handle.clone())
-                .width(Length::Fill)
-                .height(Length::Fixed(preview_height))
-                .content_fit(ContentFit::Contain),
-        )
-        .width(Length::Fill)
-        .padding(8.0)
-        .align_x(Horizontal::Center)
-        .align_y(Vertical::Center)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(Color::WHITE)),
-            border: Border {
-                color: border_col,
-                width: 1.0,
-                radius: 6.0.into(),
-            },
-            ..container::Style::default()
-        })
-        .into()
-    } else {
-        Space::new().height(Length::Fixed(40.0)).into()
-    }
-}
-
-fn view_stamp_presets<'a>(creator: &'a PdfSignCreatorState, ui: &UiTheme) -> Element<'a, Message> {
-    let mut preset_row = Row::new().spacing(6).align_y(Vertical::Center);
-    for &preset in StampPreset::ALL {
-        let tone = if creator.active_preset == Some(preset) {
-            ButtonTone::Primary
-        } else {
-            ButtonTone::Secondary
-        };
-        preset_row = preset_row.push(action_button(
-            ui,
-            t!(preset.label_key()),
-            None,
-            tone,
-            Some(wrap_msg(PdfSignCreatorMessage::ApplyPreset(preset))),
-        ));
-    }
-    column![
-        text(t!("sign.presets_label").into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-        preset_row,
-    ]
-    .spacing(4)
-    .into()
-}
-
-fn view_field_toggle_chip<'a>(
-    ui: &UiTheme,
-    label: String,
-    active: bool,
-    on_press: Message,
-) -> Element<'a, Message> {
-    let accent_border = ui.palette.accent_border.to_iced();
-    let accent_soft = ui.palette.accent.to_iced_alpha(0.16);
-    let hover_bg = ui.palette.surface_hover.to_iced();
-    let idle_border = ui.palette.border.to_iced();
-    let fg = if active {
-        ui.palette.accent_fg.to_iced()
-    } else {
-        ui.palette.text_secondary.to_iced()
-    };
-    let radius = ui.tokens.radius.sm;
-    let mut content = Row::new().spacing(4).align_y(Vertical::Center);
-    if active {
-        content = content.push(icon(IconName::Check, ui.tokens.scaled(11.0), fg));
-    }
-    content = content.push(
-        text(label)
-            .size(ui.tokens.text.micro)
-            .font(if active {
-                ui.tokens.fonts.semibold
-            } else {
-                ui.tokens.fonts.regular
-            })
-            .color(fg),
-    );
-    button(
-        container(content)
-            .width(Length::Fill)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center),
-    )
-    .width(Length::Fill)
-    .padding(Padding::from([4.0, 6.0]))
-    .on_press(on_press)
-    .style(move |_, status| {
-        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(if active {
-                accent_soft
-            } else if hovered {
-                hover_bg
-            } else {
-                Color::TRANSPARENT
-            })),
-            text_color: fg,
-            border: Border {
-                color: if active { accent_border } else { idle_border },
-                width: 1.0,
-                radius: radius.into(),
-            },
-            ..button::Style::default()
-        }
-    })
-    .into()
-}
-
-fn view_visible_fields_chips<'a>(
-    creator: &'a PdfSignCreatorState,
-    ui: &UiTheme,
-) -> Element<'a, Message> {
-    let build_row = |fields: &[StampFieldToggle]| -> Element<'a, Message> {
-        let mut line = Row::new().spacing(6).align_y(Vertical::Center);
-        for &field in fields {
-            line = line.push(view_field_toggle_chip(
-                ui,
-                t!(field.label_key()).into_owned(),
-                creator.is_field_visible(field),
-                wrap_msg(PdfSignCreatorMessage::ToggleField(field)),
-            ));
-        }
-        line.into()
-    };
-    column![
-        text(t!("sign.visible_fields_label").into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-        build_row(StampFieldToggle::ROW_MAIN),
-        build_row(StampFieldToggle::ROW_META),
-    ]
-    .spacing(5)
-    .into()
-}
-
-fn view_stamp_extra_fields<'a>(
-    creator: &'a PdfSignCreatorState,
-    ui: &UiTheme,
-) -> Element<'a, Message> {
-    let filled = creator.extra_fields_filled_count();
-    let toggle_label = if !creator.show_extra_fields && filled > 0 {
-        format!("{} ({filled})", t!("sign.extra_fields_toggle"))
-    } else {
-        t!("sign.extra_fields_toggle").into_owned()
-    };
-    let toggle_icon = if creator.show_extra_fields {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
-    let toggle_btn = action_button(
-        ui,
-        toggle_label,
-        Some(toggle_icon),
-        ButtonTone::Ghost,
-        Some(wrap_msg(PdfSignCreatorMessage::ToggleExtraFields)),
-    );
-    if !creator.show_extra_fields {
-        return toggle_btn;
-    }
-    let cert_ph = t!("sign.ph_certificate").into_owned();
-    let validity_ph = t!("sign.ph_validity").into_owned();
-    let org_ph = t!("sign.ph_organization").into_owned();
-    let issuer_ph = t!("sign.ph_issuer").into_owned();
-    let note_ph = t!("sign.ph_note").into_owned();
-    column![
-        toggle_btn,
-        row![
-            container(labeled_field(
-                ui,
-                "sign.field_certificate",
-                &creator.certificate,
-                &cert_ph,
-                msg_certificate,
-            ))
-            .width(Length::FillPortion(1)),
-            container(labeled_field(
-                ui,
-                "sign.field_validity",
-                &creator.validity,
-                &validity_ph,
-                msg_validity,
-            ))
-            .width(Length::FillPortion(1)),
-        ]
-        .spacing(8),
-        row![
-            container(labeled_field(
-                ui,
-                "sign.field_organization",
-                &creator.organization,
-                &org_ph,
-                msg_org,
-            ))
-            .width(Length::FillPortion(1)),
-            container(labeled_field(
-                ui,
-                "sign.field_issuer",
-                &creator.issuer,
-                &issuer_ph,
-                msg_issuer,
-            ))
-            .width(Length::FillPortion(1)),
-        ]
-        .spacing(8),
-        labeled_field(ui, "sign.field_note", &creator.note, &note_ph, msg_note),
-    ]
-    .spacing(8)
-    .into()
-}
-
-fn view_combined_facsimile_row<'a>(
-    creator: &'a PdfSignCreatorState,
-    ui: &UiTheme,
-    busy: bool,
-) -> Element<'a, Message> {
-    let has_facsimile = creator.imported_facsimile.is_some() || !creator.strokes.is_empty();
-    let status_key = if creator.imported_facsimile.is_some() {
-        "sign.facsimile_loaded"
-    } else if !creator.strokes.is_empty() {
-        "sign.facsimile_drawn"
-    } else {
-        "sign.combined_draw_hint"
-    };
-    let mut actions = row![action_button(
-        ui,
-        t!("sign.load_facsimile_btn"),
-        Some(IconName::FolderOpen),
-        ButtonTone::Secondary,
-        (!busy).then(|| wrap_msg(PdfSignCreatorMessage::PickFacsimileStart)),
-    )]
-    .spacing(6)
-    .align_y(Vertical::Center);
-    if has_facsimile {
-        actions = actions.push(action_button(
-            ui,
-            t!("sign.clear_btn"),
-            None,
-            ButtonTone::Ghost,
-            Some(wrap_msg(PdfSignCreatorMessage::ClearFacsimile)),
-        ));
-    }
-    column![
-        actions,
-        text(t!(status_key).into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-    ]
-    .spacing(4)
-    .into()
-}
-
-fn view_font_scale_row<'a>(creator: &'a PdfSignCreatorState, ui: &UiTheme) -> Element<'a, Message> {
-    let font_opts = [
-        SegmentedOption::new(StampFontPreset::Small, t!("sign.font_small")),
-        SegmentedOption::new(StampFontPreset::Normal, t!("sign.font_normal")),
-        SegmentedOption::new(StampFontPreset::Large, t!("sign.font_large")),
-    ];
-    let active_font = StampFontPreset::from_scale_pct(creator.font_scale_pct);
-    row![
-        text(t!("sign.font_scale_label").into_owned())
-            .size(ui.tokens.text.caption)
-            .color(ui.palette.text_secondary.to_iced()),
-        Space::new().width(Length::Fill),
-        segmented_control(ui, &font_opts, &active_font, |preset| {
-            wrap_msg(PdfSignCreatorMessage::SetFontPreset(preset))
-        }),
-    ]
-    .spacing(8)
-    .align_y(Vertical::Center)
-    .into()
-}
-
-fn view_stamp_tab<'a>(
-    creator: &'a PdfSignCreatorState,
-    ui: &UiTheme,
-    modal_height: f32,
-    busy: bool,
-) -> Element<'a, Message> {
-    let tpl_opts = [
-        SegmentedOption::new(StampTemplate::Classic, t!("sign.tpl_classic")),
-        SegmentedOption::new(StampTemplate::Gost, t!("sign.tpl_gost")),
-        SegmentedOption::new(StampTemplate::WithBadge, t!("sign.tpl_badge")),
-        SegmentedOption::new(StampTemplate::Combined, t!("sign.tpl_combined")),
-        SegmentedOption::new(StampTemplate::Compact, t!("sign.tpl_compact")),
-    ];
-    let owner_ph = t!("sign.ph_owner").into_owned();
-    let pos_ph = t!("sign.ph_position").into_owned();
-
-    let mut body = column![
-        view_stamp_preview(creator, ui, modal_height),
-        column![
-            text(t!("sign.template_label").into_owned())
-                .size(ui.tokens.text.micro)
-                .color(ui.palette.text_muted.to_iced()),
-            segmented_control(ui, &tpl_opts, &creator.template, |tpl| {
-                wrap_msg(PdfSignCreatorMessage::SetTemplate(tpl))
-            }),
-        ]
-        .spacing(4),
-        view_stamp_presets(creator, ui),
-        view_color_swatches(ui, &creator.color_hex, &creator.color_hex_input),
-        view_font_scale_row(creator, ui),
-        labeled_field(
-            ui,
-            "sign.field_title_top",
-            &creator.title_top,
-            "",
-            msg_title_top,
-        ),
-        labeled_field(
-            ui,
-            "sign.field_title_sub",
-            &creator.title_sub,
-            "",
-            msg_title_sub,
-        ),
-        row![
-            container(labeled_field(
-                ui,
-                "sign.field_owner",
-                &creator.owner,
-                &owner_ph,
-                msg_owner,
-            ))
-            .width(Length::FillPortion(1)),
-            container(labeled_field(
-                ui,
-                "sign.field_position",
-                &creator.position,
-                &pos_ph,
-                msg_position,
-            ))
-            .width(Length::FillPortion(1)),
-        ]
-        .spacing(8),
-        view_visible_fields_chips(creator, ui),
-        view_stamp_extra_fields(creator, ui),
-    ]
-    .spacing(8);
-
-    if creator.template == StampTemplate::Combined {
-        body = body.push(view_combined_facsimile_row(creator, ui, busy));
-    }
-    body = body.push(
-        text(t!("sign.visual_only_note").into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-    );
-    body.into()
-}
-
-fn view_draw_tab<'a>(
-    creator: &'a PdfSignCreatorState,
-    ui: &UiTheme,
-    modal_height: f32,
-) -> Element<'a, Message> {
-    let ink_color =
-        Srgb::from_hex(&creator.color_hex).map_or(Color::from_rgb8(17, 24, 39), Srgb::to_iced);
-    let border_col = ui.palette.border_strong.to_iced();
-    let pad_height = if modal_height < 520.0 {
-        ui.tokens.scaled(148.0)
-    } else {
-        ui.tokens.scaled(186.0)
-    };
-    let width_opts = [
-        SegmentedOption::new(4u8, t!("sign.stroke_thin")),
-        SegmentedOption::new(7u8, t!("sign.stroke_medium")),
-        SegmentedOption::new(11u8, t!("sign.stroke_thick")),
-    ];
-    let pad = container(
-        Canvas::new(DrawPadCanvas {
-            strokes: &creator.strokes,
-            ink_color,
-            stroke_width: f32::from(creator.draw_width) * 0.55,
-            guide_color: Color::from_rgba(0.6, 0.65, 0.72, 0.45),
-        })
-        .width(Length::Fill)
-        .height(Length::Fixed(pad_height)),
-    )
-    .width(Length::Fill)
-    .style(move |_| container::Style {
-        border: Border {
-            color: border_col,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        ..container::Style::default()
-    });
-
-    let tools_row = row![
-        text(t!("sign.stroke_width").into_owned())
-            .size(ui.tokens.text.caption)
-            .color(ui.palette.text_secondary.to_iced()),
-        segmented_control(ui, &width_opts, &creator.draw_width, |w| {
-            wrap_msg(PdfSignCreatorMessage::SetDrawWidth(w))
-        }),
-        Space::new().width(Length::Fill),
-        icon_button(
-            ui,
-            IconName::Undo,
-            ButtonTone::Ghost,
-            (!creator.strokes.is_empty()).then(|| wrap_msg(PdfSignCreatorMessage::UndoStroke)),
-        ),
-        action_button(
-            ui,
-            t!("sign.clear_btn"),
-            None,
-            ButtonTone::Ghost,
-            (!creator.strokes.is_empty()).then(|| wrap_msg(PdfSignCreatorMessage::ClearStrokes)),
-        ),
-    ]
-    .spacing(6)
-    .align_y(Vertical::Center);
-
-    column![
-        text(t!("sign.draw_hint").into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-        pad,
-        view_color_swatches(ui, &creator.color_hex, &creator.color_hex_input),
-        tools_row,
-    ]
-    .spacing(8)
-    .into()
 }
 
 fn view_creator_body<'a>(
@@ -1246,22 +548,17 @@ fn apply_draw_message(creator: &mut PdfSignCreatorState, msg: &PdfSignCreatorMes
         PdfSignCreatorMessage::SetDrawWidth(width) => {
             creator.draw_width = (*width).clamp(2, 20);
         }
-        PdfSignCreatorMessage::DrawStart(nx, ny) => {
+        PdfSignCreatorMessage::DrawStart(norm_x, norm_y) => {
             creator.imported_facsimile = None;
-            creator.strokes.push(vec![(*nx, *ny)]);
+            creator.strokes.start_stroke(*norm_x, *norm_y);
         }
-        PdfSignCreatorMessage::DrawMove(nx, ny) => {
-            if let Some(stroke) = creator.strokes.last_mut() {
-                let far_enough = stroke
-                    .last()
-                    .is_none_or(|&(lx, ly)| (*nx - lx).hypot(*ny - ly) >= DRAW_MIN_POINT_DIST);
-                if far_enough {
-                    stroke.push((*nx, *ny));
-                }
-            }
+        PdfSignCreatorMessage::DrawMove(norm_x, norm_y) => {
+            creator
+                .strokes
+                .push_point(*norm_x, *norm_y, DEFAULT_STROKE_MIN_DIST);
         }
         PdfSignCreatorMessage::UndoStroke => {
-            creator.strokes.pop();
+            creator.strokes.undo();
         }
         PdfSignCreatorMessage::ClearStrokes => {
             creator.strokes.clear();
@@ -1436,7 +733,7 @@ fn render_creator_output(
         return Err(t!("sign.err_empty_draw").into_owned());
     }
     let rendered = render_drawn_strokes_rgba(
-        &creator.strokes,
+        creator.strokes.as_slice(),
         &creator.color_hex,
         f32::from(creator.draw_width),
         DRAW_CANVAS_ASPECT,

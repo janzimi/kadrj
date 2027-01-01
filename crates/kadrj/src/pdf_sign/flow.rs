@@ -159,12 +159,12 @@ struct PdfSignBgJob {
     cancel: Arc<AtomicBool>,
 }
 
-fn suggest_signed_copy_name(source: &Path) -> String {
+fn suggest_signed_copy_name(source: &Path, suffix: &str) -> String {
     let stem = source.file_stem().map_or_else(
         || "document".to_string(),
         |s| s.to_string_lossy().into_owned(),
     );
-    format!("{stem}_signed.pdf")
+    format!("{stem}{suffix}.pdf")
 }
 
 fn suggest_profile_bundle_name(profile_name: &str) -> String {
@@ -805,7 +805,9 @@ impl KadrjApp {
         let generation = self.media_generation;
         self.pdf_sign.dialog_generation = Some(generation);
         let start_dir = source.parent().map(Path::to_path_buf);
-        let suggested = suggest_signed_copy_name(source);
+        let lang = self.config.resolved_language();
+        let suffix = self.config.signatures.effective_copy_suffix(lang);
+        let suggested = suggest_signed_copy_name(source, suffix);
         Task::perform(
             async move {
                 let mut dialog = rfd::AsyncFileDialog::new()

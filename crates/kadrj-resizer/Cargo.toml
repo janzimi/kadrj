@@ -9,16 +9,29 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aes.workspace = true
+cbc.workspace = true
+chrono.workspace = true
+des.workspace = true
 fast_image_resize.workspace = true
 flate2.workspace = true
+hmac.workspace = true
 image.workspace = true
 jpeg-encoder.workspace = true
 libheif-rs.workspace = true
 lopdf.workspace = true
+pbkdf2.workspace = true
 pdfium-render.workspace = true
+rand.workspace = true
 rayon.workspace = true
+rc2.workspace = true
+rsa.workspace = true
 serde.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subsetter.workspace = true
 tiff.workspace = true
+ttf-parser.workspace = true
 webp.workspace = true
 
 [dev-dependencies]

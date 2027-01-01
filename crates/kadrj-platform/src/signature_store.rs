@@ -13,6 +13,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{KadrjConfig, deserialize_lenient_enum};
+use crate::locale::ResolvedLanguage;
 
 pub const DEFAULT_STAMP_WIDTH_RATIO: f32 = 0.28;
 pub const MIN_STAMP_WIDTH_RATIO: f32 = 0.05;
@@ -31,6 +32,29 @@ static SIG_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 #[must_use]
 pub fn current_signing_timestamp() -> String {
     Local::now().format("%d.%m.%Y %H:%M:%S").to_string()
+}
+
+#[must_use]
+pub const fn default_signed_copy_suffix(lang: ResolvedLanguage) -> &'static str {
+    match lang {
+        ResolvedLanguage::Ru => "_подписан",
+        ResolvedLanguage::En => "_signed",
+    }
+}
+
+fn sanitize_copy_suffix(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| {
+            !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !ch.is_control()
+        })
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -169,6 +193,7 @@ pub struct SignatureProfileBundle {
     pub stamp: Option<StampFields>,
     pub image_png_base64: String,
     pub facsimile_png_base64: Option<String>,
+    pub pfx_base64: Option<String>,
 }
 
 impl Default for SignatureProfileBundle {
@@ -181,6 +206,7 @@ impl Default for SignatureProfileBundle {
             stamp: None,
             image_png_base64: String::new(),
             facsimile_png_base64: None,
+            pfx_base64: None,
         }
     }
 }
@@ -192,6 +218,8 @@ pub struct SignatureConfig {
     pub last_profile_id: Option<String>,
     pub remember_last_position: bool,
     pub default_width_ratio: f32,
+    pub signed_copy_suffix: Option<String>,
+    pub flatten_crypto_stamp: bool,
 }
 
 impl Default for SignatureConfig {
@@ -201,11 +229,22 @@ impl Default for SignatureConfig {
             last_profile_id: None,
             remember_last_position: true,
             default_width_ratio: DEFAULT_STAMP_WIDTH_RATIO,
+            signed_copy_suffix: None,
+            flatten_crypto_stamp: false,
         }
     }
 }
 
 impl SignatureConfig {
+    #[must_use]
+    pub fn effective_copy_suffix(&self, lang: ResolvedLanguage) -> &str {
+        self.signed_copy_suffix
+            .as_deref()
+            .map(str::trim)
+            .filter(|suffix| !suffix.is_empty())
+            .unwrap_or_else(|| default_signed_copy_suffix(lang))
+    }
+
     #[must_use]
     pub fn normalized(mut self) -> Self {
         if !self.default_width_ratio.is_finite() {
@@ -219,6 +258,10 @@ impl SignatureConfig {
             .take()
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty());
+        self.signed_copy_suffix = self
+            .signed_copy_suffix
+            .take()
+            .and_then(|val| sanitize_copy_suffix(&val));
         self
     }
 }
@@ -360,6 +403,21 @@ fn fallback_bundle_name(src_path: &Path, fallback_id: &str) -> String {
     }
 }
 
+fn decode_optional_pfx_base64(raw: Option<&str>) -> io::Result<Option<Vec<u8>>> {
+    let Some(b64) = raw.map(str::trim).filter(|val| !val.is_empty()) else {
+        return Ok(None);
+    };
+    let bytes = decode_base64(b64)?;
+    // Valid PKCS#12 PFX containers always start with an ASN.1 SEQUENCE tag (0x30).
+    if bytes.len() < 16 || bytes[0] != 0x30 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "signature bundle PFX is not a valid PKCS#12 container",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
 impl SignatureStore {
     #[must_use]
     pub fn default_dir_path() -> PathBuf {
@@ -431,6 +489,39 @@ impl SignatureStore {
             .map(|name| self.dir.join(name))
     }
 
+    #[must_use]
+    pub fn profile_pfx_path(&self, profile: &SignatureProfile) -> Option<PathBuf> {
+        let raw = profile
+            .pfx_path
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())?;
+        if raw.is_absolute() {
+            Some(raw.to_path_buf())
+        } else {
+            Some(self.dir.join(raw))
+        }
+    }
+
+    pub fn save_profile_pfx(&self, profile_id: &str, pfx_bytes: &[u8]) -> io::Result<PathBuf> {
+        fs::create_dir_all(&self.dir)?;
+        let file_name = format!("{profile_id}.pfx");
+        let target = self.dir.join(&file_name);
+        let seq = SIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self.dir.join(format!(
+            ".{profile_id}.pfx.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        if let Err(err) = fs::write(&tmp_path, pfx_bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = replace_atomic(&tmp_path, &target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(PathBuf::from(file_name))
+    }
+
     pub fn upsert(&mut self, profile: SignatureProfile) -> io::Result<()> {
         if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
             *existing = profile;
@@ -450,6 +541,13 @@ impl SignatureStore {
         }
         if let Some(facsimile_path) = self.profile_facsimile_path(&removed) {
             let _ = fs::remove_file(facsimile_path);
+        }
+        if let Some(pfx_rel) = removed
+            .pfx_path
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty() && !path.is_absolute())
+        {
+            let _ = fs::remove_file(self.dir.join(pfx_rel));
         }
         self.save()?;
         Ok(true)
@@ -487,6 +585,10 @@ impl SignatureStore {
             Some(path) if path.exists() => Some(encode_base64(&fs::read(path)?)),
             _ => None,
         };
+        let pfx_base64 = match self.profile_pfx_path(profile) {
+            Some(path) if path.exists() => Some(encode_base64(&fs::read(path)?)),
+            _ => None,
+        };
         let bundle = SignatureProfileBundle {
             version: SIGNATURE_BUNDLE_VERSION,
             name: profile.name.clone(),
@@ -495,6 +597,7 @@ impl SignatureStore {
             stamp: profile.stamp.clone(),
             image_png_base64: encode_base64(&image_bytes),
             facsimile_png_base64,
+            pfx_base64,
         };
         let json = serde_json::to_string_pretty(&bundle)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -557,6 +660,7 @@ impl SignatureStore {
             }
             _ => None,
         };
+        let pfx_bytes = decode_optional_pfx_base64(bundle.pfx_base64.as_deref())?;
         let width_ratio = if bundle.default_width_ratio.is_finite() {
             bundle
                 .default_width_ratio
@@ -583,6 +687,20 @@ impl SignatureStore {
         } else {
             None
         };
+        let pfx_path = if let Some(raw_pfx) = pfx_bytes {
+            match self.save_profile_pfx(&new_id, &raw_pfx) {
+                Ok(rel_path) => Some(rel_path),
+                Err(err) => {
+                    let _ = fs::remove_file(&image_path);
+                    if let Some(fac_name) = &facsimile_file {
+                        let _ = fs::remove_file(self.dir.join(fac_name));
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         let profile = SignatureProfile {
             id: new_id,
             name,
@@ -591,12 +709,15 @@ impl SignatureStore {
             facsimile_file: facsimile_file.clone(),
             default_width_ratio: width_ratio,
             stamp: bundle.stamp,
-            pfx_path: None,
+            pfx_path: pfx_path.clone(),
         };
         if let Err(err) = self.upsert(profile.clone()) {
             let _ = fs::remove_file(&image_path);
             if let Some(fac_name) = facsimile_file {
                 let _ = fs::remove_file(self.dir.join(fac_name));
+            }
+            if let Some(rel_pfx) = pfx_path {
+                let _ = fs::remove_file(self.dir.join(rel_pfx));
             }
             return Err(err);
         }
@@ -607,13 +728,16 @@ impl SignatureStore {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::locale::ResolvedLanguage;
 
     use super::{
         DEFAULT_STAMP_FONT_SCALE_PCT, DEFAULT_STAMP_WIDTH_RATIO, MAX_STAMP_WIDTH_RATIO,
         MIN_STAMP_WIDTH_RATIO, PNG_MAGIC, SignatureConfig, SignatureKind, SignatureProfile,
         SignatureStore, StampFields, StampTemplate, current_signing_timestamp, decode_base64,
-        encode_base64,
+        default_signed_copy_suffix, encode_base64,
     };
 
     static STORE_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -676,10 +800,29 @@ mod tests {
             last_profile_id: Some("   ".to_string()),
             remember_last_position: true,
             default_width_ratio: 5.0,
+            signed_copy_suffix: Some("  _ЭП/2026: ".to_string()),
+            flatten_crypto_stamp: true,
         }
         .normalized();
         assert_eq!(cfg.last_profile_id, None);
         assert!((cfg.default_width_ratio - MAX_STAMP_WIDTH_RATIO).abs() < 1e-6);
+        assert_eq!(cfg.signed_copy_suffix.as_deref(), Some("_ЭП2026"));
+        assert_eq!(cfg.effective_copy_suffix(ResolvedLanguage::Ru), "_ЭП2026");
+        assert!(cfg.flatten_crypto_stamp);
+
+        let default_cfg = SignatureConfig::default();
+        assert_eq!(
+            default_cfg.effective_copy_suffix(ResolvedLanguage::Ru),
+            "_подписан"
+        );
+        assert_eq!(
+            default_cfg.effective_copy_suffix(ResolvedLanguage::En),
+            "_signed"
+        );
+        assert_eq!(
+            default_signed_copy_suffix(ResolvedLanguage::Ru),
+            "_подписан"
+        );
 
         let nan_cfg = SignatureConfig {
             default_width_ratio: f32::NAN,
@@ -784,12 +927,13 @@ mod tests {
                 font_scale_pct: 120,
                 ..StampFields::default()
             }),
-            pfx_path: None,
+            pfx_path: Some(PathBuf::from("sig_orig.pfx")),
         };
         let mut main_png = PNG_MAGIC.to_vec();
         main_png.extend_from_slice(b"main_payload");
         let mut fac_png = PNG_MAGIC.to_vec();
         fac_png.extend_from_slice(b"facsimile_payload");
+        let fake_pfx = [0x30u8; 32];
         fs::create_dir_all(&source_dir).unwrap();
         fs::write(
             source_store.profile_image_path(&exported_profile),
@@ -803,6 +947,9 @@ mod tests {
             &fac_png,
         )
         .unwrap();
+        source_store
+            .save_profile_pfx("sig_orig", &fake_pfx)
+            .unwrap();
         source_store.upsert(exported_profile).unwrap();
         source_store
             .export_profile_bundle("sig_orig", &bundle_path)
@@ -823,6 +970,11 @@ mod tests {
             fs::read(target_store.profile_facsimile_path(&imported).unwrap()).unwrap(),
             fac_png
         );
+        let imported_pfx_path = target_store.profile_pfx_path(&imported).unwrap();
+        assert_eq!(fs::read(&imported_pfx_path).unwrap(), fake_pfx);
+
+        assert!(target_store.remove(&imported.id).unwrap());
+        assert!(!imported_pfx_path.exists());
 
         let bad_bundle = root.join("bad.kadrj-sig.json");
         fs::write(&bad_bundle, r#"{"version":1,"image_png_base64":"AAAA"}"#).unwrap();

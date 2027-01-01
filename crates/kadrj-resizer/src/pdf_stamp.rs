@@ -1,5 +1,8 @@
-//! Visual PDF signature/stamp embedding via `lopdf` Image `XObject` + `SMask` (`FlateDecode`)
-//! without calling `doc.prune_objects()`.
+//! Visual PDF signature/stamp embedding via `lopdf` Image `XObject` + `SMask` and vector
+//! `Form XObject` (`LiberationSerif` `TrueType` subset) without calling `doc.prune_objects()`.
+
+mod font_subset;
+pub mod vector;
 
 use std::fs;
 use std::io::Write;
@@ -12,6 +15,11 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::fs_ops::to_fs_path;
 use crate::pdf_edit::{PdfEditError, inherited_page_rotation, map_lopdf_open_error, resolve_obj};
+
+pub use self::vector::{
+    BuiltVectorStamp, VectorStampEntry, VectorStampSpec, VectorStampStyle,
+    build_vector_stamp_form_xobject, parse_hex_color_rgb,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PdfStampPlacement {
@@ -74,7 +82,7 @@ pub struct PdfStampOutcome {
     pub stamped_count: usize,
 }
 
-fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, PdfEditError> {
+pub(crate) fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, PdfEditError> {
     let mut enc = ZlibEncoder::new(Vec::with_capacity(data.len() / 2), Compression::default());
     enc.write_all(data)
         .map_err(|err| PdfEditError::Io(err.to_string()))?;
@@ -82,7 +90,10 @@ fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, PdfEditError> {
         .map_err(|err| PdfEditError::Io(err.to_string()))
 }
 
-fn add_rgba_xobject(doc: &mut Document, img: &PdfStampImage) -> Result<ObjectId, PdfEditError> {
+pub(crate) fn add_rgba_xobject(
+    doc: &mut Document,
+    img: &PdfStampImage,
+) -> Result<ObjectId, PdfEditError> {
     let px_count = (img.width as usize).saturating_mul(img.height as usize);
     let mut rgb = Vec::with_capacity(px_count * 3);
     let mut alpha = Vec::with_capacity(px_count);
@@ -123,7 +134,11 @@ fn pdf_number(obj: &Object) -> Option<f32> {
     }
 }
 
-fn inherited_page_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
+pub(crate) fn inherited_page_box(
+    doc: &Document,
+    page_id: ObjectId,
+    key: &[u8],
+) -> Option<[f32; 4]> {
     let mut current_id = Some(page_id);
     for _ in 0..16 {
         let id = current_id?;
@@ -214,7 +229,7 @@ fn inherited_resources_dict(doc: &Document, page_id: ObjectId) -> Dictionary {
     Dictionary::new()
 }
 
-fn attach_unique_xobject_resource(
+pub(crate) fn attach_unique_xobject_resource(
     doc: &mut Document,
     page_id: ObjectId,
     xobj_id: ObjectId,
@@ -246,7 +261,7 @@ fn attach_unique_xobject_resource(
     Ok(res_name)
 }
 
-fn append_isolated_stamp_stream(
+pub(crate) fn append_isolated_stamp_stream(
     doc: &mut Document,
     page_id: ObjectId,
     stamp_ops: &[u8],
@@ -402,6 +417,113 @@ where
     on_progress(5);
     let input = fs::read(to_fs_path(file_path)).map_err(|err| PdfEditError::Io(err.to_string()))?;
     stamp_pdf_bytes_with_progress(&input, stamps, cancel, on_progress)
+}
+
+pub fn stamp_pdf_vector_bytes_with_progress<F>(
+    input: &[u8],
+    stamps: &[(PdfStampPlacement, &VectorStampSpec)],
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PdfStampOutcome, PdfEditError>
+where
+    F: FnMut(u8),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PdfEditError::Cancelled);
+    }
+    on_progress(10);
+
+    let mut doc = Document::load_mem(input).map_err(|err| map_lopdf_open_error(&err))?;
+    if doc.is_encrypted() {
+        return Err(PdfEditError::Encrypted);
+    }
+    let pages = doc.get_pages();
+    let total = pages.len();
+    if stamps.is_empty() {
+        on_progress(100);
+        return Ok(PdfStampOutcome {
+            bytes: input.to_vec(),
+            page_count: total,
+            stamped_count: 0,
+        });
+    }
+
+    let stamp_total = stamps.len();
+    for (idx, (placement, spec)) in stamps.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(PdfEditError::Cancelled);
+        }
+        let page_num = u32::try_from(placement.page_index)
+            .ok()
+            .and_then(|p| p.checked_add(1))
+            .ok_or(PdfEditError::PageOutOfBounds {
+                index: placement.page_index,
+                total,
+            })?;
+        let page_id = pages
+            .get(&page_num)
+            .copied()
+            .ok_or(PdfEditError::PageOutOfBounds {
+                index: placement.page_index,
+                total,
+            })?;
+
+        let page_box = inherited_page_box(&doc, page_id, b"CropBox")
+            .or_else(|| inherited_page_box(&doc, page_id, b"MediaBox"))
+            .unwrap_or([0.0, 0.0, 595.0, 842.0]);
+        let rot = inherited_page_rotation(&doc, page_id);
+        let mat = compute_stamp_cm_matrix(page_box, rot, *placement);
+
+        let built = build_vector_stamp_form_xobject(&mut doc, spec)?;
+        let res_name = attach_unique_xobject_resource(&mut doc, page_id, built.form_xobject_id)?;
+        let inv_w = 1.0 / built.width_units.max(1.0);
+        let inv_h = 1.0 / built.height_units.max(1.0);
+        let ops = format!(
+            "q\n{:.6} {:.6} {:.6} {:.6} {:.4} {:.4} cm\n/{res_name} Do\nQ\n",
+            mat[0] * inv_w,
+            mat[1] * inv_w,
+            mat[2] * inv_h,
+            mat[3] * inv_h,
+            mat[4],
+            mat[5],
+        );
+        append_isolated_stamp_stream(&mut doc, page_id, ops.as_bytes())?;
+
+        let pct = 20 + ((idx + 1) * 60 / stamp_total) as u8;
+        on_progress(pct.min(80));
+    }
+
+    // Never call doc.prune_objects() in lopdf 0.47 when modifying PDFs in place.
+    let mut out_bytes = Vec::with_capacity(input.len() + 8192);
+    doc.save_to(&mut out_bytes)
+        .map_err(|err| PdfEditError::Io(err.to_string()))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PdfEditError::Cancelled);
+    }
+    on_progress(100);
+
+    Ok(PdfStampOutcome {
+        bytes: out_bytes,
+        page_count: total,
+        stamped_count: stamp_total,
+    })
+}
+
+pub fn stamp_pdf_vector_file_with_progress<F>(
+    file_path: &Path,
+    stamps: &[(PdfStampPlacement, &VectorStampSpec)],
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PdfStampOutcome, PdfEditError>
+where
+    F: FnMut(u8),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(PdfEditError::Cancelled);
+    }
+    on_progress(5);
+    let input = fs::read(to_fs_path(file_path)).map_err(|err| PdfEditError::Io(err.to_string()))?;
+    stamp_pdf_vector_bytes_with_progress(&input, stamps, cancel, on_progress)
 }
 
 #[cfg(test)]

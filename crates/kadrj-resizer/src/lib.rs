@@ -9,6 +9,7 @@ pub mod image_io;
 pub mod jpeg_opt;
 pub mod live;
 pub mod pdf_compress;
+pub mod pdf_crypto;
 pub mod pdf_edit;
 pub mod pdf_merge;
 pub mod pdf_render;
@@ -38,6 +39,13 @@ pub use pdf_compress::{
     PdfCompressOptions, PdfCompressOutcome, compress_pdf_bytes, compress_pdf_bytes_with_progress,
     compress_pdf_file_to_bytes, compress_pdf_file_with_progress, format_compressed_stem,
 };
+pub use pdf_crypto::{
+    CertInfo, CryptoError, DetachedSigInfo, GeneratedIdentity, PdfCryptoSignOutcome,
+    PdfCryptoSignRequest, PdfCryptoVisual, PfxIdentity, SelfSignedCertParams, build_pfx_bytes,
+    create_detached_cms_signature, generate_pfx_bundle, generate_self_signed_identity,
+    load_pfx_identity, parse_cms_signature_bytes, parse_x509_cert_info,
+    sign_pdf_bytes_with_progress, sign_pdf_file_with_progress,
+};
 pub use pdf_edit::{
     PdfEditError, PdfRotateOutcome, compose_pdf_rotation, rotate_pdf_page_bytes_with_progress,
     rotate_pdf_page_file_with_progress,
@@ -47,8 +55,10 @@ pub use pdf_merge::{
     save_pdf_pages_atomic,
 };
 pub use pdf_stamp::{
-    PdfStampImage, PdfStampOutcome, PdfStampPlacement, stamp_pdf_bytes_with_progress,
-    stamp_pdf_file_with_progress,
+    BuiltVectorStamp, PdfStampImage, PdfStampOutcome, PdfStampPlacement, VectorStampEntry,
+    VectorStampSpec, VectorStampStyle, build_vector_stamp_form_xobject, parse_hex_color_rgb,
+    stamp_pdf_bytes_with_progress, stamp_pdf_file_with_progress,
+    stamp_pdf_vector_bytes_with_progress, stamp_pdf_vector_file_with_progress,
 };
 pub use pipeline::{compress_pdf_batch, images_to_pdf_batch, process_batch};
 pub use resize::resize_rgba_raw;

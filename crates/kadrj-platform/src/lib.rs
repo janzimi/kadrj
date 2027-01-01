@@ -59,7 +59,7 @@ pub use signature_store::{
     DEFAULT_STAMP_FONT_SCALE_PCT, DEFAULT_STAMP_WIDTH_RATIO, MAX_STAMP_FONT_SCALE_PCT,
     MIN_STAMP_FONT_SCALE_PCT, SIGNATURE_BUNDLE_VERSION, SignatureConfig, SignatureKind,
     SignatureProfile, SignatureProfileBundle, SignatureStore, StampFields, StampTemplate,
-    current_signing_timestamp,
+    current_signing_timestamp, default_signed_copy_suffix,
 };
 pub use sys_mem::{
     BUDGET_HIGH_RAM_BYTES, BUDGET_LOW_RAM_BYTES, BUDGET_MID_RAM_BYTES, BUDGET_UNKNOWN_RAM_BYTES,
