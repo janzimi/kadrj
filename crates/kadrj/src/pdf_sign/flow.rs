@@ -34,6 +34,7 @@ use super::batch::{BatchSignMessage, BatchSignState};
 use super::creator::{PdfSignCreatorMessage, PdfSignCreatorState};
 use super::overlay::PdfPlacedStampOverlay;
 use super::panel::pfx_password_input_id;
+use super::profile_io::{ExportProfileDialogState, ImportProfileDialogState, ProfileIoMessage};
 use crate::app::{KadrjApp, Message};
 use crate::compress_flow::backup_path_to_trash;
 use crate::notifications::ToastNotice;
@@ -62,9 +63,8 @@ pub enum PdfSignMessage {
     ConfirmDeleteProfile(String),
     ProfileFilterChanged(String),
     ExportProfileStart(String),
-    ExportProfilePicked(u64, String, Option<PathBuf>),
     ImportProfileStart,
-    ImportProfilePicked(u64, Option<PathBuf>),
+    ProfileIo(ProfileIoMessage),
     PlaceOnCurrentPage,
     ClearPlacement,
     SetWidthPercent(u8),
@@ -124,6 +124,8 @@ pub(crate) struct PdfSignState {
     pub(crate) pfx_passwords: HashMap<String, String>,
     pub(crate) pfx_prompt: Option<PfxPasswordPrompt>,
     pub(crate) batch: BatchSignState,
+    pub(crate) export_dialog: Option<ExportProfileDialogState>,
+    pub(crate) import_dialog: Option<ImportProfileDialogState>,
     pub(crate) pending_open_on_load: bool,
     pub(crate) save_progress: Option<ActiveProgress>,
     pub(crate) dialog_generation: Option<u64>,
@@ -152,6 +154,8 @@ impl Default for PdfSignState {
             pfx_passwords: HashMap::new(),
             pfx_prompt: None,
             batch: BatchSignState::default(),
+            export_dialog: None,
+            import_dialog: None,
             pending_open_on_load: false,
             save_progress: None,
             dialog_generation: None,
@@ -177,6 +181,8 @@ impl PdfSignState {
         self.pfx_prompt = None;
         self.batch.open = false;
         self.batch.files.clear();
+        self.export_dialog = None;
+        self.import_dialog = None;
         self.pending_delete_id = None;
         self.dialog_generation = None;
     }
@@ -572,6 +578,11 @@ impl KadrjApp {
         }
         if self.pdf_sign.batch.open {
             self.pdf_sign.batch.open = false;
+            return;
+        }
+        if self.pdf_sign.export_dialog.take().is_some()
+            || self.pdf_sign.import_dialog.take().is_some()
+        {
             return;
         }
         if self.pdf_sign.creator.is_some() {
@@ -1176,16 +1187,12 @@ impl KadrjApp {
                 self.pdf_sign.profile_filter = query;
                 Task::none()
             }
-            PdfSignMessage::ExportProfileStart(id) => self.start_export_signature_profile(id),
-            PdfSignMessage::ExportProfilePicked(gen_id, id, picked) => {
-                self.handle_export_signature_profile_picked(gen_id, &id, picked);
+            PdfSignMessage::ExportProfileStart(id) => {
+                self.open_export_profile_dialog(&id);
                 Task::none()
             }
             PdfSignMessage::ImportProfileStart => self.start_import_signature_profile(),
-            PdfSignMessage::ImportProfilePicked(gen_id, picked) => {
-                self.handle_import_signature_profile_picked(gen_id, picked);
-                Task::none()
-            }
+            PdfSignMessage::ProfileIo(io_msg) => self.handle_profile_io_message(io_msg),
             PdfSignMessage::PlaceOnCurrentPage => {
                 if let Some(active_id) = self.pdf_sign.active_profile_id.clone() {
                     self.pdf_sign.placed = None;

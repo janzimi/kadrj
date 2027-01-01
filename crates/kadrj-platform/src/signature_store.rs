@@ -1186,10 +1186,8 @@ mod tests {
     #[test]
     fn export_and_import_library_partial_and_raw_pfx() {
         let seq = STORE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "kadrj_sig_lib_bundle_{}_{seq}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("kadrj_sig_lib_bundle_{}_{seq}", std::process::id()));
         let source_dir = root.join("src");
         let target_dir = root.join("dst");
         let _ = fs::remove_dir_all(&root);

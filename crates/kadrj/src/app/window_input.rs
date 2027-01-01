@@ -754,6 +754,13 @@ impl KadrjApp {
             }
             return Task::none();
         }
+        if self.pdf_sign.export_dialog.is_some() || self.pdf_sign.import_dialog.is_some() {
+            if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
+                self.pdf_sign.export_dialog = None;
+                self.pdf_sign.import_dialog = None;
+            }
+            return Task::none();
+        }
         if self.pending_delete_confirm.is_some() {
             return self.handle_delete_dialog_key(physical_key);
         }

@@ -273,11 +273,7 @@ fn view_profile_row<'a>(
 
     let mut content = row![name_el].spacing(4).align_y(Vertical::Center);
     if profile.pfx_path.is_some() {
-        content = content.push(view_quiet_badge(
-            ui,
-            t!("sign.badge_ep").into_owned(),
-            true,
-        ));
+        content = content.push(view_quiet_badge(ui, t!("sign.badge_ep").into_owned(), true));
     }
     content = content.push(view_quiet_badge(
         ui,
@@ -731,11 +727,11 @@ fn view_sign_sidebar<'a>(app: &'a KadrjApp, ui: &UiTheme, overlay: bool) -> Elem
     let panel_box = container(panel_col)
         .width(Length::Fixed(ui.tokens.scaled(PDF_SIDEBAR_WIDTH)))
         .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(panel_bg)),
-        shadow: drawer_shadow,
-        ..container::Style::default()
-    });
+        .style(move |_| container::Style {
+            background: Some(Background::Color(panel_bg)),
+            shadow: drawer_shadow,
+            ..container::Style::default()
+        });
 
     let wrapped = row![hairline_v(ui), panel_box].height(Length::Fill);
     if overlay {

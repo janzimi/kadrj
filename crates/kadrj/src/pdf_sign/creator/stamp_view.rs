@@ -496,11 +496,7 @@ fn view_live_preview_pane<'a>(
     };
     let preview_card = container(card_inner)
         .width(Length::Fill)
-        .height(if tall {
-            Length::Fill
-        } else {
-            Length::Shrink
-        })
+        .height(if tall { Length::Fill } else { Length::Shrink })
         .padding(10.0)
         .align_x(Horizontal::Center)
         .align_y(Vertical::Center)

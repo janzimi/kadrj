@@ -16,3 +16,4 @@ pub(crate) use self::overlay::{
     hover_stamp_cursor, stamp_drag_move_event, stamp_handle_cursor, try_start_stamp_interaction,
 };
 pub(crate) use self::panel::{view_pdf_sign_panel, view_pfx_password_dialog};
+pub(crate) use self::profile_io::{view_export_profile_dialog, view_import_profile_dialog};

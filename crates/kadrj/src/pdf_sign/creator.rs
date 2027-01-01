@@ -685,8 +685,12 @@ impl PdfSignCreatorState {
             }
             if fields.issuer.trim().is_empty() {
                 let issuer = self.organization.trim();
-                fields.issuer =
-                    if issuer.is_empty() { self.owner.trim() } else { issuer }.to_string();
+                fields.issuer = if issuer.is_empty() {
+                    self.owner.trim()
+                } else {
+                    issuer
+                }
+                .to_string();
             }
         }
         fields
@@ -849,8 +853,9 @@ pub fn view_pdf_sign_creator_dialog<'a>(
     } else {
         creator.step == WizardStep::Appearance
     };
-    let wide_split =
-        is_appearance && creator.tab != CreatorTab::Draw && window_size.width >= ui.tokens.scaled(820.0);
+    let wide_split = is_appearance
+        && creator.tab != CreatorTab::Draw
+        && window_size.width >= ui.tokens.scaled(820.0);
     let target_width = if wide_split { 860.0 } else { 600.0 };
     let modal_width = ui
         .tokens

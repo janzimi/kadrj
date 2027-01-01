@@ -20,8 +20,8 @@ use crate::overlays::{
     view_floating_toolbar, view_pdf_password_dialog, view_unsaved_edits_dialog,
 };
 use crate::pdf_sign::{
-    view_batch_sign_dialog, view_pdf_sign_creator_dialog, view_pdf_sign_panel,
-    view_pfx_password_dialog,
+    view_batch_sign_dialog, view_export_profile_dialog, view_import_profile_dialog,
+    view_pdf_sign_creator_dialog, view_pdf_sign_panel, view_pfx_password_dialog,
 };
 use crate::pdf_tools::view_pdf_search_bar;
 use crate::progress::view_progress_overlay;
@@ -722,6 +722,12 @@ impl KadrjApp {
         }
         if self.pdf_sign.batch.open {
             layers = layers.push(view_batch_sign_dialog(self, &ui));
+        }
+        if self.pdf_sign.export_dialog.is_some() {
+            layers = layers.push(view_export_profile_dialog(self, &ui));
+        }
+        if self.pdf_sign.import_dialog.is_some() {
+            layers = layers.push(view_import_profile_dialog(self, &ui));
         }
         if let Some(prompt) = &self.pdf_sign.pfx_prompt {
             layers = layers.push(view_pfx_password_dialog(prompt, &ui));
