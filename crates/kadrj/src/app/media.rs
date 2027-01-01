@@ -420,6 +420,7 @@ impl KadrjApp {
     ) -> Task<Message> {
         self.is_loading = false;
         self.load_error = None;
+        self.pdf_sign.pending_open_on_load = false;
         let saved_state = self.pending_file_state.take();
         let pages = media.page_count().max(1);
         let page_idx = match target_page {

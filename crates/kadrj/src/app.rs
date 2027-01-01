@@ -295,7 +295,7 @@ impl KadrjApp {
             timers: DeferredTimers::with_floating_hide(floating_bar_hide_due),
             ui_theme: cached_ui_theme,
         };
-        let app = Self::from_boot(BootInit {
+        let mut app = Self::from_boot(BootInit {
             config: boot.config,
             store: boot.store,
             rt,
@@ -324,6 +324,12 @@ impl KadrjApp {
             taskbar,
             now,
         });
+        if boot.cli_open_sign {
+            app.pdf_sign.pending_open_on_load = true;
+            if !boot.cli_sign_files.is_empty() {
+                app.pdf_sign.batch.push_unique_pdfs(boot.cli_sign_files);
+            }
+        }
         let init_tasks = Task::batch([
             window::oldest().map(Message::WindowIdReady),
             Task::done(Message::BootstrapTarget(boot.cli_target)),

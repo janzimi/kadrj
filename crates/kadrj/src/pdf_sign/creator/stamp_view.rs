@@ -11,6 +11,7 @@ use kadrj_ui::{
 };
 use rust_i18n::t;
 
+use super::cert_view::view_cert_section;
 use super::draw_view::view_color_swatches;
 use super::{
     PdfSignCreatorMessage, PdfSignCreatorState, StampFieldToggle, StampFontPreset, StampPreset,
@@ -377,6 +378,7 @@ pub(super) fn view_stamp_tab<'a>(
 
     let mut body = column![
         view_stamp_preview(creator, ui, modal_height),
+        view_cert_section(creator, ui, busy),
         column![
             text(t!("sign.template_label").into_owned())
                 .size(ui.tokens.text.micro)
@@ -430,10 +432,12 @@ pub(super) fn view_stamp_tab<'a>(
     if creator.template == StampTemplate::Combined {
         body = body.push(view_combined_facsimile_row(creator, ui, busy));
     }
-    body = body.push(
-        text(t!("sign.visual_only_note").into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-    );
+    if !creator.has_attached_pfx() {
+        body = body.push(
+            text(t!("sign.visual_only_note").into_owned())
+                .size(ui.tokens.text.micro)
+                .color(ui.palette.text_muted.to_iced()),
+        );
+    }
     body.into()
 }

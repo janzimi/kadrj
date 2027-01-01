@@ -736,6 +736,24 @@ impl KadrjApp {
             }
             return Task::none();
         }
+        if self.pdf_sign.pfx_prompt.is_some() {
+            return match physical_key {
+                keyboard::key::Physical::Code(keyboard::key::Code::Escape) => {
+                    self.pdf_sign.pfx_prompt = None;
+                    Task::none()
+                }
+                keyboard::key::Physical::Code(
+                    keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
+                ) if self.held_modifiers == Modifiers::NONE => self.submit_pfx_password_prompt(),
+                _ => Task::none(),
+            };
+        }
+        if self.pdf_sign.batch.open {
+            if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
+                self.pdf_sign.batch.open = false;
+            }
+            return Task::none();
+        }
         if self.pending_delete_confirm.is_some() {
             return self.handle_delete_dialog_key(physical_key);
         }
@@ -1249,6 +1267,8 @@ impl KadrjApp {
         self.rt.timers.window_placement_save = None;
         self.pdf_auth.passwords.clear();
         self.pdf_auth.prompt = None;
+        self.pdf_sign.pfx_passwords.clear();
+        self.pdf_sign.pfx_prompt = None;
         self.rotate.reset();
         self.compress.clear_all_disk_undos();
         self.record_active_file_state();

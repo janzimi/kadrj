@@ -433,9 +433,21 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::Signatures,
+        title_key: "settings.sig_copy_suffix",
+        desc_key: Some("settings.sig_copy_suffix_desc"),
+        keywords: "signature copy suffix filename signed подпись копия суффикс имя файла подписан",
+    },
+    SearchEntry {
+        tab: SettingsTab::Signatures,
+        title_key: "settings.sig_flatten_crypto",
+        desc_key: Some("settings.sig_flatten_crypto_desc"),
+        keywords: "signature pfx flatten layer stamp crypto подпись сертификат впечь слой штамп крипто",
+    },
+    SearchEntry {
+        tab: SettingsTab::Signatures,
         title_key: "settings.sig_library_folder",
-        desc_key: Some("settings.sig_pfx_batch_planned_desc"),
-        keywords: "signature library pfx batch explorer dolphin подпись библиотека сертификат пакетное",
+        desc_key: Some("settings.sig_library_folder_desc"),
+        keywords: "signature library pfx folder explorer dolphin подпись библиотека сертификат папка",
     },
     SearchEntry {
         tab: SettingsTab::Notifications,
@@ -670,6 +682,8 @@ fn signatures_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
     usize::from(cur.auto_save_on_place != base.auto_save_on_place)
         + usize::from(cur.remember_last_position != base.remember_last_position)
         + usize::from(width_changed)
+        + usize::from(cur.signed_copy_suffix != base.signed_copy_suffix)
+        + usize::from(cur.flatten_crypto_stamp != base.flatten_crypto_stamp)
 }
 
 fn notifications_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
@@ -852,6 +866,8 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.signatures.auto_save_on_place = def.signatures.auto_save_on_place;
             cfg.signatures.remember_last_position = def.signatures.remember_last_position;
             cfg.signatures.default_width_ratio = def.signatures.default_width_ratio;
+            cfg.signatures.signed_copy_suffix = def.signatures.signed_copy_suffix;
+            cfg.signatures.flatten_crypto_stamp = def.signatures.flatten_crypto_stamp;
         }
         SettingsTab::Notifications => {
             cfg.notifications = def.notifications;
@@ -1284,12 +1300,13 @@ mod tests {
         cfg.notifications.categories.clipboard = false;
         cfg.signatures.auto_save_on_place = false;
         cfg.signatures.default_width_ratio = 0.40;
+        cfg.signatures.flatten_crypto_stamp = true;
 
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 2);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Viewer), 1);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 7);
-        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Signatures), 2);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Signatures), 3);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Notifications), 2);
 
         reset_tab_defaults(&mut cfg, SettingsTab::Viewer);

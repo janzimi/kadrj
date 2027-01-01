@@ -1,6 +1,7 @@
 //! Interactive signature profile creator modal (`Stamp` with 4 templates and live preview +
 //! freehand `Draw` canvas) saving `PNG` assets into `SignatureStore`.
 
+mod cert_view;
 mod draw_view;
 mod stamp_view;
 
@@ -14,6 +15,10 @@ use kadrj_platform::{
     DEFAULT_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT, MIN_STAMP_FONT_SCALE_PCT,
     ResolvedLanguage, SignatureKind, SignatureProfile, StampFields, StampTemplate,
     current_signing_timestamp,
+};
+use kadrj_resizer::{
+    CertInfo, CryptoError, SelfSignedCertParams, generate_pfx_bundle, load_pfx_identity,
+    parse_cms_signature_bytes,
 };
 use kadrj_ui::{
     ButtonTone, IconName, ModalDialogSpec, SegmentedOption, UiTheme, action_button,
@@ -37,6 +42,13 @@ const DRAW_CANVAS_ASPECT: f32 = 2.4;
 pub enum CreatorTab {
     Stamp,
     Draw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CertPanelMode {
+    None,
+    CreatePfx,
+    ImportPfxPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +185,19 @@ pub enum PdfSignCreatorMessage {
     DrawEnd,
     UndoStroke,
     ClearStrokes,
+    OpenCertWizard,
+    CancelCertPanel,
+    CertOrgUnitChanged(String),
+    CertValidityYearsChanged(u32),
+    CertPasswordChanged(String),
+    CertPasswordConfirmChanged(String),
+    GeneratePfxConfirm,
+    PickPfxStart,
+    PickPfxPicked(u64, Option<PathBuf>),
+    UnlockPickedPfx,
+    PickSigInfoStart,
+    PickSigInfoPicked(u64, Option<PathBuf>),
+    DetachCert,
     Save,
 }
 
@@ -208,6 +233,17 @@ pub(crate) struct PdfSignCreatorState {
     pub(crate) strokes: StrokeBuffer,
     pub(crate) draw_width: u8,
     pub(crate) imported_facsimile: Option<RgbaFrame>,
+    pub(crate) cert_mode: CertPanelMode,
+    pub(crate) attached_pfx_bytes: Option<Vec<u8>>,
+    pub(crate) attached_pfx_password: Option<String>,
+    pub(crate) keep_existing_pfx: bool,
+    pub(crate) cert_summary: Option<String>,
+    pub(crate) pending_import_pfx_bytes: Option<Vec<u8>>,
+    pub(crate) cert_pass: String,
+    pub(crate) cert_pass_confirm: String,
+    pub(crate) cert_org_unit: String,
+    pub(crate) cert_validity_years: u32,
+    pub(crate) cert_error: Option<String>,
     pub(crate) preview_handle: Option<ImageHandle>,
     pub(crate) error: Option<String>,
 }
@@ -225,6 +261,14 @@ fn parse_exact_hex_color(raw: &str) -> Option<String> {
         Some(format!("#{}", clean.to_ascii_uppercase()))
     } else {
         None
+    }
+}
+
+fn format_cert_summary(info: &CertInfo) -> String {
+    if info.owner_name.trim().is_empty() {
+        format!("PFX · {}", info.serial_hex)
+    } else {
+        format!("PFX · {}", info.owner_name.trim())
     }
 }
 
@@ -265,6 +309,17 @@ impl PdfSignCreatorState {
             strokes: StrokeBuffer::new(),
             draw_width: 7,
             imported_facsimile: None,
+            cert_mode: CertPanelMode::None,
+            attached_pfx_bytes: None,
+            attached_pfx_password: None,
+            keep_existing_pfx: false,
+            cert_summary: None,
+            pending_import_pfx_bytes: None,
+            cert_pass: String::new(),
+            cert_pass_confirm: String::new(),
+            cert_org_unit: String::new(),
+            cert_validity_years: 3,
+            cert_error: None,
             preview_handle: None,
             error: None,
         };
@@ -301,6 +356,14 @@ impl PdfSignCreatorState {
                 .font_scale_pct
                 .clamp(MIN_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT)
         };
+        let keep_existing_pfx = profile.pfx_path.is_some();
+        let cert_summary = keep_existing_pfx.then(|| {
+            if fields.owner.trim().is_empty() {
+                "PFX".to_string()
+            } else {
+                format!("PFX · {}", fields.owner.trim())
+            }
+        });
         let mut state = Self {
             editing_id: Some(profile.id.clone()),
             tab: CreatorTab::Stamp,
@@ -332,12 +395,43 @@ impl PdfSignCreatorState {
             strokes: StrokeBuffer::new(),
             draw_width: 7,
             imported_facsimile: facsimile,
+            cert_mode: CertPanelMode::None,
+            attached_pfx_bytes: None,
+            attached_pfx_password: None,
+            keep_existing_pfx,
+            cert_summary,
+            pending_import_pfx_bytes: None,
+            cert_pass: String::new(),
+            cert_pass_confirm: String::new(),
+            cert_org_unit: String::new(),
+            cert_validity_years: 3,
+            cert_error: None,
             preview_handle: None,
             error: None,
         };
         state.show_extra_fields = state.extra_fields_filled_count() > 0;
         state.refresh_stamp_preview(lang);
         Some(state)
+    }
+
+    pub(crate) const fn has_attached_pfx(&self) -> bool {
+        self.attached_pfx_bytes.is_some() || self.keep_existing_pfx
+    }
+
+    pub(crate) fn apply_cert_info(&mut self, info: &CertInfo, lang: ResolvedLanguage) {
+        let (top, sub) = StampPreset::SimpleSign.header_lines(lang);
+        self.title_top = top.to_string();
+        self.title_sub = sub.to_string();
+        self.active_preset = Some(StampPreset::SimpleSign);
+        self.certificate.clone_from(&info.serial_hex);
+        self.owner.clone_from(&info.owner_name);
+        self.position = info.display_position().to_string();
+        self.organization.clone_from(&info.organization);
+        self.issuer.clone_from(&info.issuer_name);
+        self.validity.clone_from(&info.validity_gost);
+        self.include_signed_date = true;
+        self.preview_signed_date = current_signing_timestamp();
+        self.show_extra_fields = self.extra_fields_filled_count() > 0;
     }
 
     fn extra_fields_filled_count(&self) -> usize {
@@ -585,11 +679,133 @@ fn toggle_stamp_field(creator: &mut PdfSignCreatorState, field: StampFieldToggle
     }
 }
 
+fn generate_pfx_in_creator(creator: &mut PdfSignCreatorState, lang: ResolvedLanguage) -> bool {
+    if creator.owner.trim().is_empty() {
+        creator.cert_error = Some(t!("sign.cert_err_empty_owner").into_owned());
+        return false;
+    }
+    if creator.cert_pass != creator.cert_pass_confirm {
+        creator.cert_error = Some(t!("sign.cert_err_pass_mismatch").into_owned());
+        return false;
+    }
+    let params = SelfSignedCertParams {
+        common_name: creator.owner.trim().to_string(),
+        title: creator.position.trim().to_string(),
+        organization: creator.organization.trim().to_string(),
+        organizational_unit: creator.cert_org_unit.trim().to_string(),
+        validity_years: creator.cert_validity_years.clamp(1, 10),
+        ..SelfSignedCertParams::default()
+    };
+    match generate_pfx_bundle(&params, &creator.cert_pass) {
+        Ok((pfx_bytes, identity)) => {
+            creator.apply_cert_info(&identity.info, lang);
+            creator.attached_pfx_bytes = Some(pfx_bytes);
+            creator.attached_pfx_password = Some(creator.cert_pass.clone());
+            creator.keep_existing_pfx = false;
+            creator.cert_summary = Some(format_cert_summary(&identity.info));
+            creator.cert_mode = CertPanelMode::None;
+            creator.cert_pass.clear();
+            creator.cert_pass_confirm.clear();
+            creator.cert_error = None;
+            true
+        }
+        Err(err) => {
+            creator.cert_error = Some(err.to_string());
+            false
+        }
+    }
+}
+
+fn unlock_picked_pfx_in_creator(creator: &mut PdfSignCreatorState, lang: ResolvedLanguage) -> bool {
+    let Some(bytes) = creator.pending_import_pfx_bytes.clone() else {
+        return false;
+    };
+    match load_pfx_identity(&bytes, &creator.cert_pass) {
+        Ok(identity) => {
+            creator.apply_cert_info(&identity.info, lang);
+            creator.attached_pfx_bytes = Some(bytes);
+            creator.attached_pfx_password = Some(creator.cert_pass.clone());
+            creator.keep_existing_pfx = false;
+            creator.cert_summary = Some(format_cert_summary(&identity.info));
+            creator.pending_import_pfx_bytes = None;
+            creator.cert_mode = CertPanelMode::None;
+            creator.cert_pass.clear();
+            creator.cert_error = None;
+            true
+        }
+        Err(CryptoError::WrongPassword) => {
+            creator.cert_error = Some(t!("sign.cert_err_wrong_pass").into_owned());
+            false
+        }
+        Err(err) => {
+            creator.cert_error = Some(err.to_string());
+            false
+        }
+    }
+}
+
+fn apply_cert_message(
+    creator: &mut PdfSignCreatorState,
+    msg: &PdfSignCreatorMessage,
+    lang: ResolvedLanguage,
+) -> Option<bool> {
+    match msg {
+        PdfSignCreatorMessage::OpenCertWizard => {
+            creator.cert_mode = CertPanelMode::CreatePfx;
+            creator.cert_pass.clear();
+            creator.cert_pass_confirm.clear();
+            creator.cert_error = None;
+            Some(false)
+        }
+        PdfSignCreatorMessage::CancelCertPanel => {
+            creator.cert_mode = CertPanelMode::None;
+            creator.pending_import_pfx_bytes = None;
+            creator.cert_pass.clear();
+            creator.cert_pass_confirm.clear();
+            creator.cert_error = None;
+            Some(false)
+        }
+        PdfSignCreatorMessage::CertOrgUnitChanged(val) => {
+            creator.cert_org_unit.clone_from(val);
+            Some(false)
+        }
+        PdfSignCreatorMessage::CertValidityYearsChanged(yrs) => {
+            creator.cert_validity_years = (*yrs).clamp(1, 10);
+            Some(false)
+        }
+        PdfSignCreatorMessage::CertPasswordChanged(val) => {
+            creator.cert_pass.clone_from(val);
+            creator.cert_error = None;
+            Some(false)
+        }
+        PdfSignCreatorMessage::CertPasswordConfirmChanged(val) => {
+            creator.cert_pass_confirm.clone_from(val);
+            creator.cert_error = None;
+            Some(false)
+        }
+        PdfSignCreatorMessage::GeneratePfxConfirm => Some(generate_pfx_in_creator(creator, lang)),
+        PdfSignCreatorMessage::UnlockPickedPfx => Some(unlock_picked_pfx_in_creator(creator, lang)),
+        PdfSignCreatorMessage::DetachCert => {
+            creator.attached_pfx_bytes = None;
+            creator.attached_pfx_password = None;
+            creator.keep_existing_pfx = false;
+            creator.cert_summary = None;
+            creator.cert_mode = CertPanelMode::None;
+            creator.cert_error = None;
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
 fn apply_creator_field_message(
     creator: &mut PdfSignCreatorState,
     msg: PdfSignCreatorMessage,
     lang: ResolvedLanguage,
 ) -> bool {
+    if let Some(refresh) = apply_cert_message(creator, &msg, lang) {
+        return refresh;
+    }
     match msg {
         PdfSignCreatorMessage::SetTab(tab) => {
             creator.tab = tab;
@@ -687,11 +903,7 @@ fn apply_creator_field_message(
             apply_draw_message(creator, &msg);
             false
         }
-        PdfSignCreatorMessage::DrawEnd
-        | PdfSignCreatorMessage::Close
-        | PdfSignCreatorMessage::Save
-        | PdfSignCreatorMessage::PickFacsimileStart
-        | PdfSignCreatorMessage::PickFacsimilePicked(_, _) => false,
+        _ => false,
     }
 }
 
@@ -800,6 +1012,39 @@ impl KadrjApp {
         Ok(None)
     }
 
+    fn persist_profile_pfx(
+        &mut self,
+        profile_id: &str,
+        old_pfx_path: Option<PathBuf>,
+        attached_bytes: Option<Vec<u8>>,
+        attached_password: Option<String>,
+        keep_existing: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if let Some(bytes) = attached_bytes {
+            let rel_path = self
+                .pdf_sign
+                .store
+                .save_profile_pfx(profile_id, &bytes)
+                .map_err(|e| e.to_string())?;
+            if let Some(pw) = attached_password {
+                self.pdf_sign
+                    .pfx_passwords
+                    .insert(profile_id.to_string(), pw);
+            }
+            return Ok(Some(rel_path));
+        }
+        if keep_existing {
+            return Ok(old_pfx_path);
+        }
+        if let Some(old_rel) =
+            old_pfx_path.filter(|p| !p.as_os_str().is_empty() && !p.is_absolute())
+        {
+            let _ = std::fs::remove_file(self.pdf_sign.store.dir().join(old_rel));
+        }
+        self.pdf_sign.pfx_passwords.remove(profile_id);
+        Ok(None)
+    }
+
     fn save_pdf_sign_creator(&mut self) {
         let lang = self.config.resolved_language();
         let Some(creator) = self.pdf_sign.creator.as_ref() else {
@@ -819,7 +1064,10 @@ impl KadrjApp {
         } else {
             creator.profile_name.trim().to_string()
         };
-        let (id, image_file, old_facsimile_file, default_width_ratio, pfx_path) =
+        let attached_pfx_bytes = creator.attached_pfx_bytes.clone();
+        let attached_pfx_password = creator.attached_pfx_password.clone();
+        let keep_existing_pfx = creator.keep_existing_pfx;
+        let (id, image_file, old_facsimile_file, default_width_ratio, old_pfx_path) =
             if let Some(existing_id) = creator.editing_id.clone() {
                 let existing = self.pdf_sign.store.get(&existing_id);
                 let img_file = existing
@@ -848,6 +1096,21 @@ impl KadrjApp {
             output.facsimile,
         ) {
             Ok(file) => file,
+            Err(err) => {
+                if let Some(slot) = self.pdf_sign.creator.as_mut() {
+                    slot.error = Some(err);
+                }
+                return;
+            }
+        };
+        let pfx_path = match self.persist_profile_pfx(
+            &id,
+            old_pfx_path,
+            attached_pfx_bytes,
+            attached_pfx_password,
+            keep_existing_pfx,
+        ) {
+            Ok(path) => path,
             Err(err) => {
                 if let Some(slot) = self.pdf_sign.creator.as_mut() {
                     slot.error = Some(err);
@@ -891,6 +1154,81 @@ impl KadrjApp {
         self.persist();
         self.pdf_sign.creator = None;
         self.place_signature_for_profile(&id, target_page);
+    }
+
+    fn handle_pick_pfx_picked(
+        &mut self,
+        gen_id: u64,
+        picked: Option<PathBuf>,
+        lang: ResolvedLanguage,
+    ) {
+        if self.pdf_sign.dialog_generation == Some(gen_id) {
+            self.pdf_sign.dialog_generation = None;
+        }
+        let Some(src_path) = picked else {
+            return;
+        };
+        let Some(creator) = self.pdf_sign.creator.as_mut() else {
+            return;
+        };
+        let bytes = match std::fs::read(&src_path) {
+            Ok(b) => b,
+            Err(err) => {
+                creator.cert_error = Some(err.to_string());
+                return;
+            }
+        };
+        match load_pfx_identity(&bytes, "") {
+            Ok(identity) => {
+                creator.apply_cert_info(&identity.info, lang);
+                creator.attached_pfx_bytes = Some(bytes);
+                creator.attached_pfx_password = Some(String::new());
+                creator.keep_existing_pfx = false;
+                creator.cert_summary = Some(format_cert_summary(&identity.info));
+                creator.cert_mode = CertPanelMode::None;
+                creator.cert_error = None;
+                creator.refresh_stamp_preview(lang);
+            }
+            Err(CryptoError::WrongPassword) => {
+                creator.pending_import_pfx_bytes = Some(bytes);
+                creator.cert_mode = CertPanelMode::ImportPfxPassword;
+                creator.cert_pass.clear();
+                creator.cert_error = None;
+            }
+            Err(err) => {
+                creator.cert_error = Some(err.to_string());
+            }
+        }
+    }
+
+    fn handle_pick_sig_info_picked(
+        &mut self,
+        gen_id: u64,
+        picked: Option<PathBuf>,
+        lang: ResolvedLanguage,
+    ) {
+        if self.pdf_sign.dialog_generation == Some(gen_id) {
+            self.pdf_sign.dialog_generation = None;
+        }
+        let Some(src_path) = picked else {
+            return;
+        };
+        let Some(creator) = self.pdf_sign.creator.as_mut() else {
+            return;
+        };
+        match std::fs::read(&src_path)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| parse_cms_signature_bytes(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(sig_info) => {
+                creator.apply_cert_info(&sig_info.cert, lang);
+                creator.cert_error = None;
+                creator.refresh_stamp_preview(lang);
+            }
+            Err(err) => {
+                creator.cert_error = Some(err);
+            }
+        }
     }
 
     pub(crate) fn handle_pdf_sign_creator_message(
@@ -949,6 +1287,52 @@ impl KadrjApp {
                         }
                     }
                 }
+                return Task::none();
+            }
+            PdfSignCreatorMessage::PickPfxStart => {
+                if self.pdf_sign.is_busy() {
+                    return Task::none();
+                }
+                let generation = self.media_generation;
+                self.pdf_sign.dialog_generation = Some(generation);
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .add_filter("PKCS#12 (*.pfx, *.p12)", &["pfx", "p12"])
+                            .pick_file()
+                            .await
+                            .map(|handle| handle.path().to_path_buf())
+                    },
+                    move |picked| {
+                        wrap_msg(PdfSignCreatorMessage::PickPfxPicked(generation, picked))
+                    },
+                );
+            }
+            PdfSignCreatorMessage::PickPfxPicked(gen_id, picked) => {
+                self.handle_pick_pfx_picked(gen_id, picked, lang);
+                return Task::none();
+            }
+            PdfSignCreatorMessage::PickSigInfoStart => {
+                if self.pdf_sign.is_busy() {
+                    return Task::none();
+                }
+                let generation = self.media_generation;
+                self.pdf_sign.dialog_generation = Some(generation);
+                return Task::perform(
+                    async move {
+                        rfd::AsyncFileDialog::new()
+                            .add_filter("Signature (*.sig, *.p7s)", &["sig", "p7s"])
+                            .pick_file()
+                            .await
+                            .map(|handle| handle.path().to_path_buf())
+                    },
+                    move |picked| {
+                        wrap_msg(PdfSignCreatorMessage::PickSigInfoPicked(generation, picked))
+                    },
+                );
+            }
+            PdfSignCreatorMessage::PickSigInfoPicked(gen_id, picked) => {
+                self.handle_pick_sig_info_picked(gen_id, picked, lang);
                 return Task::none();
             }
             other => {

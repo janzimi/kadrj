@@ -1210,6 +1210,24 @@ impl KadrjApp {
                 self.config.signatures.default_width_ratio = f32::from(clamped) / 100.0;
                 self.persist();
             }
+            Message::SetSigCopySuffix(raw) => {
+                let cleaned: String = raw
+                    .chars()
+                    .filter(|ch| {
+                        !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                            && !ch.is_control()
+                    })
+                    .take(32)
+                    .collect();
+                self.config.signatures.signed_copy_suffix =
+                    (!cleaned.trim().is_empty()).then_some(cleaned);
+                self.persist();
+            }
+            Message::ToggleSigFlattenCryptoStamp => {
+                self.config.signatures.flatten_crypto_stamp =
+                    !self.config.signatures.flatten_crypto_stamp;
+                self.persist();
+            }
             Message::OpenSignaturesFolder => {
                 let dir = SignatureStore::default_dir();
                 if let Err(err) = open_local_path(&dir) {

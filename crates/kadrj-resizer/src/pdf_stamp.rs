@@ -160,6 +160,30 @@ pub(crate) fn inherited_page_box(
     None
 }
 
+pub fn pdf_page_sizes_pt_from_bytes(input: &[u8]) -> Result<Vec<(f32, f32)>, PdfEditError> {
+    let doc = Document::load_mem(input).map_err(|err| map_lopdf_open_error(&err))?;
+    if doc.is_encrypted() {
+        return Err(PdfEditError::Encrypted);
+    }
+    let pages = doc.get_pages();
+    let mut out = Vec::with_capacity(pages.len());
+    for page_id in pages.values().copied() {
+        let page_box = inherited_page_box(&doc, page_id, b"CropBox")
+            .or_else(|| inherited_page_box(&doc, page_id, b"MediaBox"))
+            .unwrap_or([0.0, 0.0, 595.0, 842.0]);
+        let box_w = (page_box[2] - page_box[0]).max(1.0);
+        let box_h = (page_box[3] - page_box[1]).max(1.0);
+        let rot = inherited_page_rotation(&doc, page_id).rem_euclid(360);
+        let dims = if rot == 90 || rot == 270 {
+            (box_h, box_w)
+        } else {
+            (box_w, box_h)
+        };
+        out.push(dims);
+    }
+    Ok(out)
+}
+
 #[must_use]
 pub fn compute_stamp_cm_matrix(
     page_box: [f32; 4],
@@ -533,7 +557,8 @@ mod tests {
     use lopdf::{Dictionary, Document, Object, Stream};
 
     use super::{
-        PdfStampImage, PdfStampPlacement, compute_stamp_cm_matrix, stamp_pdf_bytes_with_progress,
+        PdfStampImage, PdfStampPlacement, compute_stamp_cm_matrix, pdf_page_sizes_pt_from_bytes,
+        stamp_pdf_bytes_with_progress,
     };
     use crate::pdf_edit::PdfEditError;
 
@@ -772,6 +797,21 @@ mod tests {
                 .unwrap()
                 .get(b"KadrjSig0")
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn pdf_page_sizes_respect_page_rotation() {
+        let upright = build_single_page_pdf(None);
+        assert_eq!(
+            pdf_page_sizes_pt_from_bytes(&upright).unwrap(),
+            vec![(600.0, 800.0)]
+        );
+
+        let rotated = build_single_page_pdf(Some(90));
+        assert_eq!(
+            pdf_page_sizes_pt_from_bytes(&rotated).unwrap(),
+            vec![(800.0, 600.0)]
         );
     }
 }

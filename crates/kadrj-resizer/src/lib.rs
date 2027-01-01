@@ -57,7 +57,7 @@ pub use pdf_merge::{
 pub use pdf_stamp::{
     BuiltVectorStamp, PdfStampImage, PdfStampOutcome, PdfStampPlacement, VectorStampEntry,
     VectorStampSpec, VectorStampStyle, build_vector_stamp_form_xobject, parse_hex_color_rgb,
-    stamp_pdf_bytes_with_progress, stamp_pdf_file_with_progress,
+    pdf_page_sizes_pt_from_bytes, stamp_pdf_bytes_with_progress, stamp_pdf_file_with_progress,
     stamp_pdf_vector_bytes_with_progress, stamp_pdf_vector_file_with_progress,
 };
 pub use pipeline::{compress_pdf_batch, images_to_pdf_batch, process_batch};

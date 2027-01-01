@@ -11,6 +11,9 @@ use image::imageops::FilterType;
 use image::{ImageFormat, RgbaImage};
 use kadrj_platform::{StampFields, StampTemplate};
 use kadrj_resizer::fs_ops::to_fs_path;
+use kadrj_resizer::{
+    PdfStampImage, VectorStampEntry, VectorStampSpec, VectorStampStyle, parse_hex_color_rgb,
+};
 
 use crate::decode::svg::render_svg_xml_rgba;
 use crate::decode::{DecodeError, RgbaFrame, decode_image_path};
@@ -857,6 +860,53 @@ pub fn render_stamp_rgba(
     Ok(frame)
 }
 
+#[must_use]
+pub fn build_vector_stamp_spec(
+    fields: &StampFields,
+    labels: StampLabels<'_>,
+    facsimile: Option<&RgbaFrame>,
+) -> VectorStampSpec {
+    let style = match fields.template {
+        StampTemplate::Classic => VectorStampStyle::Classic,
+        StampTemplate::Gost => VectorStampStyle::Gost,
+        StampTemplate::WithBadge => VectorStampStyle::WithBadge,
+        StampTemplate::Combined => VectorStampStyle::Combined,
+        StampTemplate::Compact => VectorStampStyle::Compact,
+    };
+    let max_headers = if fields.template == StampTemplate::Compact {
+        4
+    } else {
+        2
+    };
+    let header_lines = collect_header_lines(&fields.header, max_headers)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let raw_entries = if fields.template == StampTemplate::Compact {
+        collect_compact_entries(fields, labels)
+    } else {
+        collect_detail_entries(fields, labels)
+    };
+    let entries = raw_entries
+        .into_iter()
+        .map(|(label, value)| VectorStampEntry { label, value })
+        .collect();
+    let fac_img = (fields.template == StampTemplate::Combined)
+        .then_some(facsimile)
+        .flatten()
+        .and_then(|frame| {
+            PdfStampImage::new(frame.width, frame.height, frame.to_pixels_vec()).ok()
+        });
+    VectorStampSpec {
+        style,
+        header_lines,
+        entries,
+        color_rgb: parse_hex_color_rgb(&fields.color_hex),
+        font_scale: fields.clamped_font_scale(),
+        facsimile: fac_img,
+    }
+}
+
 pub fn render_drawn_strokes_rgba(
     strokes: &[Vec<(f32, f32)>],
     color_hex: &str,
@@ -1053,11 +1103,13 @@ mod tests {
     use std::fs;
 
     use kadrj_platform::{StampFields, StampTemplate};
+    use kadrj_resizer::VectorStampStyle;
 
     use super::{
-        StampLabels, build_stamp_svg, crop_transparent_margins, generate_signature_id,
-        load_signature_png, normalize_signature_color, remove_white_background_rgba,
-        render_drawn_strokes_rgba, render_stamp_rgba, save_signature_png, wrap_detail_entries_px,
+        StampLabels, build_stamp_svg, build_vector_stamp_spec, crop_transparent_margins,
+        generate_signature_id, load_signature_png, normalize_signature_color,
+        remove_white_background_rgba, render_drawn_strokes_rgba, render_stamp_rgba,
+        save_signature_png, wrap_detail_entries_px,
     };
     use crate::decode::RgbaFrame;
 
@@ -1273,5 +1325,28 @@ mod tests {
         assert!(wrapped.len() >= 2);
         assert!(wrapped[0].text.contains("бюджетное"));
         assert!(wrapped[1].text.contains("общеобразовательное"));
+    }
+
+    #[test]
+    fn builds_vector_stamp_spec_respecting_template_visibility_and_facsimile() {
+        let fields = StampFields {
+            header: "ДОКУМЕНТ ПОДПИСАН\nЭЛЕКТРОННОЙ ПОДПИСЬЮ".to_string(),
+            certificate: "01ab".to_string(),
+            owner: "Иванов И.И.".to_string(),
+            position: "Директор".to_string(),
+            color_hex: "#1B3A70".to_string(),
+            template: StampTemplate::Combined,
+            show_position: false,
+            font_scale_pct: 120,
+            ..StampFields::default()
+        };
+        let fac = RgbaFrame::new(2, 2, [0, 80, 200, 255].repeat(4)).unwrap();
+        let spec = build_vector_stamp_spec(&fields, StampLabels::RU, Some(&fac));
+        assert_eq!(spec.style, VectorStampStyle::Combined);
+        assert_eq!(spec.header_lines.len(), 2);
+        assert_eq!(spec.entries.len(), 2);
+        assert_eq!(spec.color_rgb, [0x1B, 0x3A, 0x70]);
+        assert!((spec.font_scale - 1.2).abs() < 1e-4);
+        assert!(spec.facsimile.is_some());
     }
 }

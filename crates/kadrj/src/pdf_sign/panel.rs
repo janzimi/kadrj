@@ -3,17 +3,21 @@
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::image::Image as ImageWidget;
-use iced::widget::{Column, Row, Space, button, column, container, opaque, row, scrollable, text};
+use iced::widget::{
+    Column, Id, Row, Space, button, column, container, opaque, row, scrollable, text, text_input,
+};
 use iced::{Background, Border, Color, ContentFit, Element, Length, Padding, Shadow};
 use kadrj_platform::{EditPanelPosition, SignatureProfile};
 use kadrj_ui::{
     ButtonTone, IconName, TooltipPosition, UiTheme, action_button, hairline_h, hairline_v, icon,
-    icon_button, text_field, toggle_switch, toolbar_separator, ui_slider, ui_tooltip,
+    icon_button, modal_dialog, text_field, toggle_switch, toolbar_separator, ui_slider, ui_tooltip,
 };
 use kadrj_viewer::ActionId;
 use rust_i18n::t;
 
 use super::PdfSignMessage;
+use super::batch::BatchSignMessage;
+use super::flow::PfxPasswordPrompt;
 use crate::app::{KadrjApp, Message};
 use crate::overlays::{PanelShadowKind, ui_panel_shadow};
 use crate::pdf_compress_panel::{
@@ -162,6 +166,29 @@ fn view_profile_thumb<'a>(
     .into()
 }
 
+fn view_pfx_badge<'a>(ui: &UiTheme) -> Element<'a, Message> {
+    let bg = ui.palette.accent.to_iced_alpha(0.16);
+    let border_col = ui.palette.accent_border.to_iced();
+    let fg = ui.palette.accent_fg.to_iced();
+    container(
+        text("PFX")
+            .size(ui.tokens.text.micro)
+            .font(ui.tokens.fonts.semibold)
+            .color(fg),
+    )
+    .padding(Padding::from([1.0, 5.0]))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            color: border_col,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
 fn view_profile_header<'a>(
     ui: &UiTheme,
     profile: &'a SignatureProfile,
@@ -206,6 +233,9 @@ fn view_profile_header<'a>(
     });
 
     let mut header_row = row![name_btn].spacing(2).align_y(Vertical::Center);
+    if profile.pfx_path.is_some() {
+        header_row = header_row.push(view_pfx_badge(ui));
+    }
     if profile.stamp.is_some() {
         header_row = header_row.push(ui_tooltip(
             ui,
@@ -362,6 +392,68 @@ fn view_profiles_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messag
     )
 }
 
+fn view_signing_date_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    if app.active_profile_has_pfx() {
+        let bg = ui.palette.surface_sunken.to_iced();
+        let border_col = ui.palette.border.to_iced();
+        let radius = ui.tokens.radius.sm;
+        let date_box = container(
+            text(&app.pdf_sign.signing_date_input)
+                .size(ui.tokens.text.caption)
+                .font(ui.tokens.fonts.tabular)
+                .color(ui.palette.text_secondary.to_iced()),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([6.0, 8.0]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..container::Style::default()
+        });
+        return column![
+            section_label(ui, t!("sign.signing_date_label")),
+            date_box,
+            text(t!("sign.crypto_auto_date_note").into_owned())
+                .size(ui.tokens.text.micro)
+                .color(ui.palette.text_muted.to_iced()),
+        ]
+        .spacing(4)
+        .into();
+    }
+    let date_ph = t!("sign.ph_date").into_owned();
+    let date_row = row![
+        text_field(
+            ui,
+            &date_ph,
+            &app.pdf_sign.signing_date_input,
+            Length::Fill,
+            ui.tokens.fonts.tabular,
+            |val| Message::PdfSign(PdfSignMessage::SigningDateChanged(val)),
+        ),
+        ui_tooltip(
+            ui,
+            icon_button(
+                ui,
+                IconName::Refresh,
+                ButtonTone::Ghost,
+                (!app.pdf_sign.is_busy())
+                    .then_some(Message::PdfSign(PdfSignMessage::RefreshSigningDate)),
+            ),
+            t!("sign.refresh_date_tip"),
+            TooltipPosition::Left,
+        ),
+    ]
+    .spacing(4)
+    .align_y(Vertical::Center);
+    column![section_label(ui, t!("sign.signing_date_label")), date_row]
+        .spacing(4)
+        .into()
+}
+
 fn view_placement_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let has_profile = app.pdf_sign.active_profile_id.is_some();
     let width_pct = app.pdf_sign.placed.as_ref().map_or_else(
@@ -391,34 +483,23 @@ fn view_placement_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
 
     let mut body = column![place_actions].spacing(8);
     if app.active_profile_uses_signing_date() {
-        let date_ph = t!("sign.ph_date").into_owned();
-        let date_row = row![
-            text_field(
-                ui,
-                &date_ph,
-                &app.pdf_sign.signing_date_input,
-                Length::Fill,
-                ui.tokens.fonts.tabular,
-                |val| Message::PdfSign(PdfSignMessage::SigningDateChanged(val)),
-            ),
-            ui_tooltip(
-                ui,
-                icon_button(
+        body = body.push(view_signing_date_section(app, ui));
+    }
+    if app.active_profile_has_pfx() {
+        body = body.push(
+            row![
+                text(t!("sign.flatten_toggle").into_owned())
+                    .size(ui.tokens.text.micro)
+                    .color(ui.palette.text_secondary.to_iced()),
+                Space::new().width(Length::Fill),
+                toggle_switch(
                     ui,
-                    IconName::Refresh,
-                    ButtonTone::Ghost,
-                    (!app.pdf_sign.is_busy())
-                        .then_some(Message::PdfSign(PdfSignMessage::RefreshSigningDate)),
+                    app.config.signatures.flatten_crypto_stamp,
+                    Some(Message::ToggleSigFlattenCryptoStamp),
                 ),
-                t!("sign.refresh_date_tip"),
-                TooltipPosition::Left,
-            ),
-        ]
-        .spacing(4)
-        .align_y(Vertical::Center);
-        body = body
-            .push(section_label(ui, t!("sign.signing_date_label")))
-            .push(date_row);
+            ]
+            .align_y(Vertical::Center),
+        );
     }
     if app.pdf_sign.placed.is_some() {
         body = body
@@ -437,6 +518,25 @@ fn view_placement_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
                 Message::PdfSign(PdfSignMessage::SetWidthPercent(val))
             }));
     }
+    let queued = app.pdf_sign.batch.files.len();
+    let batch_label = if queued > 0 {
+        format!("{} ({queued})", t!("sign.batch_open_btn"))
+    } else {
+        t!("sign.batch_open_btn").into_owned()
+    };
+    body = body.push(hairline_h(ui)).push(action_button(
+        ui,
+        batch_label,
+        Some(IconName::Copy),
+        if queued > 0 {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Secondary
+        },
+        (!app.pdf_sign.is_busy()).then_some(Message::PdfSign(PdfSignMessage::Batch(
+            BatchSignMessage::Open,
+        ))),
+    ));
     section_card(
         ui,
         IconName::Pin,
@@ -552,9 +652,14 @@ fn view_sign_bar<'a>(app: &'a KadrjApp, ui: &UiTheme, at_top: bool) -> Element<'
     let mut prof_row = Row::new().spacing(5).align_y(Vertical::Center);
     for profile in app.pdf_sign.store.profiles() {
         let selected = app.pdf_sign.active_profile_id.as_deref() == Some(profile.id.as_str());
+        let label = if profile.pfx_path.is_some() {
+            format!("{} [PFX]", profile.name)
+        } else {
+            profile.name.clone()
+        };
         prof_row = prof_row.push(action_button(
             ui,
-            &profile.name,
+            label,
             None,
             if selected {
                 ButtonTone::Primary
@@ -593,6 +698,21 @@ fn view_sign_bar<'a>(app: &'a KadrjApp, ui: &UiTheme, at_top: bool) -> Element<'
             ButtonTone::Ghost,
             (!app.pdf_sign.is_busy()).then_some(Message::PdfSign(PdfSignMessage::ImportImageStart)),
         ));
+    let queued_bar = app.pdf_sign.batch.files.len();
+    let batch_bar_label = if queued_bar > 0 {
+        format!("{} ({queued_bar})", t!("sign.batch_bar_btn"))
+    } else {
+        t!("sign.batch_bar_btn").into_owned()
+    };
+    bar_left = bar_left.push(action_button(
+        ui,
+        batch_bar_label,
+        Some(IconName::Copy),
+        ButtonTone::Secondary,
+        (!app.pdf_sign.is_busy()).then_some(Message::PdfSign(PdfSignMessage::Batch(
+            BatchSignMessage::Open,
+        ))),
+    ));
 
     let actions = row![
         container(view_sign_footer(app, ui, tip_pos)).width(Length::Fixed(ui.tokens.scaled(190.0))),
@@ -644,4 +764,109 @@ pub fn view_pdf_sign_panel<'a>(
         return Some(view_sign_sidebar(app, ui, overlay));
     }
     Some(view_sign_bar(app, ui, pos == EditPanelPosition::Top))
+}
+
+#[must_use]
+pub(crate) fn pfx_password_input_id() -> Id {
+    Id::new("kadrj_pfx_password_input")
+}
+
+#[must_use]
+pub(crate) fn view_pfx_password_dialog<'a>(
+    prompt: &PfxPasswordPrompt,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let text_primary = ui.palette.text_primary.to_iced();
+    let text_muted = ui.palette.text_muted.to_iced();
+    let accent_sel = ui.palette.accent.to_iced_alpha(0.35);
+    let input_bg = ui.palette.surface_sunken.to_iced();
+    let input_border = if prompt.wrong_password {
+        ui.palette.danger.to_iced()
+    } else {
+        ui.palette.border_strong.to_iced()
+    };
+    let input_radius = ui.tokens.radius.sm;
+    let placeholder = t!("sign.pfx_password_placeholder").into_owned();
+
+    let pw_field = text_input(&placeholder, &prompt.input)
+        .id(pfx_password_input_id())
+        .secure(true)
+        .on_input(|val| Message::PdfSign(PdfSignMessage::PfxPasswordChanged(val)))
+        .on_submit(Message::PdfSign(PdfSignMessage::PfxPasswordSubmit))
+        .size(ui.tokens.text.body)
+        .font(ui.tokens.fonts.regular)
+        .width(Length::Fill)
+        .padding(Padding::from([4.0, 2.0]))
+        .style(move |theme, status| {
+            let mut style = text_input::default(theme, status);
+            style.background = Background::Color(Color::TRANSPARENT);
+            style.border = Border::default();
+            style.value = text_primary;
+            style.placeholder = text_muted;
+            style.selection = accent_sel;
+            style
+        });
+    let pw_box = container(pw_field)
+        .width(Length::Fill)
+        .padding(Padding::from([4.0, 8.0]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(input_bg)),
+            border: Border {
+                color: input_border,
+                width: 1.0,
+                radius: input_radius.into(),
+            },
+            ..container::Style::default()
+        });
+
+    let body_text = format!(
+        "{}: «{}»",
+        t!("sign.pfx_password_body"),
+        prompt.profile_name
+    );
+    let mut body = Column::new()
+        .spacing(ui.tokens.spacing.sm)
+        .push(
+            text(body_text)
+                .size(ui.tokens.text.body)
+                .color(ui.palette.text_secondary.to_iced()),
+        )
+        .push(pw_box);
+    if prompt.wrong_password {
+        body = body.push(
+            text(t!("sign.cert_err_wrong_pass").into_owned())
+                .size(ui.tokens.text.caption)
+                .color(ui.palette.danger.to_iced()),
+        );
+    }
+
+    let can_submit = !prompt.input.is_empty();
+    let footer = row![
+        action_button(
+            ui,
+            t!("edit.cancel"),
+            None,
+            ButtonTone::Secondary,
+            Some(Message::PdfSign(PdfSignMessage::PfxPasswordCancel)),
+        ),
+        action_button(
+            ui,
+            t!("sign.pfx_password_unlock"),
+            Some(IconName::Check),
+            ButtonTone::Primary,
+            can_submit.then_some(Message::PdfSign(PdfSignMessage::PfxPasswordSubmit)),
+        ),
+    ]
+    .spacing(ui.tokens.spacing.sm);
+
+    modal_dialog(
+        ui,
+        t!("sign.pfx_password_title"),
+        body,
+        footer,
+        Some((
+            Message::PdfSign(PdfSignMessage::PfxPasswordCancel),
+            t!("btn.close").into_owned(),
+        )),
+    )
 }

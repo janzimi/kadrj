@@ -374,16 +374,16 @@ fn decrypt_pbes2(
     let mut derived_key = vec![0u8; key_len];
     match prf_oid.as_str() {
         OID_HMAC_SHA1_STR => {
-            pbkdf2_hmac::<Sha1>(password.as_bytes(), salt, iterations, &mut derived_key)
+            pbkdf2_hmac::<Sha1>(password.as_bytes(), salt, iterations, &mut derived_key);
         }
         OID_HMAC_SHA256_STR => {
-            pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut derived_key)
+            pbkdf2_hmac::<Sha256>(password.as_bytes(), salt, iterations, &mut derived_key);
         }
         OID_HMAC_SHA384_STR => {
-            pbkdf2_hmac::<Sha384>(password.as_bytes(), salt, iterations, &mut derived_key)
+            pbkdf2_hmac::<Sha384>(password.as_bytes(), salt, iterations, &mut derived_key);
         }
         OID_HMAC_SHA512_STR => {
-            pbkdf2_hmac::<Sha512>(password.as_bytes(), salt, iterations, &mut derived_key)
+            pbkdf2_hmac::<Sha512>(password.as_bytes(), salt, iterations, &mut derived_key);
         }
         other => {
             return Err(CryptoError::UnsupportedFormat(format!(

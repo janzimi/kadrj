@@ -30,7 +30,8 @@ mod top_bar;
 mod undo_snapshot;
 mod viewer_canvas;
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use iced::{Point, Size, window};
@@ -44,11 +45,71 @@ use crate::app::{AppBoot, KadrjApp};
 
 rust_i18n::i18n!("locales", fallback = "en");
 
-fn parse_cli_target() -> Option<PathBuf> {
-    std::env::args_os()
-        .skip(1)
-        .find(|arg| !arg.to_string_lossy().starts_with('-'))
-        .map(PathBuf::from)
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CliLaunch {
+    target: Option<PathBuf>,
+    open_sign_panel: bool,
+    sign_batch_files: Vec<PathBuf>,
+}
+
+fn is_pdf_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+fn parse_cli_launch<I, S>(args: I) -> CliLaunch
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut sign_mode = false;
+    let mut after_double_dash = false;
+    let mut paths = Vec::new();
+    for raw in args {
+        let os: OsString = raw.into();
+        if !after_double_dash {
+            let lossy = os.to_string_lossy();
+            if lossy == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if lossy == "--sign" {
+                sign_mode = true;
+                continue;
+            }
+            if let Some(rest) = lossy.strip_prefix("--sign=") {
+                sign_mode = true;
+                if !rest.is_empty() {
+                    paths.push(PathBuf::from(rest));
+                }
+                continue;
+            }
+            if lossy.starts_with('-') {
+                continue;
+            }
+        }
+        paths.push(PathBuf::from(os));
+    }
+    if !sign_mode {
+        return CliLaunch {
+            target: paths.into_iter().next(),
+            open_sign_panel: false,
+            sign_batch_files: Vec::new(),
+        };
+    }
+    let pdfs: Vec<PathBuf> = paths.iter().filter(|p| is_pdf_path(p)).cloned().collect();
+    let selected = if pdfs.is_empty() { paths } else { pdfs };
+    let target = selected.first().cloned();
+    CliLaunch {
+        open_sign_panel: target.is_some(),
+        sign_batch_files: if selected.len() > 1 {
+            selected
+        } else {
+            Vec::new()
+        },
+        target,
+    }
 }
 
 fn startup_window_geometry(
@@ -88,7 +149,7 @@ fn main() -> iced::Result {
             Err(_) => Ok(()),
         };
     }
-    let cli_target = parse_cli_target();
+    let cli_launch = parse_cli_launch(std::env::args_os().skip(1));
 
     let mut loader = StartupConfigLoader::spawn();
     let states_rx = FileStateStore::spawn_load_default();
@@ -127,7 +188,9 @@ fn main() -> iced::Result {
         states_rx,
         initial_size,
         initial_maximized,
-        cli_target,
+        cli_target: cli_launch.target,
+        cli_open_sign: cli_launch.open_sign_panel,
+        cli_sign_files: cli_launch.sign_batch_files,
     }));
 
     iced::application(
@@ -151,10 +214,12 @@ fn main() -> iced::Result {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use iced::Size;
     use kadrj_platform::{DisplayBackend, KadrjConfig, LanguageMode, WindowBehaviorMode};
 
-    use super::startup_window_geometry;
+    use super::{parse_cli_launch, startup_window_geometry};
     use crate::app::apply_locale;
 
     #[test]
@@ -183,5 +248,36 @@ mod tests {
         cfg.viewer.window_behavior = WindowBehaviorMode::AutoFitImage;
         let (_, _, autofit_max) = startup_window_geometry(&cfg, &[], DisplayBackend::Standard);
         assert!(!autofit_max);
+    }
+
+    #[test]
+    fn parse_cli_launch_handles_plain_single_and_multi_sign_modes() {
+        let plain = parse_cli_launch(["photo.jpg"]);
+        assert_eq!(plain.target, Some(PathBuf::from("photo.jpg")));
+        assert!(!plain.open_sign_panel);
+        assert_eq!(plain.sign_batch_files, Vec::<PathBuf>::new());
+
+        let single = parse_cli_launch(["--sign", "order.pdf"]);
+        assert_eq!(single.target, Some(PathBuf::from("order.pdf")));
+        assert!(single.open_sign_panel);
+        assert_eq!(single.sign_batch_files, Vec::<PathBuf>::new());
+
+        let multi = parse_cli_launch(["--sign", "note.txt", "a.pdf", "b.pdf"]);
+        assert_eq!(multi.target, Some(PathBuf::from("a.pdf")));
+        assert!(multi.open_sign_panel);
+        assert_eq!(
+            multi.sign_batch_files,
+            vec![PathBuf::from("a.pdf"), PathBuf::from("b.pdf")]
+        );
+
+        let inline = parse_cli_launch(["--sign=one.pdf", "two.pdf"]);
+        assert_eq!(inline.target, Some(PathBuf::from("one.pdf")));
+        assert!(inline.open_sign_panel);
+        assert_eq!(inline.sign_batch_files.len(), 2);
+
+        let empty_sign = parse_cli_launch(["--sign"]);
+        assert_eq!(empty_sign.target, None);
+        assert!(!empty_sign.open_sign_panel);
+        assert_eq!(empty_sign.sign_batch_files, Vec::<PathBuf>::new());
     }
 }

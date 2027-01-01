@@ -10,22 +10,30 @@ use std::time::Instant;
 
 use iced::Task;
 use iced::widget::image::Handle as ImageHandle;
+use iced::widget::operation;
 use kadrj_platform::{
     NotificationCategory, ResolvedLanguage, SignatureKind, SignatureProfile, SignatureStore,
     current_signing_timestamp,
 };
 use kadrj_resizer::fs_ops::{commit_temp_file, next_temp_path, save_bytes_atomic, to_fs_path};
-use kadrj_resizer::{PdfEditError, PdfStampImage, PdfStampPlacement, stamp_pdf_file_with_progress};
+use kadrj_resizer::{
+    CryptoError, PdfCryptoSignRequest, PdfCryptoVisual, PdfEditError, PdfStampImage,
+    PdfStampPlacement, PfxIdentity, VectorStampSpec, load_pfx_identity,
+    sign_pdf_file_with_progress, stamp_pdf_file_with_progress, stamp_pdf_vector_file_with_progress,
+};
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     FolderWatcher, NormalizedStampRect, RgbaFrame, SignDragHandle, StampAspect, StampLabels,
-    WatchPauseGuard, generate_signature_id, load_signature_png, prepare_image_signature_rgba,
-    read_properties, render_stamp_rgba, save_signature_png, with_file_save_lock,
+    WatchPauseGuard, build_vector_stamp_spec, generate_signature_id, load_signature_png,
+    prepare_image_signature_rgba, read_properties, render_stamp_rgba, save_signature_png,
+    with_file_save_lock,
 };
 use rust_i18n::t;
 
+use super::batch::{BatchSignMessage, BatchSignState};
 use super::creator::{PdfSignCreatorMessage, PdfSignCreatorState};
 use super::overlay::PdfPlacedStampOverlay;
+use super::panel::pfx_password_input_id;
 use crate::app::{KadrjApp, Message};
 use crate::compress_flow::backup_path_to_trash;
 use crate::notifications::ToastNotice;
@@ -67,7 +75,27 @@ pub enum PdfSignMessage {
     CommitInPlace,
     CommitSaveCopy,
     SaveCopyDialogPicked(u64, Option<PathBuf>),
+    PfxPasswordChanged(String),
+    PfxPasswordSubmit,
+    PfxPasswordCancel,
+    Batch(BatchSignMessage),
     SaveCompleted(PdfSignSaveResult),
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum PfxPasswordAction {
+    Single(Option<PathBuf>),
+    Batch,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PfxPasswordPrompt {
+    pub(crate) profile_id: String,
+    pub(crate) profile_name: String,
+    pub(crate) pfx_path: PathBuf,
+    pub(super) action: PfxPasswordAction,
+    pub(crate) input: String,
+    pub(crate) wrong_password: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +122,10 @@ pub(crate) struct PdfSignState {
     pub(crate) pending_delete_id: Option<String>,
     pub(crate) import_remove_white_bg: bool,
     pub(crate) committing: bool,
+    pub(crate) pfx_passwords: HashMap<String, String>,
+    pub(crate) pfx_prompt: Option<PfxPasswordPrompt>,
+    pub(crate) batch: BatchSignState,
+    pub(crate) pending_open_on_load: bool,
     pub(crate) save_progress: Option<ActiveProgress>,
     pub(crate) dialog_generation: Option<u64>,
 }
@@ -117,6 +149,10 @@ impl Default for PdfSignState {
             pending_delete_id: None,
             import_remove_white_bg: true,
             committing: false,
+            pfx_passwords: HashMap::new(),
+            pfx_prompt: None,
+            batch: BatchSignState::default(),
+            pending_open_on_load: false,
             save_progress: None,
             dialog_generation: None,
         }
@@ -135,6 +171,8 @@ impl PdfSignState {
         self.active_stamp_frame = None;
         self.active_stamp_handle = None;
         self.creator = None;
+        self.pfx_prompt = None;
+        self.batch.open = false;
         self.pending_delete_id = None;
         self.dialog_generation = None;
     }
@@ -146,20 +184,34 @@ impl PdfSignState {
     }
 }
 
+pub(super) enum PdfSignVisualPayload {
+    Vector(VectorStampSpec),
+    Raster(PdfStampImage),
+}
+
+pub(super) enum PdfSignEngine {
+    VisualOnly,
+    Crypto {
+        identity: Box<PfxIdentity>,
+        flatten_stamp: bool,
+    },
+}
+
 struct PdfSignBgJob {
     generation: u64,
     source_path: PathBuf,
     target_path: PathBuf,
     in_place: bool,
     placement: PdfStampPlacement,
-    stamp_image: PdfStampImage,
+    visual: PdfSignVisualPayload,
+    engine: PdfSignEngine,
     backup_original_to_trash: bool,
     pause_guard: Option<WatchPauseGuard>,
     percent: Arc<AtomicU8>,
     cancel: Arc<AtomicBool>,
 }
 
-fn suggest_signed_copy_name(source: &Path, suffix: &str) -> String {
+pub(super) fn suggest_signed_copy_name(source: &Path, suffix: &str) -> String {
     let stem = source.file_stem().map_or_else(
         || "document".to_string(),
         |s| s.to_string_lossy().into_owned(),
@@ -187,7 +239,7 @@ fn suggest_profile_bundle_name(profile_name: &str) -> String {
     }
 }
 
-fn write_pdf_stamped_bytes(
+pub(super) fn write_pdf_stamped_bytes(
     target: &Path,
     bytes: &[u8],
     backup_original_to_trash: bool,
@@ -229,20 +281,58 @@ fn execute_pdf_sign_save_bg(bg: PdfSignBgJob) -> PdfSignSaveResult {
         if bg.cancel.load(Ordering::Relaxed) {
             return (None, Err(PdfEditError::Cancelled));
         }
-        let stamped = stamp_pdf_file_with_progress(
-            &bg.source_path,
-            &[(bg.placement, &bg.stamp_image)],
-            &bg.cancel,
-            |pct| {
-                let scaled = (u16::from(pct) * 80 / 100) as u8;
-                bg.percent.store(scaled.min(80), Ordering::Relaxed);
+        let stamped_bytes = match &bg.engine {
+            PdfSignEngine::Crypto {
+                identity,
+                flatten_stamp,
+            } => {
+                let visual = match &bg.visual {
+                    PdfSignVisualPayload::Vector(spec) => PdfCryptoVisual::Vector(spec),
+                    PdfSignVisualPayload::Raster(img) => PdfCryptoVisual::Raster(img),
+                };
+                let req = PdfCryptoSignRequest {
+                    identity,
+                    placement: bg.placement,
+                    visual,
+                    flatten_stamp: *flatten_stamp,
+                    signing_time_local: None,
+                    reason: None,
+                    location: None,
+                };
+                sign_pdf_file_with_progress(&bg.source_path, &req, &bg.cancel, |pct| {
+                    let scaled = (u16::from(pct) * 80 / 100) as u8;
+                    bg.percent.store(scaled.min(80), Ordering::Relaxed);
+                })
+                .map(|out| out.bytes)
+            }
+            PdfSignEngine::VisualOnly => match &bg.visual {
+                PdfSignVisualPayload::Vector(spec) => stamp_pdf_vector_file_with_progress(
+                    &bg.source_path,
+                    &[(bg.placement, spec)],
+                    &bg.cancel,
+                    |pct| {
+                        let scaled = (u16::from(pct) * 80 / 100) as u8;
+                        bg.percent.store(scaled.min(80), Ordering::Relaxed);
+                    },
+                )
+                .map(|out| out.bytes),
+                PdfSignVisualPayload::Raster(img) => stamp_pdf_file_with_progress(
+                    &bg.source_path,
+                    &[(bg.placement, img)],
+                    &bg.cancel,
+                    |pct| {
+                        let scaled = (u16::from(pct) * 80 / 100) as u8;
+                        bg.percent.store(scaled.min(80), Ordering::Relaxed);
+                    },
+                )
+                .map(|out| out.bytes),
             },
-        );
-        match stamped {
-            Ok(out) => {
+        };
+        match stamped_bytes {
+            Ok(bytes) => {
                 let write_res = write_pdf_stamped_bytes(
                     &bg.target_path,
-                    &out.bytes,
+                    &bytes,
                     bg.in_place && bg.backup_original_to_trash,
                     &bg.cancel,
                 );
@@ -282,6 +372,14 @@ impl KadrjApp {
             .and_then(|id| self.pdf_sign.store.get(id))
             .and_then(|p| p.stamp.as_ref())
             .is_some_and(|s| s.include_signed_date)
+    }
+
+    pub(crate) fn active_profile_has_pfx(&self) -> bool {
+        self.pdf_sign
+            .active_profile_id
+            .as_deref()
+            .and_then(|id| self.pdf_sign.store.get(id))
+            .is_some_and(|p| p.pfx_path.is_some())
     }
 
     fn active_frame_for_profile(&self, profile_id: &str) -> Option<&RgbaFrame> {
@@ -484,6 +582,13 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_pdf_sign_escape(&mut self) {
+        if self.pdf_sign.pfx_prompt.take().is_some() {
+            return;
+        }
+        if self.pdf_sign.batch.open {
+            self.pdf_sign.batch.open = false;
+            return;
+        }
         if self.pdf_sign.creator.take().is_some() {
             return;
         }
@@ -835,6 +940,170 @@ impl KadrjApp {
         }
     }
 
+    pub(super) fn resolve_pfx_for_profile(
+        &mut self,
+        profile: &SignatureProfile,
+        action: PfxPasswordAction,
+    ) -> Result<Option<PfxIdentity>, Task<Message>> {
+        let Some(pfx_path) = self.pdf_sign.store.profile_pfx_path(profile) else {
+            return Ok(None);
+        };
+        let pfx_bytes = match fs::read(&pfx_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        t!("sign.pfx_missing_error"),
+                    )
+                    .with_body(err.to_string()),
+                );
+                return Err(Task::none());
+            }
+        };
+        if let Some(cached_pw) = self.pdf_sign.pfx_passwords.get(&profile.id).cloned() {
+            match load_pfx_identity(&pfx_bytes, &cached_pw) {
+                Ok(identity) => return Ok(Some(identity)),
+                Err(CryptoError::WrongPassword) => {
+                    self.pdf_sign.pfx_passwords.remove(&profile.id);
+                }
+                Err(err) => {
+                    self.notify_toast(
+                        ToastNotice::new(
+                            NotificationCategory::Alerts,
+                            ToastTone::Danger,
+                            t!("edit.save_failed"),
+                        )
+                        .with_body(err.to_string()),
+                    );
+                    return Err(Task::none());
+                }
+            }
+        }
+        match load_pfx_identity(&pfx_bytes, "") {
+            Ok(identity) => {
+                self.pdf_sign
+                    .pfx_passwords
+                    .insert(profile.id.clone(), String::new());
+                Ok(Some(identity))
+            }
+            Err(CryptoError::WrongPassword) => {
+                self.pdf_sign.pfx_prompt = Some(PfxPasswordPrompt {
+                    profile_id: profile.id.clone(),
+                    profile_name: profile.name.clone(),
+                    pfx_path,
+                    action,
+                    input: String::new(),
+                    wrong_password: false,
+                });
+                Err(operation::focus(pfx_password_input_id()))
+            }
+            Err(err) => {
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        t!("edit.save_failed"),
+                    )
+                    .with_body(err.to_string()),
+                );
+                Err(Task::none())
+            }
+        }
+    }
+
+    pub(crate) fn submit_pfx_password_prompt(&mut self) -> Task<Message> {
+        let Some(prompt) = self.pdf_sign.pfx_prompt.as_ref() else {
+            return Task::none();
+        };
+        if prompt.input.is_empty() {
+            return Task::none();
+        }
+        let profile_id = prompt.profile_id.clone();
+        let pfx_path = prompt.pfx_path.clone();
+        let password = prompt.input.clone();
+        let action = prompt.action.clone();
+        let pfx_bytes = match fs::read(&pfx_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.pdf_sign.pfx_prompt = None;
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        t!("sign.pfx_missing_error"),
+                    )
+                    .with_body(err.to_string()),
+                );
+                return Task::none();
+            }
+        };
+        match load_pfx_identity(&pfx_bytes, &password) {
+            Ok(identity) => {
+                self.pdf_sign.pfx_passwords.insert(profile_id, password);
+                self.pdf_sign.pfx_prompt = None;
+                match action {
+                    PfxPasswordAction::Single(copy_target) => {
+                        self.spawn_pdf_sign_bg_job(copy_target, Some(identity))
+                    }
+                    PfxPasswordAction::Batch => self.spawn_batch_sign_bg_job(Some(identity)),
+                }
+            }
+            Err(CryptoError::WrongPassword) => {
+                if let Some(slot) = self.pdf_sign.pfx_prompt.as_mut() {
+                    slot.wrong_password = true;
+                    slot.input.clear();
+                }
+                operation::focus(pfx_password_input_id())
+            }
+            Err(err) => {
+                self.pdf_sign.pfx_prompt = None;
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        t!("edit.save_failed"),
+                    )
+                    .with_body(err.to_string()),
+                );
+                Task::none()
+            }
+        }
+    }
+
+    pub(super) fn build_sign_visual_payload(
+        &mut self,
+        profile: &SignatureProfile,
+        is_crypto: bool,
+    ) -> Option<PdfSignVisualPayload> {
+        if let Some(mut fields) = profile.stamp.clone() {
+            if fields.include_signed_date {
+                if is_crypto {
+                    let now_stamp = current_signing_timestamp();
+                    self.pdf_sign.signing_date_input.clone_from(&now_stamp);
+                    fields.signed_date = now_stamp;
+                } else if self.pdf_sign.signing_date_input.trim().is_empty() {
+                    fields.signed_date = current_signing_timestamp();
+                } else {
+                    fields
+                        .signed_date
+                        .clone_from(&self.pdf_sign.signing_date_input);
+                }
+            }
+            let labels = match self.config.resolved_language() {
+                ResolvedLanguage::Ru => StampLabels::RU,
+                ResolvedLanguage::En => StampLabels::EN,
+            };
+            let facsimile = self.pdf_sign.facsimiles.get(&profile.id);
+            let spec = build_vector_stamp_spec(&fields, labels, facsimile);
+            return Some(PdfSignVisualPayload::Vector(spec));
+        }
+        let frame = self.active_frame_for_profile(&profile.id)?;
+        let img = PdfStampImage::new(frame.width, frame.height, frame.to_pixels_vec()).ok()?;
+        Some(PdfSignVisualPayload::Raster(img))
+    }
+
     fn spawn_pdf_sign_save(&mut self, copy_target: Option<PathBuf>) -> Task<Message> {
         if self.pdf_sign.is_busy() {
             return Task::none();
@@ -852,11 +1121,33 @@ impl KadrjApp {
             ));
             return Task::none();
         }
-        let Some(frame) = self.active_frame_for_profile(&placed.profile_id) else {
+        let Some(profile) = self.pdf_sign.store.get(&placed.profile_id).cloned() else {
             return Task::none();
         };
-        let Ok(stamp_image) = PdfStampImage::new(frame.width, frame.height, frame.to_pixels_vec())
+        match self.resolve_pfx_for_profile(&profile, PfxPasswordAction::Single(copy_target.clone()))
+        {
+            Ok(identity) => self.spawn_pdf_sign_bg_job(copy_target, identity),
+            Err(task) => task,
+        }
+    }
+
+    fn spawn_pdf_sign_bg_job(
+        &mut self,
+        copy_target: Option<PathBuf>,
+        identity: Option<PfxIdentity>,
+    ) -> Task<Message> {
+        if self.pdf_sign.is_busy() {
+            return Task::none();
+        }
+        let (Some(source_path), Some(placed)) =
+            (self.active_path.clone(), self.pdf_sign.placed.clone())
         else {
+            return Task::none();
+        };
+        let Some(profile) = self.pdf_sign.store.get(&placed.profile_id).cloned() else {
+            return Task::none();
+        };
+        let Some(visual) = self.build_sign_visual_payload(&profile, identity.is_some()) else {
             return Task::none();
         };
         let in_place = copy_target.is_none();
@@ -874,6 +1165,10 @@ impl KadrjApp {
         let cancel = Arc::clone(&progress.cancel_flag);
         self.pdf_sign.committing = true;
         self.pdf_sign.save_progress = Some(progress);
+        let engine = identity.map_or(PdfSignEngine::VisualOnly, |pfx_id| PdfSignEngine::Crypto {
+            identity: Box::new(pfx_id),
+            flatten_stamp: self.config.signatures.flatten_crypto_stamp,
+        });
 
         let bg = PdfSignBgJob {
             generation,
@@ -881,7 +1176,8 @@ impl KadrjApp {
             target_path,
             in_place,
             placement: placed.rect.to_pdf_placement(placed.page_index),
-            stamp_image,
+            visual,
+            engine,
             backup_original_to_trash: self.config.viewer.backup_original_to_trash,
             pause_guard,
             percent,
@@ -1002,6 +1298,15 @@ impl KadrjApp {
             self.pdf_sign.frames.remove(id);
             self.pdf_sign.facsimiles.remove(id);
             self.pdf_sign.handles.remove(id);
+            self.pdf_sign.pfx_passwords.remove(id);
+            if self
+                .pdf_sign
+                .pfx_prompt
+                .as_ref()
+                .is_some_and(|p| p.profile_id == id)
+            {
+                self.pdf_sign.pfx_prompt = None;
+            }
             if self
                 .pdf_sign
                 .placed
@@ -1141,6 +1446,19 @@ impl KadrjApp {
                 }
                 Task::none()
             }
+            PdfSignMessage::PfxPasswordChanged(val) => {
+                if let Some(prompt) = self.pdf_sign.pfx_prompt.as_mut() {
+                    prompt.input = val;
+                    prompt.wrong_password = false;
+                }
+                Task::none()
+            }
+            PdfSignMessage::PfxPasswordSubmit => self.submit_pfx_password_prompt(),
+            PdfSignMessage::PfxPasswordCancel => {
+                self.pdf_sign.pfx_prompt = None;
+                Task::none()
+            }
+            PdfSignMessage::Batch(batch_msg) => self.handle_batch_sign_message(batch_msg),
             PdfSignMessage::SaveCompleted(res) => self.handle_pdf_sign_save_completed(res),
         }
     }

@@ -215,6 +215,8 @@ pub enum Message {
     ToggleSigAutoSave,
     ToggleSigRememberPosition,
     SetSigDefaultWidthPercent(u8),
+    SetSigCopySuffix(String),
+    ToggleSigFlattenCryptoStamp,
     OpenSignaturesFolder,
     OpenResetAllConfirm,
     CancelResetAllConfirm,
@@ -612,6 +614,8 @@ pub struct AppBoot {
     pub initial_size: Size,
     pub initial_maximized: bool,
     pub cli_target: Option<PathBuf>,
+    pub cli_open_sign: bool,
+    pub cli_sign_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Default)]

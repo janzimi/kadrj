@@ -8,6 +8,12 @@ This project includes or links against the following third-party components and 
 - `crates/kadrj-ui/assets/icons/settings.svg`: gear icon path derived from
   **Feather Icons** (MIT License) / **Lucide** (ISC License).
 
+## Bundled Fonts
+
+- **Liberation Serif** (`crates/kadrj-resizer/assets/fonts/LiberationSerif-Regular.ttf`,
+  `LiberationSerif-Bold.ttf`) — SIL Open Font License 1.1 (https://github.com/liberationfonts/liberation-fonts).
+  Embedded as compact TrueType subsets inside vector PDF signature stamps.
+
 ## Native & Runtime Libraries
 
 - **PDFium** (`pdfium.dll` / `libpdfium.so`, loaded dynamically at runtime) —

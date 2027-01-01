@@ -1,21 +1,20 @@
-//! `Signatures` settings section (`SignatureConfig`, local profile library, and planned `PFX`
-//! / OS batch signing overview).
+//! `Signatures` settings section (`SignatureConfig`, local profile library, and planned OS
+//! context menu batch signing overview).
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{column, container, row, text};
 use iced::{Element, Length};
-use kadrj_platform::KadrjConfig;
+use kadrj_platform::{KadrjConfig, default_signed_copy_suffix};
 use kadrj_ui::{
-    ButtonTone, IconName, UiTheme, action_button, setting_row_item, settings_group, toggle_switch,
-    ui_slider,
+    ButtonTone, IconName, UiTheme, action_button, setting_row_item, settings_group, text_field,
+    toggle_switch, ui_slider,
 };
 use rust_i18n::t;
 
 use crate::app::{KadrjApp, Message};
 use crate::settings_view::view_page_header;
 
-#[must_use]
-pub fn view_signatures_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+fn view_sig_behavior_group<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let def = KadrjConfig::default();
     let sigs = &app.config.signatures;
     let def_sigs = &def.signatures;
@@ -41,7 +40,18 @@ pub fn view_signatures_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
     .spacing(ui.tokens.spacing.sm)
     .align_y(Vertical::Center);
 
-    let behavior_group = settings_group(
+    let default_suffix = default_signed_copy_suffix(app.config.resolved_language());
+    let suffix_val = sigs.signed_copy_suffix.as_deref().unwrap_or("");
+    let suffix_input = text_field(
+        ui,
+        default_suffix,
+        suffix_val,
+        Length::Fixed(ui.tokens.scaled(160.0)),
+        ui.tokens.fonts.regular,
+        Message::SetSigCopySuffix,
+    );
+
+    settings_group(
         ui,
         Some(t!("settings.group_sig_behavior").into_owned()),
         vec![
@@ -77,9 +87,32 @@ pub fn view_signatures_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
                 width_pct != def_width_pct,
                 width_control,
             ),
+            setting_row_item(
+                ui,
+                Some(IconName::Copy),
+                t!("settings.sig_copy_suffix"),
+                Some(t!("settings.sig_copy_suffix_desc").into_owned()),
+                sigs.signed_copy_suffix != def_sigs.signed_copy_suffix,
+                suffix_input,
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::FilePdf),
+                t!("settings.sig_flatten_crypto"),
+                Some(t!("settings.sig_flatten_crypto_desc").into_owned()),
+                sigs.flatten_crypto_stamp != def_sigs.flatten_crypto_stamp,
+                toggle_switch(
+                    ui,
+                    sigs.flatten_crypto_stamp,
+                    Some(Message::ToggleSigFlattenCryptoStamp),
+                ),
+            ),
         ],
-    );
+    )
+}
 
+#[must_use]
+pub fn view_signatures_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let library_group = settings_group(
         ui,
         Some(t!("settings.group_sig_library").into_owned()),
@@ -116,7 +149,7 @@ pub fn view_signatures_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'
 
     column![
         view_page_header(app, ui),
-        behavior_group,
+        view_sig_behavior_group(app, ui),
         library_group,
         future_group,
     ]

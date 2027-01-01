@@ -19,7 +19,10 @@ use crate::overlays::{
     view_active_popover, view_boundary_nav_confirm_dialog, view_edge_nav_buttons,
     view_floating_toolbar, view_pdf_password_dialog, view_unsaved_edits_dialog,
 };
-use crate::pdf_sign::{view_pdf_sign_creator_dialog, view_pdf_sign_panel};
+use crate::pdf_sign::{
+    view_batch_sign_dialog, view_pdf_sign_creator_dialog, view_pdf_sign_panel,
+    view_pfx_password_dialog,
+};
 use crate::pdf_tools::view_pdf_search_bar;
 use crate::progress::view_progress_overlay;
 use crate::settings_view::{view_reset_all_confirm_dialog, view_settings_overlay};
@@ -716,6 +719,12 @@ impl KadrjApp {
                 self.window_size,
                 self.pdf_sign.is_busy(),
             ));
+        }
+        if self.pdf_sign.batch.open {
+            layers = layers.push(view_batch_sign_dialog(self, &ui));
+        }
+        if let Some(prompt) = &self.pdf_sign.pfx_prompt {
+            layers = layers.push(view_pfx_password_dialog(prompt, &ui));
         }
         if self.edit.pending_unsaved.is_some() {
             layers = layers.push(view_unsaved_edits_dialog(self, &ui));

@@ -226,6 +226,7 @@ impl KadrjApp {
         self.edit.active_tool = None;
         self.compress.close_panel();
         self.pdf_sign.close_panel();
+        self.pdf_sign.pending_open_on_load = false;
         self.edit.pending_reopen_mode = None;
         self.maybe_restore_sidebar_after_edit();
         self.sync_win32_chrome();
@@ -930,6 +931,10 @@ impl KadrjApp {
         tasks.push(self.ensure_filmstrip_item_visible(true));
         if self.edit.pending_reopen_mode.is_some() {
             tasks.push(self.reopen_pending_edit_mode());
+        }
+        if self.pdf_sign.pending_open_on_load {
+            self.pdf_sign.pending_open_on_load = false;
+            tasks.push(self.open_pdf_sign_panel());
         }
     }
 

@@ -63,10 +63,11 @@ pub use preloader::{
     Preloader, SizedPayload, build_priority_window,
 };
 pub use signature::{
-    DEFAULT_STROKE_MIN_DIST, NormalizedStampRect, SIGNATURE_COLOR_PRESETS, SignDragHandle,
-    StampAspect, StampLabels, StrokeBuffer, crop_transparent_margins, generate_signature_id,
-    load_signature_png, normalize_signature_color, prepare_image_signature_rgba,
-    remove_white_background_rgba, render_drawn_strokes_rgba, render_stamp_rgba, save_signature_png,
+    BatchSignPageTarget, DEFAULT_STROKE_MIN_DIST, NormalizedStampRect, SIGNATURE_COLOR_PRESETS,
+    SignDragHandle, StampAspect, StampLabels, StrokeBuffer, build_vector_stamp_spec,
+    crop_transparent_margins, generate_signature_id, load_signature_png, normalize_signature_color,
+    prepare_image_signature_rgba, remove_white_background_rgba, render_drawn_strokes_rgba,
+    render_stamp_rgba, save_signature_png,
 };
 pub use title::{
     SizeUnits, TitleContext, TitleToken, format_aspect_ratio, format_file_size, format_title,

@@ -9,6 +9,27 @@ pub const MIN_STAMP_HEIGHT_RATIO: f32 = 0.02;
 pub const MAX_STAMP_HEIGHT_RATIO: f32 = 0.95;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchSignPageTarget {
+    First,
+    Last,
+    PageNumber(usize),
+}
+
+impl BatchSignPageTarget {
+    #[must_use]
+    pub fn resolve_index(self, page_count: usize) -> usize {
+        if page_count == 0 {
+            return 0;
+        }
+        match self {
+            Self::First => 0,
+            Self::Last => page_count - 1,
+            Self::PageNumber(one_based) => one_based.saturating_sub(1).min(page_count - 1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignDragHandle {
     Move,
     NorthWest,
@@ -178,6 +199,60 @@ impl NormalizedStampRect {
     }
 
     #[must_use]
+    pub fn transfer_preserving_physical_size(
+        self,
+        source_page_pt: (f32, f32),
+        target_page_pt: (f32, f32),
+    ) -> Self {
+        let sanitize = |val: f32, fallback: f32| {
+            if val.is_finite() && val > 1.0 {
+                val
+            } else {
+                fallback
+            }
+        };
+        let src_w = sanitize(source_page_pt.0, 595.0);
+        let src_h = sanitize(source_page_pt.1, 842.0);
+        let dst_w = sanitize(target_page_pt.0, 595.0);
+        let dst_h = sanitize(target_page_pt.1, 842.0);
+
+        let stamp_width_pt = (self.width * src_w).max(1.0);
+        let stamp_height_pt = (self.height * src_h).max(1.0);
+        let raw_w = stamp_width_pt / dst_w;
+        let raw_h = stamp_height_pt / dst_h;
+
+        let scale_down = (MAX_STAMP_WIDTH_RATIO / raw_w)
+            .min(MAX_STAMP_HEIGHT_RATIO / raw_h)
+            .min(1.0);
+        let mut width = raw_w * scale_down;
+        let mut height = raw_h * scale_down;
+
+        let scale_up = (MIN_STAMP_WIDTH_RATIO / width)
+            .max(MIN_STAMP_HEIGHT_RATIO / height)
+            .max(1.0);
+        if scale_up > 1.0 {
+            let capped = scale_up
+                .min(MAX_STAMP_WIDTH_RATIO / width)
+                .min(MAX_STAMP_HEIGHT_RATIO / height);
+            width *= capped;
+            height *= capped;
+        }
+        width = width.clamp(MIN_STAMP_WIDTH_RATIO, MAX_STAMP_WIDTH_RATIO);
+        height = height.clamp(MIN_STAMP_HEIGHT_RATIO, MAX_STAMP_HEIGHT_RATIO);
+
+        let center_u = self.left + self.width * 0.5;
+        let center_v = self.top + self.height * 0.5;
+        let left = (center_u - width * 0.5).clamp(0.0, (1.0 - width).max(0.0));
+        let top = (center_v - height * 0.5).clamp(0.0, (1.0 - height).max(0.0));
+        Self {
+            left,
+            top,
+            width,
+            height,
+        }
+    }
+
+    #[must_use]
     pub fn to_pdf_placement(self, page_index: usize) -> PdfStampPlacement {
         PdfStampPlacement {
             page_index,
@@ -192,7 +267,7 @@ impl NormalizedStampRect {
 
 #[cfg(test)]
 mod tests {
-    use super::{NormalizedStampRect, SignDragHandle, StampAspect};
+    use super::{BatchSignPageTarget, NormalizedStampRect, SignDragHandle, StampAspect};
 
     #[test]
     fn centered_placement_and_corner_resize_preserve_image_aspect_inside_bounds() {
@@ -223,5 +298,42 @@ mod tests {
         let moved = transferred.moved_by(-5.0, 5.0);
         assert!(moved.left.abs() < 1e-6);
         assert!((moved.top + moved.height - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn batch_page_target_resolves_and_clamps_to_document_bounds() {
+        assert_eq!(BatchSignPageTarget::First.resolve_index(5), 0);
+        assert_eq!(BatchSignPageTarget::Last.resolve_index(5), 4);
+        assert_eq!(BatchSignPageTarget::PageNumber(1).resolve_index(5), 0);
+        assert_eq!(BatchSignPageTarget::PageNumber(3).resolve_index(5), 2);
+        assert_eq!(BatchSignPageTarget::PageNumber(0).resolve_index(5), 0);
+        assert_eq!(BatchSignPageTarget::PageNumber(99).resolve_index(5), 4);
+        assert_eq!(BatchSignPageTarget::Last.resolve_index(0), 0);
+    }
+
+    #[test]
+    fn physical_size_transfer_preserves_points_across_orientations_and_clamps_tiny_pages() {
+        let portrait = (595.0, 842.0);
+        let landscape = (842.0, 595.0);
+        let aspect = StampAspect::new(portrait.0, portrait.1, 900, 380);
+        let orig = NormalizedStampRect::centered_at(0.75, 0.85, 0.30, aspect);
+        let orig_width_pt = orig.width * portrait.0;
+        let orig_height_pt = orig.height * portrait.1;
+
+        let on_land = orig.transfer_preserving_physical_size(portrait, landscape);
+        assert!((on_land.width * landscape.0 - orig_width_pt).abs() < 1e-2);
+        assert!((on_land.height * landscape.1 - orig_height_pt).abs() < 1e-2);
+        assert!(on_land.left >= 0.0 && on_land.left + on_land.width <= 1.0001);
+        assert!(on_land.top >= 0.0 && on_land.top + on_land.height <= 1.0001);
+
+        let tiny = (120.0, 160.0);
+        let on_tiny = orig.transfer_preserving_physical_size(portrait, tiny);
+        assert!(on_tiny.width <= 0.9501);
+        assert!(on_tiny.height <= 0.9501);
+        assert!(on_tiny.left >= 0.0 && on_tiny.left + on_tiny.width <= 1.0001);
+        assert!(on_tiny.top >= 0.0 && on_tiny.top + on_tiny.height <= 1.0001);
+        let tiny_aspect = (on_tiny.width * tiny.0) / (on_tiny.height * tiny.1);
+        let orig_aspect = orig_width_pt / orig_height_pt;
+        assert!((tiny_aspect - orig_aspect).abs() < 1e-2);
     }
 }
