@@ -13,8 +13,8 @@ use std::fmt;
 
 pub use cms::{DetachedSigInfo, create_detached_cms_signature, parse_cms_signature_bytes};
 pub use pdf_sign::{
-    PdfCryptoSignOutcome, PdfCryptoSignRequest, PdfCryptoVisual, sign_pdf_bytes_with_progress,
-    sign_pdf_file_with_progress,
+    PdfCryptoSignOutcome, PdfCryptoSignRequest, PdfCryptoVisual, format_signing_timestamp_gost,
+    sign_pdf_bytes_with_progress, sign_pdf_file_with_progress,
 };
 pub use pfx::{PfxIdentity, build_pfx_bytes, generate_pfx_bundle, load_pfx_identity};
 pub use x509::{
@@ -78,6 +78,9 @@ mod tests {
         assert_eq!(info.serial_hex, info.serial_hex.to_ascii_lowercase());
         assert!(info.validity_gost.starts_with("с "));
         assert!(info.validity_gost.contains(" до "));
+        assert_eq!(info.validity_localized(true), info.validity_gost);
+        assert!(info.validity_localized(false).contains(" – "));
+        assert!(!info.validity_localized(false).starts_with("с "));
         // Exact X.509 v3 marker at offset 8 relied on by JZM_Docs_PDF_Sig_Parser fallback.
         assert_eq!(identity.cert_der[0], 0x30);
         assert_eq!(identity.cert_der[1], 0x82);

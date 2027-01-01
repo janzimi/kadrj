@@ -236,19 +236,17 @@ fn view_profile_header<'a>(
     if profile.pfx_path.is_some() {
         header_row = header_row.push(view_pfx_badge(ui));
     }
-    if profile.stamp.is_some() {
-        header_row = header_row.push(ui_tooltip(
+    header_row = header_row.push(ui_tooltip(
+        ui,
+        icon_button(
             ui,
-            icon_button(
-                ui,
-                IconName::Sliders,
-                ButtonTone::Ghost,
-                (!busy).then(|| Message::PdfSign(PdfSignMessage::EditProfile(profile.id.clone()))),
-            ),
-            t!("sign.edit_profile_tip"),
-            TooltipPosition::Left,
-        ));
-    }
+            IconName::Sliders,
+            ButtonTone::Ghost,
+            (!busy).then(|| Message::PdfSign(PdfSignMessage::EditProfile(profile.id.clone()))),
+        ),
+        t!("sign.edit_profile_tip"),
+        TooltipPosition::Left,
+    ));
     header_row
         .push(ui_tooltip(
             ui,
@@ -551,8 +549,49 @@ fn view_sign_footer<'a>(
     ui: &UiTheme,
     tip_pos: TooltipPosition,
 ) -> Element<'a, Message> {
-    let can_commit = app.pdf_sign.placed.is_some() && !app.pdf_sign.is_busy();
+    let busy = app.pdf_sign.is_busy();
+    let can_commit = app.pdf_sign.placed.is_some() && !busy;
     let auto_in_place = app.config.signatures.auto_save_on_place;
+    let queued = app.pdf_sign.batch.files.len();
+    if queued > 0 {
+        let (single_icon, single_tip, single_msg) = if auto_in_place {
+            (
+                IconName::Save,
+                t!("sign.apply_single_tip").into_owned(),
+                PdfSignMessage::CommitInPlace,
+            )
+        } else {
+            (
+                IconName::Copy,
+                t!("sign.save_copy_tip").into_owned(),
+                PdfSignMessage::CommitSaveCopy,
+            )
+        };
+        return row![
+            ui_tooltip(
+                ui,
+                icon_button(
+                    ui,
+                    single_icon,
+                    ButtonTone::Secondary,
+                    can_commit.then_some(Message::PdfSign(single_msg)),
+                ),
+                single_tip,
+                tip_pos,
+            ),
+            primary_footer_button(
+                ui,
+                IconName::Copy,
+                format!("{} ({queued})…", t!("sign.batch_sign_all_btn")),
+                (!busy).then_some(Message::PdfSign(PdfSignMessage::Batch(
+                    BatchSignMessage::Open,
+                ))),
+            ),
+        ]
+        .spacing(6)
+        .align_y(Vertical::Center)
+        .into();
+    }
     let (primary_label, primary_msg, alt_icon, alt_tip, alt_msg) = if auto_in_place {
         (
             t!("sign.apply_btn").into_owned(),
@@ -637,6 +676,89 @@ fn view_sign_sidebar<'a>(app: &'a KadrjApp, ui: &UiTheme, overlay: bool) -> Elem
     }
 }
 
+fn view_sign_bar_tools<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    tip_pos: TooltipPosition,
+) -> Row<'a, Message> {
+    let busy = app.pdf_sign.is_busy();
+    let active_id = app.pdf_sign.active_profile_id.as_deref();
+    let queued_bar = app.pdf_sign.batch.files.len();
+    let batch_bar_label = if queued_bar > 0 {
+        format!("{} ({queued_bar})", t!("sign.batch_bar_btn"))
+    } else {
+        t!("sign.batch_bar_btn").into_owned()
+    };
+    row![
+        action_button(
+            ui,
+            t!("sign.create_btn"),
+            Some(IconName::Plus),
+            ButtonTone::Secondary,
+            (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
+        ),
+        ui_tooltip(
+            ui,
+            icon_button(
+                ui,
+                IconName::Sliders,
+                ButtonTone::Ghost,
+                active_id
+                    .filter(|_| !busy)
+                    .map(|id| Message::PdfSign(PdfSignMessage::EditProfile(id.to_string()))),
+            ),
+            t!("sign.edit_profile_tip"),
+            tip_pos,
+        ),
+        ui_tooltip(
+            ui,
+            icon_button(
+                ui,
+                IconName::Save,
+                ButtonTone::Ghost,
+                active_id
+                    .filter(|_| !busy)
+                    .map(|id| Message::PdfSign(PdfSignMessage::ExportProfileStart(id.to_string()))),
+            ),
+            t!("sign.export_profile_tip"),
+            tip_pos,
+        ),
+        ui_tooltip(
+            ui,
+            icon_button(
+                ui,
+                IconName::FolderOpen,
+                ButtonTone::Ghost,
+                (!busy).then_some(Message::PdfSign(PdfSignMessage::ImportProfileStart)),
+            ),
+            t!("sign.import_profile_tip"),
+            tip_pos,
+        ),
+        ui_tooltip(
+            ui,
+            icon_button(
+                ui,
+                IconName::Image,
+                ButtonTone::Ghost,
+                (!busy).then_some(Message::PdfSign(PdfSignMessage::ImportImageStart)),
+            ),
+            t!("sign.import_btn"),
+            tip_pos,
+        ),
+        action_button(
+            ui,
+            batch_bar_label,
+            Some(IconName::Copy),
+            ButtonTone::Secondary,
+            (!busy).then_some(Message::PdfSign(PdfSignMessage::Batch(
+                BatchSignMessage::Open,
+            ))),
+        ),
+    ]
+    .spacing(4)
+    .align_y(Vertical::Center)
+}
+
 fn view_sign_bar<'a>(app: &'a KadrjApp, ui: &UiTheme, at_top: bool) -> Element<'a, Message> {
     let tip_pos = if at_top {
         TooltipPosition::Bottom
@@ -645,9 +767,9 @@ fn view_sign_bar<'a>(app: &'a KadrjApp, ui: &UiTheme, at_top: bool) -> Element<'
     };
     let narrow = app.window_size.width < ui.tokens.scaled(PDF_BAR_NARROW_WIDTH);
     let max_prof_w = if narrow {
-        (app.window_size.width - ui.tokens.scaled(190.0)).max(ui.tokens.scaled(140.0))
+        (app.window_size.width - ui.tokens.scaled(240.0)).max(ui.tokens.scaled(140.0))
     } else {
-        (app.window_size.width - ui.tokens.scaled(430.0)).max(ui.tokens.scaled(180.0))
+        (app.window_size.width - ui.tokens.scaled(500.0)).max(ui.tokens.scaled(160.0))
     };
     let mut prof_row = Row::new().spacing(5).align_y(Vertical::Center);
     for profile in app.pdf_sign.store.profiles() {
@@ -683,39 +805,27 @@ fn view_sign_bar<'a>(app: &'a KadrjApp, ui: &UiTheme, at_top: bool) -> Element<'
         .max_width(max_prof_w);
         bar_left = bar_left.push(prof_scroll);
     }
-    bar_left = bar_left
-        .push(action_button(
-            ui,
-            t!("sign.create_btn"),
-            Some(IconName::Plus),
-            ButtonTone::Secondary,
-            (!app.pdf_sign.is_busy()).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
-        ))
-        .push(action_button(
-            ui,
-            t!("sign.import_btn"),
-            Some(IconName::FolderOpen),
-            ButtonTone::Ghost,
-            (!app.pdf_sign.is_busy()).then_some(Message::PdfSign(PdfSignMessage::ImportImageStart)),
-        ));
-    let queued_bar = app.pdf_sign.batch.files.len();
-    let batch_bar_label = if queued_bar > 0 {
-        format!("{} ({queued_bar})", t!("sign.batch_bar_btn"))
-    } else {
-        t!("sign.batch_bar_btn").into_owned()
-    };
-    bar_left = bar_left.push(action_button(
-        ui,
-        batch_bar_label,
-        Some(IconName::Copy),
-        ButtonTone::Secondary,
-        (!app.pdf_sign.is_busy()).then_some(Message::PdfSign(PdfSignMessage::Batch(
-            BatchSignMessage::Open,
-        ))),
-    ));
+    bar_left = bar_left.push(view_sign_bar_tools(app, ui, tip_pos));
 
+    let footer_w = if app.pdf_sign.batch.files.is_empty() {
+        190.0
+    } else {
+        220.0
+    };
     let actions = row![
-        container(view_sign_footer(app, ui, tip_pos)).width(Length::Fixed(ui.tokens.scaled(190.0))),
+        container(view_sign_footer(app, ui, tip_pos))
+            .width(Length::Fixed(ui.tokens.scaled(footer_w))),
+        ui_tooltip(
+            ui,
+            icon_button(
+                ui,
+                IconName::Settings,
+                ButtonTone::Ghost,
+                Some(Message::OpenSettingsTab(SettingsTab::Signatures)),
+            ),
+            t!("sign.settings_tip"),
+            tip_pos,
+        ),
         ui_tooltip(
             ui,
             icon_button(

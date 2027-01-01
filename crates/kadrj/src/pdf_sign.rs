@@ -5,6 +5,7 @@ mod creator;
 mod flow;
 mod overlay;
 mod panel;
+mod profile_io;
 
 pub(crate) use self::batch::view_batch_sign_dialog;
 pub(crate) use self::creator::view_pdf_sign_creator_dialog;

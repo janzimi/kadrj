@@ -2,7 +2,7 @@
 //! import `.pfx`/`.p12`, import stamp fields from `.sig`/`.p7s`, or detach certificate).
 
 use iced::alignment::Vertical;
-use iced::widget::{Column, Space, column, container, row, text, text_input};
+use iced::widget::{Column, Space, container, row, text, text_input};
 use iced::{Background, Border, Color, Element, Length, Padding};
 use kadrj_ui::{
     ButtonTone, IconName, SegmentedOption, UiTheme, action_button, icon, segmented_control,
@@ -10,7 +10,7 @@ use kadrj_ui::{
 };
 use rust_i18n::t;
 
-use super::{CertPanelMode, PdfSignCreatorMessage, PdfSignCreatorState, wrap_msg};
+use super::{CertPanelMode, CreatorTab, PdfSignCreatorMessage, PdfSignCreatorState, wrap_msg};
 use crate::app::Message;
 
 fn password_input<'a>(
@@ -59,6 +59,9 @@ fn password_input<'a>(
         .into()
 }
 
+fn msg_cert_owner(val: String) -> Message {
+    wrap_msg(PdfSignCreatorMessage::OwnerChanged(val))
+}
 fn msg_cert_ou(val: String) -> Message {
     wrap_msg(PdfSignCreatorMessage::CertOrgUnitChanged(val))
 }
@@ -72,6 +75,7 @@ fn msg_cert_pass_confirm(val: String) -> Message {
 fn view_create_pfx_wizard<'a>(
     creator: &'a PdfSignCreatorState,
     ui: &UiTheme,
+    busy: bool,
 ) -> Element<'a, Message> {
     let ou_ph = t!("sign.cert_ou_ph").into_owned();
     let pass_ph = t!("sign.cert_pass_ph").into_owned();
@@ -121,42 +125,55 @@ fn view_create_pfx_wizard<'a>(
             t!("edit.cancel"),
             None,
             ButtonTone::Ghost,
-            Some(wrap_msg(PdfSignCreatorMessage::CancelCertPanel)),
+            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::CancelCertPanel)),
         ),
         action_button(
             ui,
             t!("sign.cert_generate_btn"),
             Some(IconName::Check),
             ButtonTone::Primary,
-            Some(wrap_msg(PdfSignCreatorMessage::GeneratePfxConfirm)),
+            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::GeneratePfxConfirm)),
         ),
     ]
     .spacing(6)
     .align_y(Vertical::Center);
 
-    column![
-        text(t!("sign.cert_wizard_hint").into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-        text_field(
+    let mut form = Column::new().spacing(6);
+    if creator.tab == CreatorTab::Stamp {
+        form = form.push(
+            text(t!("sign.cert_wizard_hint").into_owned())
+                .size(ui.tokens.text.micro)
+                .color(ui.palette.text_muted.to_iced()),
+        );
+    } else {
+        let owner_ph = t!("sign.ph_owner").into_owned();
+        form = form.push(text_field(
             ui,
-            &ou_ph,
-            &creator.cert_org_unit,
+            &owner_ph,
+            &creator.owner,
             Length::Fill,
             ui.tokens.fonts.regular,
-            msg_cert_ou,
-        ),
-        years_row,
-        pass_row,
-        actions,
-    ]
-    .spacing(6)
+            msg_cert_owner,
+        ));
+    }
+    form.push(text_field(
+        ui,
+        &ou_ph,
+        &creator.cert_org_unit,
+        Length::Fill,
+        ui.tokens.fonts.regular,
+        msg_cert_ou,
+    ))
+    .push(years_row)
+    .push(pass_row)
+    .push(actions)
     .into()
 }
 
 fn view_import_pfx_password<'a>(
     creator: &'a PdfSignCreatorState,
     ui: &UiTheme,
+    busy: bool,
 ) -> Element<'a, Message> {
     let pass_ph = t!("sign.cert_pass_ph").into_owned();
     row![
@@ -172,14 +189,14 @@ fn view_import_pfx_password<'a>(
             t!("edit.cancel"),
             None,
             ButtonTone::Ghost,
-            Some(wrap_msg(PdfSignCreatorMessage::CancelCertPanel)),
+            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::CancelCertPanel)),
         ),
         action_button(
             ui,
             t!("pdf.password_open"),
             Some(IconName::Check),
             ButtonTone::Primary,
-            Some(wrap_msg(PdfSignCreatorMessage::UnlockPickedPfx)),
+            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::UnlockPickedPfx)),
         ),
     ]
     .spacing(6)
@@ -255,16 +272,16 @@ pub(super) fn view_cert_section<'a>(
             t!("sign.cert_detach_btn"),
             None,
             ButtonTone::Ghost,
-            Some(wrap_msg(PdfSignCreatorMessage::DetachCert)),
+            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::DetachCert)),
         ));
     }
 
     let mut body = Column::new().spacing(6).push(header).push(actions);
     match creator.cert_mode {
         CertPanelMode::None => {}
-        CertPanelMode::CreatePfx => body = body.push(view_create_pfx_wizard(creator, ui)),
+        CertPanelMode::CreatePfx => body = body.push(view_create_pfx_wizard(creator, ui, busy)),
         CertPanelMode::ImportPfxPassword => {
-            body = body.push(view_import_pfx_password(creator, ui));
+            body = body.push(view_import_pfx_password(creator, ui, busy));
         }
     }
     if let Some(err) = &creator.cert_error {

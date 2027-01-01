@@ -1033,4 +1033,34 @@ mod tests {
         assert!(content_text.contains("(Original text) Tj"));
         assert!(content_text.contains("/KadrjSig0 Do"));
     }
+
+    #[test]
+    fn distinct_vector_stamps_get_distinct_subset_font_tags() {
+        let extract_reg_base_font = |owner: &str| -> String {
+            let mut doc = Document::with_version("1.5");
+            let mut spec = sample_gost_spec(VectorStampStyle::Gost);
+            spec.entries[1].value = owner.to_string();
+            let built = build_vector_stamp_form_xobject(&mut doc, &spec).unwrap();
+            let form = doc
+                .get_object(built.form_xobject_id)
+                .unwrap()
+                .as_stream()
+                .unwrap();
+            let res = form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+            let fonts = res.get(b"Font").unwrap().as_dict().unwrap();
+            let reg_ref = fonts.get(b"FReg").unwrap().as_reference().unwrap();
+            let reg_dict = doc.get_object(reg_ref).unwrap().as_dict().unwrap();
+            let base = reg_dict.get(b"BaseFont").unwrap().as_name().unwrap();
+            String::from_utf8(base.to_vec()).unwrap()
+        };
+        let first = extract_reg_base_font("Иванов Иван Иванович");
+        let second = extract_reg_base_font("Петрова Мария Сергеевна");
+        assert_ne!(first, second);
+        for name in [&first, &second] {
+            let (tag, suffix) = name.split_once('+').unwrap();
+            assert_eq!(tag.len(), 6);
+            assert!(tag.bytes().all(|b| b.is_ascii_uppercase()));
+            assert_eq!(suffix, "LiberationSerif-Regular");
+        }
+    }
 }

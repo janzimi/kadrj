@@ -732,7 +732,7 @@ impl KadrjApp {
         }
         if self.pdf_sign.creator.is_some() {
             if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
-                self.pdf_sign.creator = None;
+                self.handle_pdf_sign_creator_escape();
             }
             return Task::none();
         }

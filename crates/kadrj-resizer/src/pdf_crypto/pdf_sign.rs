@@ -7,6 +7,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use chrono::{DateTime, Local, Utc};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
@@ -39,7 +40,7 @@ pub struct PdfCryptoSignRequest<'a> {
     pub placement: PdfStampPlacement,
     pub visual: PdfCryptoVisual<'a>,
     pub flatten_stamp: bool,
-    pub signing_time_local: Option<DateTime<Local>>,
+    pub signing_time_local: Option<SystemTime>,
     pub reason: Option<&'a str>,
     pub location: Option<&'a str>,
 }
@@ -210,6 +211,11 @@ fn find_startxref(input: &[u8]) -> Result<(usize, bool), PdfEditError> {
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .ok_or_else(|| PdfEditError::InvalidDocument("invalid startxref offset".to_string()))?;
+    if prev_offset >= input.len() {
+        return Err(PdfEditError::InvalidDocument(
+            "startxref offset out of bounds".to_string(),
+        ));
+    }
     let mut probe = prev_offset;
     while probe < input.len() && input[probe].is_ascii_whitespace() {
         probe += 1;
@@ -218,7 +224,9 @@ fn find_startxref(input: &[u8]) -> Result<(usize, bool), PdfEditError> {
     Ok((prev_offset, uses_xref_stream))
 }
 
-fn group_contiguous_entries(entries: &[(u32, usize)]) -> Vec<(u32, &[(u32, usize)])> {
+type XrefEntry = (u32, u16, usize);
+
+fn group_contiguous_entries(entries: &[XrefEntry]) -> Vec<(u32, &[XrefEntry])> {
     let mut runs = Vec::new();
     let mut start_idx = 0usize;
     while start_idx < entries.len() {
@@ -258,7 +266,7 @@ fn build_trailer_dict(
 fn write_classic_xref(
     out: &mut Vec<u8>,
     doc: &Document,
-    entries: &[(u32, usize)],
+    entries: &[XrefEntry],
     size: u32,
     prev_offset: usize,
 ) -> Result<(), PdfEditError> {
@@ -266,8 +274,8 @@ fn write_classic_xref(
     out.extend_from_slice(b"xref\n");
     for (first_num, run) in group_contiguous_entries(entries) {
         let _ = writeln!(out, "{first_num} {}", run.len());
-        for &(_, byte_offset) in run {
-            let _ = writeln!(out, "{byte_offset:010} 00000 n ");
+        for &(_, gen_num, byte_offset) in run {
+            let _ = writeln!(out, "{byte_offset:010} {gen_num:05} n ");
         }
     }
     let trailer = build_trailer_dict(doc, size, prev_offset)?;
@@ -280,13 +288,13 @@ fn write_classic_xref(
 fn write_xref_stream(
     out: &mut Vec<u8>,
     doc: &Document,
-    mut entries: Vec<(u32, usize)>,
+    mut entries: Vec<XrefEntry>,
     xref_obj_num: u32,
     prev_offset: usize,
 ) -> Result<(), PdfEditError> {
     let xref_offset = out.len();
-    entries.push((xref_obj_num, xref_offset));
-    entries.sort_by_key(|&(num, _)| num);
+    entries.push((xref_obj_num, 0, xref_offset));
+    entries.sort_by_key(|&(num, _, _)| num);
     let size = xref_obj_num.saturating_add(1);
 
     let mut index_arr = Vec::new();
@@ -294,10 +302,10 @@ fn write_xref_stream(
     for (first_num, run) in group_contiguous_entries(&entries) {
         index_arr.push(Object::Integer(i64::from(first_num)));
         index_arr.push(Object::Integer(run.len() as i64));
-        for &(_, byte_offset) in run {
+        for &(_, gen_num, byte_offset) in run {
             stream_body.push(1u8);
             stream_body.extend_from_slice(&(byte_offset as u32).to_be_bytes());
-            stream_body.extend_from_slice(&0u16.to_be_bytes());
+            stream_body.extend_from_slice(&gen_num.to_be_bytes());
         }
     }
 
@@ -328,6 +336,12 @@ fn format_pdf_sig_date(dt: DateTime<Local>) -> String {
         "D:{}{sign}{tz_hours:02}'{tz_mins:02}'",
         dt.format("%Y%m%d%H%M%S")
     )
+}
+
+#[must_use]
+pub fn format_signing_timestamp_gost(time: SystemTime) -> String {
+    let local_dt = DateTime::<Local>::from(time);
+    local_dt.format("%d.%m.%Y %H:%M:%S").to_string()
 }
 
 fn compute_widget_rect(mat: [f32; 6]) -> [f32; 4] {
@@ -728,7 +742,9 @@ where
     }
     on_progress(60);
 
-    let signing_time_local = req.signing_time_local.unwrap_or_else(Local::now);
+    let signing_time_local = req
+        .signing_time_local
+        .map_or_else(Local::now, DateTime::<Local>::from);
     let signing_time_utc = signing_time_local.with_timezone(&Utc);
     let signing_date_gost = signing_time_local.format("%d.%m.%Y %H:%M:%S").to_string();
 
@@ -749,13 +765,13 @@ where
     for obj_id in emit_ids {
         if let Some(obj) = doc.objects.get(&obj_id) {
             let offset = write_indirect_object(&mut out, obj_id, obj);
-            xref_entries.push((obj_id.0, offset));
+            xref_entries.push((obj_id.0, obj_id.1, offset));
         }
     }
     let (sig_offset, placeholder) =
         write_sig_placeholder_object(&mut out, prepared.sig_id, req, signing_time_local);
-    xref_entries.push((prepared.sig_id.0, sig_offset));
-    xref_entries.sort_by_key(|&(num, _)| num);
+    xref_entries.push((prepared.sig_id.0, prepared.sig_id.1, sig_offset));
+    xref_entries.sort_by_key(|&(num, _, _)| num);
 
     if uses_xref_stream {
         let xref_obj_num = doc.max_id.saturating_add(1);
@@ -1079,5 +1095,39 @@ mod tests {
             String::from_utf8_lossy(&reloaded.get_page_content(page_id))
                 .contains("(XRef stream text) Tj")
         );
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_startxref_and_matches_explicit_signing_time() {
+        let broken = b"%PDF-1.5\nstartxref\n999999\n%%EOF\n";
+        assert!(super::find_startxref(broken).is_err());
+
+        let base_pdf = build_classic_pdf(None);
+        let params = SelfSignedCertParams {
+            common_name: "Тестов Тест Тестович".to_string(),
+            ..SelfSignedCertParams::default()
+        };
+        let (_, identity) = generate_pfx_bundle(&params, "pw").unwrap();
+        let spec = sample_vector_spec(&identity.info.owner_name, &identity.info.serial_hex);
+        let fixed_time = std::time::SystemTime::now();
+        let expected_date = super::format_signing_timestamp_gost(fixed_time);
+        let req = PdfCryptoSignRequest {
+            identity: &identity,
+            placement: PdfStampPlacement {
+                page_index: 0,
+                left_ratio: 0.5,
+                top_ratio: 0.75,
+                width_ratio: 0.35,
+                height_ratio: 0.14,
+            },
+            visual: PdfCryptoVisual::Vector(&spec),
+            flatten_stamp: false,
+            signing_time_local: Some(fixed_time),
+            reason: None,
+            location: None,
+        };
+        let signed =
+            sign_pdf_bytes_with_progress(&base_pdf, &req, &AtomicBool::new(false), |_| {}).unwrap();
+        assert_eq!(signed.signing_date_gost, expected_date);
     }
 }

@@ -87,6 +87,18 @@ impl CertInfo {
             &self.title
         }
     }
+
+    #[must_use]
+    pub fn validity_localized(&self, ru: bool) -> String {
+        if self.not_before.is_empty() || self.not_after.is_empty() {
+            return String::new();
+        }
+        if ru {
+            format!("с {} до {}", self.not_before, self.not_after)
+        } else {
+            format!("{} – {}", self.not_before, self.not_after)
+        }
+    }
 }
 
 fn build_rdn(oid_arcs: &[u32], val_der: &[u8]) -> Vec<u8> {

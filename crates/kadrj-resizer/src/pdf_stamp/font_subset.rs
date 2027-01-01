@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, StringFormat};
 use subsetter::{GlyphRemapper, subset};
@@ -15,10 +16,66 @@ const LIBERATION_SERIF_REGULAR: &[u8] =
     include_bytes!("../../assets/fonts/LiberationSerif-Regular.ttf");
 const LIBERATION_SERIF_BOLD: &[u8] = include_bytes!("../../assets/fonts/LiberationSerif-Bold.ttf");
 
+static REGULAR_FACE: LazyLock<Option<Face<'static>>> =
+    LazyLock::new(|| Face::parse(LIBERATION_SERIF_REGULAR, 0).ok());
+static BOLD_FACE: LazyLock<Option<Face<'static>>> =
+    LazyLock::new(|| Face::parse(LIBERATION_SERIF_BOLD, 0).ok());
+
+fn face_char_width(face: &Face<'_>, ch: char, font_size: f32) -> f32 {
+    let upem = f32::from(face.units_per_em().max(1));
+    let gid = face.glyph_index(ch).unwrap_or(GlyphId(0));
+    let advance = face.glyph_hor_advance(gid).unwrap_or(500);
+    f32::from(advance) * font_size / upem
+}
+
+#[must_use]
+pub fn measure_stamp_char_width(ch: char, font_size: f32, bold: bool) -> f32 {
+    let face = if bold {
+        BOLD_FACE.as_ref()
+    } else {
+        REGULAR_FACE.as_ref()
+    };
+    face.map_or(font_size * 0.5, |parsed| {
+        face_char_width(parsed, ch, font_size)
+    })
+}
+
+#[must_use]
+pub fn measure_stamp_text_width(text: &str, font_size: f32, bold: bool) -> f32 {
+    let face = if bold {
+        BOLD_FACE.as_ref()
+    } else {
+        REGULAR_FACE.as_ref()
+    };
+    face.map_or_else(
+        || (text.chars().count() as f32) * font_size * 0.5,
+        |parsed| {
+            text.chars()
+                .map(|ch| face_char_width(parsed, ch, font_size))
+                .sum()
+        },
+    )
+}
+
+fn subset_tag(font_name: &str, subset_ttf: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in font_name.as_bytes().iter().chain(subset_ttf) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut tag = String::with_capacity(6);
+    let mut rem = hash;
+    for _ in 0..6 {
+        tag.push(char::from(b'A' + (rem % 26) as u8));
+        rem /= 26;
+    }
+    tag
+}
+
 pub(super) struct SubsetFontCollector<'a> {
     font_data: &'a [u8],
     face: Face<'a>,
-    base_name: &'static str,
+    postscript_name: &'static str,
     stem_v: i64,
     remapper: GlyphRemapper,
     new_to_old: Vec<u16>,
@@ -28,20 +85,16 @@ pub(super) struct SubsetFontCollector<'a> {
 
 impl<'a> SubsetFontCollector<'a> {
     pub(super) fn regular() -> Result<Self, PdfEditError> {
-        Self::new(
-            LIBERATION_SERIF_REGULAR,
-            "KADRJR+LiberationSerif-Regular",
-            80,
-        )
+        Self::new(LIBERATION_SERIF_REGULAR, "LiberationSerif-Regular", 80)
     }
 
     pub(super) fn bold() -> Result<Self, PdfEditError> {
-        Self::new(LIBERATION_SERIF_BOLD, "KADRJB+LiberationSerif-Bold", 120)
+        Self::new(LIBERATION_SERIF_BOLD, "LiberationSerif-Bold", 120)
     }
 
     fn new(
         font_data: &'a [u8],
-        base_name: &'static str,
+        postscript_name: &'static str,
         stem_v: i64,
     ) -> Result<Self, PdfEditError> {
         let face = Face::parse(font_data, 0)
@@ -49,7 +102,7 @@ impl<'a> SubsetFontCollector<'a> {
         Ok(Self {
             font_data,
             face,
-            base_name,
+            postscript_name,
             stem_v,
             remapper: GlyphRemapper::new(),
             new_to_old: vec![0],
@@ -59,10 +112,7 @@ impl<'a> SubsetFontCollector<'a> {
     }
 
     pub(super) fn char_width(&self, ch: char, font_size: f32) -> f32 {
-        let upem = f32::from(self.face.units_per_em().max(1));
-        let gid = self.face.glyph_index(ch).unwrap_or(GlyphId(0));
-        let advance = self.face.glyph_hor_advance(gid).unwrap_or(500);
-        f32::from(advance) * font_size / upem
+        face_char_width(&self.face, ch, font_size)
     }
 
     pub(super) fn measure_text(&self, text: &str, font_size: f32) -> f32 {
@@ -133,6 +183,8 @@ impl<'a> SubsetFontCollector<'a> {
         let subset_ttf = subset(self.font_data, 0, &self.remapper).map_err(|err| {
             PdfEditError::InvalidDocument(format!("TrueType font subset failed: {err:?}"))
         })?;
+        let tag = subset_tag(self.postscript_name, &subset_ttf);
+        let subset_name = format!("{tag}+{}", self.postscript_name);
         let compressed_ttf = zlib_compress(&subset_ttf)?;
         let mut font_file_dict = Dictionary::new();
         font_file_dict.set("Length1", Object::Integer(subset_ttf.len() as i64));
@@ -149,7 +201,7 @@ impl<'a> SubsetFontCollector<'a> {
             .map_or(ascent, |val| self.scale_unit(val));
         let mut descriptor = Dictionary::new();
         descriptor.set("Type", Object::Name(b"FontDescriptor".to_vec()));
-        descriptor.set("FontName", Object::Name(self.base_name.as_bytes().to_vec()));
+        descriptor.set("FontName", Object::Name(subset_name.as_bytes().to_vec()));
         descriptor.set("Flags", Object::Integer(32));
         descriptor.set(
             "FontBBox",
@@ -192,7 +244,7 @@ impl<'a> SubsetFontCollector<'a> {
         let mut cid_font = Dictionary::new();
         cid_font.set("Type", Object::Name(b"Font".to_vec()));
         cid_font.set("Subtype", Object::Name(b"CIDFontType2".to_vec()));
-        cid_font.set("BaseFont", Object::Name(self.base_name.as_bytes().to_vec()));
+        cid_font.set("BaseFont", Object::Name(subset_name.as_bytes().to_vec()));
         cid_font.set("CIDSystemInfo", Object::Dictionary(cid_sys));
         cid_font.set("FontDescriptor", Object::Reference(descriptor_id));
         cid_font.set("DW", Object::Integer(500));
@@ -211,7 +263,7 @@ impl<'a> SubsetFontCollector<'a> {
         let mut type0 = Dictionary::new();
         type0.set("Type", Object::Name(b"Font".to_vec()));
         type0.set("Subtype", Object::Name(b"Type0".to_vec()));
-        type0.set("BaseFont", Object::Name(self.base_name.as_bytes().to_vec()));
+        type0.set("BaseFont", Object::Name(subset_name.as_bytes().to_vec()));
         type0.set("Encoding", Object::Name(b"Identity-H".to_vec()));
         type0.set(
             "DescendantFonts",

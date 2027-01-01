@@ -6,32 +6,35 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Column, Row, Space, column, container, row, scrollable, text};
 use iced::{Background, Border, Element, Length, Padding, Size, Task};
-use kadrj_platform::{NotificationCategory, normalize_file_state_key};
+use kadrj_platform::{
+    NotificationCategory, ResolvedLanguage, StampFields, current_signing_timestamp,
+    normalize_file_state_key,
+};
 use kadrj_resizer::fs_ops::to_fs_path;
 use kadrj_resizer::{
-    PdfCryptoSignRequest, PdfCryptoVisual, PdfEditError, PfxIdentity, pdf_page_sizes_pt_from_bytes,
+    PdfCryptoSignRequest, PdfCryptoVisual, PdfEditError, PdfStampImage, PfxIdentity,
+    VectorStampSpec, format_signing_timestamp_gost, pdf_page_sizes_pt_from_bytes,
     sign_pdf_bytes_with_progress, stamp_pdf_bytes_with_progress,
     stamp_pdf_vector_bytes_with_progress,
 };
 use kadrj_ui::{
     ButtonTone, IconName, ModalDialogSpec, SegmentedOption, ToastTone, UiTheme, action_button,
-    hairline_h, icon_button, modal_dialog_custom, segmented_control, text_field,
+    hairline_h, icon, icon_button, modal_dialog_custom, segmented_control, text_field,
 };
 use kadrj_viewer::{
-    BatchSignPageTarget, FolderWatcher, NormalizedStampRect, WatchPauseGuard, read_properties,
-    with_file_save_lock,
+    BatchSignPageTarget, FolderWatcher, NormalizedStampRect, RgbaFrame, StampLabels,
+    WatchPauseGuard, build_vector_stamp_spec, read_properties, with_file_save_lock,
 };
 use rust_i18n::t;
 
 use super::PdfSignMessage;
 use super::flow::{
-    PdfSignEngine, PdfSignVisualPayload, PfxPasswordAction, suggest_signed_copy_name,
-    write_pdf_stamped_bytes,
+    PdfSignEngine, PfxPasswordAction, suggest_signed_copy_name, write_pdf_stamped_bytes,
 };
 use crate::app::{KadrjApp, Message};
 use crate::notifications::ToastNotice;
@@ -62,6 +65,7 @@ pub enum BatchSkipReason {
 pub struct BatchSignResult {
     pub signed_count: usize,
     pub skipped: Vec<(String, BatchSkipReason)>,
+    pub remaining_files: Vec<PathBuf>,
     pub cancelled: bool,
     pub overwrote_active: bool,
     pub closed_active_handle: bool,
@@ -72,6 +76,7 @@ pub enum BatchSignMessage {
     Open,
     Close,
     AddFilesStart,
+    AddActiveFile,
     AddFilesPicked(u64, Vec<PathBuf>),
     RemoveFile(usize),
     ClearFiles,
@@ -142,6 +147,21 @@ impl BatchSignState {
     }
 }
 
+enum BatchVisualSource {
+    Stamp {
+        fields: Box<StampFields>,
+        lang: ResolvedLanguage,
+        facsimile: Option<RgbaFrame>,
+        manual_date: String,
+    },
+    Raster(PdfStampImage),
+}
+
+enum BatchVisualResolved<'a> {
+    Vector(VectorStampSpec),
+    Raster(&'a PdfStampImage),
+}
+
 struct BatchSignBgJob {
     files: Vec<PathBuf>,
     active_path: Option<PathBuf>,
@@ -153,7 +173,7 @@ struct BatchSignBgJob {
     output_dir: Option<PathBuf>,
     copy_suffix: String,
     backup_original_to_trash: bool,
-    visual: PdfSignVisualPayload,
+    visual: BatchVisualSource,
     engine: PdfSignEngine,
     pause_guard: Option<WatchPauseGuard>,
     percent: Arc<AtomicU8>,
@@ -176,7 +196,7 @@ fn resolve_batch_copy_dest(
     let base_name = suggest_signed_copy_name(source_path, suffix);
     let first = target_dir.join(&base_name);
     let first_key = normalize_file_state_key(&first);
-    if used_targets.insert(first_key) {
+    if !to_fs_path(&first).exists() && used_targets.insert(first_key) {
         return first;
     }
     let stem = source_path.file_stem().map_or_else(
@@ -187,10 +207,42 @@ fn resolve_batch_copy_dest(
     loop {
         let candidate = target_dir.join(format!("{stem}{suffix}_{seq}.pdf"));
         let key = normalize_file_state_key(&candidate);
-        if used_targets.insert(key) {
+        if !to_fs_path(&candidate).exists() && used_targets.insert(key) {
             return candidate;
         }
         seq = seq.saturating_add(1);
+    }
+}
+
+fn resolve_batch_visual(
+    source: &BatchVisualSource,
+    crypto_time: Option<SystemTime>,
+) -> BatchVisualResolved<'_> {
+    match source {
+        BatchVisualSource::Stamp {
+            fields,
+            lang,
+            facsimile,
+            manual_date,
+        } => {
+            let mut resolved = fields.as_ref().clone();
+            if resolved.include_signed_date {
+                if let Some(ts) = crypto_time {
+                    resolved.signed_date = format_signing_timestamp_gost(ts);
+                } else if manual_date.trim().is_empty() {
+                    resolved.signed_date = current_signing_timestamp();
+                } else {
+                    resolved.signed_date.clone_from(manual_date);
+                }
+            }
+            let labels = match lang {
+                ResolvedLanguage::Ru => StampLabels::RU,
+                ResolvedLanguage::En => StampLabels::EN,
+            };
+            let spec = build_vector_stamp_spec(&resolved, labels, facsimile.as_ref());
+            BatchVisualResolved::Vector(spec)
+        }
+        BatchVisualSource::Raster(img) => BatchVisualResolved::Raster(img),
     }
 }
 
@@ -222,36 +274,39 @@ fn sign_single_batch_file(
         bg.percent.store(combined.min(99) as u8, Ordering::Relaxed);
     };
 
+    let signing_time = matches!(bg.engine, PdfSignEngine::Crypto { .. }).then(SystemTime::now);
+    let resolved_visual = resolve_batch_visual(&bg.visual, signing_time);
+
     let signed_bytes = match &bg.engine {
         PdfSignEngine::Crypto {
             identity,
             flatten_stamp,
         } => {
-            let visual = match &bg.visual {
-                PdfSignVisualPayload::Vector(spec) => PdfCryptoVisual::Vector(spec),
-                PdfSignVisualPayload::Raster(img) => PdfCryptoVisual::Raster(img),
+            let visual = match &resolved_visual {
+                BatchVisualResolved::Vector(spec) => PdfCryptoVisual::Vector(spec),
+                BatchVisualResolved::Raster(img) => PdfCryptoVisual::Raster(img),
             };
             let req = PdfCryptoSignRequest {
                 identity,
                 placement,
                 visual,
                 flatten_stamp: *flatten_stamp,
-                signing_time_local: None,
+                signing_time_local: signing_time,
                 reason: None,
                 location: None,
             };
             sign_pdf_bytes_with_progress(&raw_bytes, &req, &bg.cancel, update_pct)
                 .map(|out| out.bytes)?
         }
-        PdfSignEngine::VisualOnly => match &bg.visual {
-            PdfSignVisualPayload::Vector(spec) => stamp_pdf_vector_bytes_with_progress(
+        PdfSignEngine::VisualOnly => match &resolved_visual {
+            BatchVisualResolved::Vector(spec) => stamp_pdf_vector_bytes_with_progress(
                 &raw_bytes,
                 &[(placement, spec)],
                 &bg.cancel,
                 update_pct,
             )
             .map(|out| out.bytes)?,
-            PdfSignVisualPayload::Raster(img) => stamp_pdf_bytes_with_progress(
+            BatchVisualResolved::Raster(img) => stamp_pdf_bytes_with_progress(
                 &raw_bytes,
                 &[(placement, img)],
                 &bg.cancel,
@@ -291,12 +346,14 @@ fn execute_batch_sign_bg(bg: BatchSignBgJob) -> BatchSignResult {
     let mut used_targets = HashSet::new();
     let mut signed_count = 0usize;
     let mut skipped = Vec::new();
+    let mut remaining_files = Vec::new();
     let mut cancelled = false;
     let mut overwrote_active = false;
 
     for (idx, source_path) in bg.files.iter().enumerate() {
         if bg.cancel.load(Ordering::Relaxed) {
             cancelled = true;
+            remaining_files.extend(bg.files[idx..].iter().cloned());
             break;
         }
         let file_name = source_path.file_name().map_or_else(
@@ -314,13 +371,16 @@ fn execute_batch_sign_bg(bg: BatchSignBgJob) -> BatchSignResult {
             }
             Err(PdfEditError::Cancelled) => {
                 cancelled = true;
+                remaining_files.extend(bg.files[idx..].iter().cloned());
                 break;
             }
             Err(PdfEditError::Encrypted) => {
                 skipped.push((file_name, BatchSkipReason::Encrypted));
+                remaining_files.push(source_path.clone());
             }
             Err(err) => {
                 skipped.push((file_name, BatchSkipReason::Error(err.to_string())));
+                remaining_files.push(source_path.clone());
             }
         }
     }
@@ -331,20 +391,89 @@ fn execute_batch_sign_bg(bg: BatchSignBgJob) -> BatchSignResult {
     BatchSignResult {
         signed_count,
         skipped,
+        remaining_files,
         cancelled,
         overwrote_active,
         closed_active_handle: bg.closed_active_handle,
     }
 }
 
+fn view_batch_profile_banner<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Element<'a, Message>> {
+    let profile_id = app
+        .pdf_sign
+        .placed
+        .as_ref()
+        .map(|p| p.profile_id.as_str())
+        .or(app.pdf_sign.active_profile_id.as_deref())?;
+    let profile = app.pdf_sign.store.get(profile_id)?;
+    let has_pfx = profile.pfx_path.is_some();
+    let bg = ui.palette.surface_raised.to_iced();
+    let border_col = if has_pfx {
+        ui.palette.accent_border.to_iced()
+    } else {
+        ui.palette.border.to_iced()
+    };
+    let mode_color = if has_pfx {
+        ui.palette.accent_fg.to_iced()
+    } else {
+        ui.palette.text_muted.to_iced()
+    };
+    let mode_key = if has_pfx {
+        "sign.batch_mode_crypto"
+    } else {
+        "sign.batch_mode_visual"
+    };
+    let radius = ui.tokens.radius.sm;
+    Some(
+        container(
+            row![
+                icon(IconName::Check, ui.tokens.scaled(13.0), mode_color),
+                text(format!("{}:", t!("sign.batch_active_profile")))
+                    .size(ui.tokens.text.micro)
+                    .color(ui.palette.text_muted.to_iced()),
+                text(&profile.name)
+                    .size(ui.tokens.text.caption)
+                    .font(ui.tokens.fonts.semibold)
+                    .color(ui.palette.text_primary.to_iced()),
+                Space::new().width(Length::Fill),
+                text(t!(mode_key).into_owned())
+                    .size(ui.tokens.text.micro)
+                    .color(mode_color),
+            ]
+            .spacing(6)
+            .align_y(Vertical::Center),
+        )
+        .width(Length::Fill)
+        .padding(Padding::from([6.0, 10.0]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: radius.into(),
+            },
+            ..container::Style::default()
+        })
+        .into(),
+    )
+}
+
 fn view_batch_files_section<'a>(
-    batch: &'a BatchSignState,
+    app: &'a KadrjApp,
     ui: &UiTheme,
     busy: bool,
 ) -> Element<'a, Message> {
+    let batch = &app.pdf_sign.batch;
     let list_bg = ui.palette.surface_sunken.to_iced();
     let border_col = ui.palette.border.to_iced();
     let radius = ui.tokens.radius.sm;
+    let can_add_active = app.active_path.as_deref().is_some_and(|active| {
+        let key = normalize_file_state_key(active);
+        !batch
+            .files
+            .iter()
+            .any(|item| normalize_file_state_key(item) == key)
+    });
 
     let mut toolbar = row![action_button(
         ui,
@@ -355,6 +484,15 @@ fn view_batch_files_section<'a>(
     ),]
     .spacing(6)
     .align_y(Vertical::Center);
+    if can_add_active {
+        toolbar = toolbar.push(action_button(
+            ui,
+            t!("sign.batch_add_current_btn"),
+            Some(IconName::FilePdf),
+            ButtonTone::Secondary,
+            (!busy).then(|| wrap_batch(BatchSignMessage::AddActiveFile)),
+        ));
+    }
     if !batch.files.is_empty() {
         toolbar = toolbar.push(action_button(
             ui,
@@ -548,12 +686,14 @@ pub(crate) fn view_batch_sign_dialog<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Ele
         .scaled(560.0)
         .min((window_size.height - 32.0).max(260.0));
 
-    let mut body = column![
-        view_batch_files_section(batch, ui, busy),
-        hairline_h(ui),
-        view_batch_options_section(app, ui, busy),
-    ]
-    .spacing(10);
+    let mut body = Column::new().spacing(10);
+    if let Some(banner) = view_batch_profile_banner(app, ui) {
+        body = body.push(banner);
+    }
+    body = body
+        .push(view_batch_files_section(app, ui, busy))
+        .push(hairline_h(ui))
+        .push(view_batch_options_section(app, ui, busy));
     if !has_placed {
         body = body.push(
             text(t!("sign.batch_need_placement").into_owned())
@@ -604,6 +744,21 @@ pub(crate) fn view_batch_sign_dialog<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Ele
 }
 
 impl KadrjApp {
+    fn build_batch_visual_source(&self, profile_id: &str) -> Option<BatchVisualSource> {
+        let profile = self.pdf_sign.store.get(profile_id)?;
+        if let Some(fields) = profile.stamp.clone() {
+            return Some(BatchVisualSource::Stamp {
+                fields: Box::new(fields),
+                lang: self.config.resolved_language(),
+                facsimile: self.pdf_sign.facsimiles.get(profile_id).cloned(),
+                manual_date: self.pdf_sign.signing_date_input.clone(),
+            });
+        }
+        let frame = self.pdf_sign.frames.get(profile_id)?;
+        let img = PdfStampImage::new(frame.width, frame.height, frame.to_pixels_vec()).ok()?;
+        Some(BatchVisualSource::Raster(img))
+    }
+
     pub(super) fn spawn_batch_sign_bg_job(
         &mut self,
         identity: Option<PfxIdentity>,
@@ -614,10 +769,12 @@ impl KadrjApp {
         let Some(placed) = self.pdf_sign.placed.clone() else {
             return Task::none();
         };
-        let Some(profile) = self.pdf_sign.store.get(&placed.profile_id).cloned() else {
-            return Task::none();
-        };
-        let Some(visual) = self.build_sign_visual_payload(&profile, identity.is_some()) else {
+        let Some(visual) = self.build_batch_visual_source(&placed.profile_id) else {
+            self.notify_toast(ToastNotice::new(
+                NotificationCategory::Alerts,
+                ToastTone::Danger,
+                t!("edit.save_failed"),
+            ));
             return Task::none();
         };
         let ref_page_pt = self
@@ -700,10 +857,15 @@ impl KadrjApp {
     fn handle_batch_sign_completed(&mut self, result: &BatchSignResult) -> Task<Message> {
         self.pdf_sign.committing = false;
         self.pdf_sign.save_progress = None;
+        self.pdf_sign
+            .batch
+            .files
+            .clone_from(&result.remaining_files);
 
         let mut post_task = Task::none();
         if result.overwrote_active {
             if let Some(active) = self.active_path.clone() {
+                self.compress.clear_disk_undo_for_path(&active);
                 self.edit.last_self_saved = Some((active.clone(), Instant::now()));
                 self.pdf_rendered_widths.clear();
                 self.pdf_rendered_sizes.clear();
@@ -776,6 +938,62 @@ impl KadrjApp {
         post_task
     }
 
+    fn start_batch_add_files_dialog(&mut self) -> Task<Message> {
+        if self.pdf_sign.is_busy() {
+            return Task::none();
+        }
+        let generation = self.media_generation;
+        self.pdf_sign.dialog_generation = Some(generation);
+        let start_dir = self
+            .active_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]);
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog
+                    .pick_files()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|h| h.path().to_path_buf())
+                    .collect()
+            },
+            move |picked| wrap_batch(BatchSignMessage::AddFilesPicked(generation, picked)),
+        )
+    }
+
+    fn start_batch_pick_output_dir(&mut self) -> Task<Message> {
+        if self.pdf_sign.is_busy() {
+            return Task::none();
+        }
+        let generation = self.media_generation;
+        self.pdf_sign.dialog_generation = Some(generation);
+        let start_dir = self.pdf_sign.batch.output_dir.clone().or_else(|| {
+            self.active_path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        });
+        Task::perform(
+            async move {
+                let mut dialog = rfd::AsyncFileDialog::new();
+                if let Some(dir) = start_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                dialog
+                    .pick_folder()
+                    .await
+                    .map(|handle| handle.path().to_path_buf())
+            },
+            move |picked| wrap_batch(BatchSignMessage::PickOutputDirPicked(generation, picked)),
+        )
+    }
+
     pub(super) fn handle_batch_sign_message(&mut self, msg: BatchSignMessage) -> Task<Message> {
         match msg {
             BatchSignMessage::Open => {
@@ -787,33 +1005,12 @@ impl KadrjApp {
                 self.pdf_sign.batch.open = false;
                 Task::none()
             }
-            BatchSignMessage::AddFilesStart => {
-                if self.pdf_sign.is_busy() {
-                    return Task::none();
+            BatchSignMessage::AddFilesStart => self.start_batch_add_files_dialog(),
+            BatchSignMessage::AddActiveFile => {
+                if let Some(active) = self.active_path.clone() {
+                    self.pdf_sign.batch.push_unique_pdfs(vec![active]);
                 }
-                let generation = self.media_generation;
-                self.pdf_sign.dialog_generation = Some(generation);
-                let start_dir = self
-                    .active_path
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .map(Path::to_path_buf);
-                Task::perform(
-                    async move {
-                        let mut dialog = rfd::AsyncFileDialog::new().add_filter("PDF", &["pdf"]);
-                        if let Some(dir) = start_dir {
-                            dialog = dialog.set_directory(dir);
-                        }
-                        dialog
-                            .pick_files()
-                            .await
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|h| h.path().to_path_buf())
-                            .collect()
-                    },
-                    move |picked| wrap_batch(BatchSignMessage::AddFilesPicked(generation, picked)),
-                )
+                Task::none()
             }
             BatchSignMessage::AddFilesPicked(gen_id, picked) => {
                 if self.pdf_sign.dialog_generation == Some(gen_id) {
@@ -845,34 +1042,7 @@ impl KadrjApp {
                 self.pdf_sign.batch.save_mode = mode;
                 Task::none()
             }
-            BatchSignMessage::PickOutputDirStart => {
-                if self.pdf_sign.is_busy() {
-                    return Task::none();
-                }
-                let generation = self.media_generation;
-                self.pdf_sign.dialog_generation = Some(generation);
-                let start_dir = self.pdf_sign.batch.output_dir.clone().or_else(|| {
-                    self.active_path
-                        .as_deref()
-                        .and_then(Path::parent)
-                        .map(Path::to_path_buf)
-                });
-                Task::perform(
-                    async move {
-                        let mut dialog = rfd::AsyncFileDialog::new();
-                        if let Some(dir) = start_dir {
-                            dialog = dialog.set_directory(dir);
-                        }
-                        dialog
-                            .pick_folder()
-                            .await
-                            .map(|handle| handle.path().to_path_buf())
-                    },
-                    move |picked| {
-                        wrap_batch(BatchSignMessage::PickOutputDirPicked(generation, picked))
-                    },
-                )
-            }
+            BatchSignMessage::PickOutputDirStart => self.start_batch_pick_output_dir(),
             BatchSignMessage::PickOutputDirPicked(gen_id, picked) => {
                 if self.pdf_sign.dialog_generation == Some(gen_id) {
                     self.pdf_sign.dialog_generation = None;
@@ -917,6 +1087,21 @@ mod tests {
         );
         assert_eq!(first, out_dir.join("order_signed.pdf"));
         assert_eq!(second, out_dir.join("order_signed_2.pdf"));
+
+        let real_dir =
+            std::env::temp_dir().join(format!("kadrj_batch_dest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&real_dir);
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::write(real_dir.join("doc_signed.pdf"), b"existing").unwrap();
+        let mut disk_used = HashSet::new();
+        let avoided = resolve_batch_copy_dest(
+            Path::new("/in/doc.pdf"),
+            Some(&real_dir),
+            "_signed",
+            &mut disk_used,
+        );
+        assert_eq!(avoided, real_dir.join("doc_signed_2.pdf"));
+        let _ = std::fs::remove_dir_all(&real_dir);
     }
 
     #[test]

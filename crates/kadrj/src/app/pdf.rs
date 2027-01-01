@@ -11,11 +11,12 @@ use kadrj_pdf::{
     DEFAULT_THUMB_WIDTH, MAX_REGION_DIM, MIN_RENDER_DIM, PdfCacheEvent, PdfDocumentInfo, PdfError,
     PdfPageMetric, PdfRegionKey, PdfRenderKey, PdfRgbaPage, build_layout,
 };
-use kadrj_platform::{PdfReadingMode, PdfViewMode, normalize_file_state_key};
+use kadrj_platform::{NotificationCategory, PdfReadingMode, PdfViewMode, normalize_file_state_key};
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{ImageFitter, ReservedSpace, TargetPage, ViewportSize};
 use rust_i18n::t;
 
+use crate::notifications::ToastNotice;
 use crate::viewer_canvas::{PDF_VIEWPORT_PADDING, pdf_layout_origin};
 
 use super::{FilmstripTab, KadrjApp, Message, PDF_RESERVED, PdfPasswordPrompt};
@@ -154,6 +155,7 @@ impl KadrjApp {
         if self.pdf_auth.prompt.take().is_some() {
             self.is_loading = false;
             self.pdf_auth.password_needed = true;
+            self.pdf_sign.pending_open_on_load = false;
             self.load_error = Some(t!("pdf.password_required").into_owned());
             self.sync_win32_chrome();
         }
@@ -934,7 +936,19 @@ impl KadrjApp {
         }
         if self.pdf_sign.pending_open_on_load {
             self.pdf_sign.pending_open_on_load = false;
-            tasks.push(self.open_pdf_sign_panel());
+            let is_encrypted = self
+                .active_path
+                .as_deref()
+                .is_some_and(|path| self.session_pdf_password(path).is_some());
+            if is_encrypted {
+                self.notify_toast(ToastNotice::new(
+                    NotificationCategory::Editing,
+                    ToastTone::Info,
+                    t!("sign.blocked_pdf_encrypted"),
+                ));
+            } else {
+                tasks.push(self.open_pdf_sign_panel());
+            }
         }
     }
 

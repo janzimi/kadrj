@@ -12,7 +12,8 @@ use image::{ImageFormat, RgbaImage};
 use kadrj_platform::{StampFields, StampTemplate};
 use kadrj_resizer::fs_ops::to_fs_path;
 use kadrj_resizer::{
-    PdfStampImage, VectorStampEntry, VectorStampSpec, VectorStampStyle, parse_hex_color_rgb,
+    PdfStampImage, VectorStampEntry, VectorStampSpec, VectorStampStyle, measure_stamp_char_width,
+    measure_stamp_text_width, parse_hex_color_rgb,
 };
 
 use crate::decode::svg::render_svg_xml_rgba;
@@ -30,7 +31,7 @@ pub const SIGNATURE_COLOR_PRESETS: &[(&str, &str)] = &[
 const DEFAULT_STAMP_COLOR: &str = "#0078D4";
 const MAX_IMPORT_SIGNATURE_SIDE: u32 = 1200;
 const STAMP_FONT_FAMILY: &str =
-    "'Times New Roman', 'Liberation Serif', 'DejaVu Serif', 'Noto Serif', serif";
+    "'Liberation Serif', 'Times New Roman', 'DejaVu Serif', 'Noto Serif', serif";
 
 static SIG_ID_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -243,29 +244,13 @@ fn collect_compact_entries(
     entries
 }
 
-fn char_em_width(ch: char) -> f32 {
-    match ch {
-        ' ' | '.' | ',' | ':' | ';' | '!' | '|' | '\'' | '·' | '-' | '/' => 0.34,
-        'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '1' => 0.40,
-        'Ж' | 'Ш' | 'Щ' | 'Ю' | 'Ы' | 'Ф' | 'М' | 'W' | 'M' | '№' => 0.88,
-        c if c.is_uppercase() => 0.76,
-        _ => 0.56,
-    }
-}
-
-fn estimate_text_width(text: &str, font_size: f32, bold: bool) -> f32 {
-    let scale = if bold { 1.06 } else { 1.0 };
-    let em_units: f32 = text.chars().map(char_em_width).sum();
-    em_units * font_size * scale
-}
-
 fn split_long_word_px(word: &str, max_width_px: f32, font_size: f32) -> Vec<String> {
     let limit = max_width_px.max(font_size * 4.0);
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut current_w = 0.0_f32;
     for ch in word.chars() {
-        let ch_w = char_em_width(ch) * font_size;
+        let ch_w = measure_stamp_char_width(ch, font_size, false);
         if !current.is_empty() && current_w + ch_w > limit {
             parts.push(std::mem::take(&mut current));
             current_w = 0.0;
@@ -287,17 +272,17 @@ fn wrap_single_detail_entry(
     rows: &mut Vec<StampDetailRow>,
 ) {
     let limit = max_width_px.max(font_size * 8.0);
-    let space_w = char_em_width(' ') * font_size;
+    let space_w = measure_stamp_char_width(' ', font_size, false);
     let mut active_prefix = prefix.map(str::to_string);
     let mut current = String::new();
     let mut current_w = 0.0_f32;
 
     for word in value.split_whitespace() {
-        let prefix_w = active_prefix
-            .as_deref()
-            .map_or(0.0, |p| estimate_text_width(p, font_size, true) + space_w);
+        let prefix_w = active_prefix.as_deref().map_or(0.0, |p| {
+            measure_stamp_text_width(p, font_size, true) + space_w
+        });
         let avail_w = (limit - prefix_w).max(font_size * 6.0);
-        let word_w = estimate_text_width(word, font_size, false);
+        let word_w = measure_stamp_text_width(word, font_size, false);
 
         if word_w > avail_w {
             if !current.is_empty() {
@@ -316,9 +301,9 @@ fn wrap_single_detail_entry(
                 current_w = word_w;
                 continue;
             }
-            let next_prefix_w = active_prefix
-                .as_deref()
-                .map_or(0.0, |p| estimate_text_width(p, font_size, true) + space_w);
+            let next_prefix_w = active_prefix.as_deref().map_or(0.0, |p| {
+                measure_stamp_text_width(p, font_size, true) + space_w
+            });
             let chunk_limit = (limit - next_prefix_w).max(font_size * 6.0);
             let parts = split_long_word_px(word, chunk_limit, font_size);
             let last_idx = parts.len().saturating_sub(1);
@@ -329,7 +314,7 @@ fn wrap_single_detail_entry(
                         text: part,
                     });
                 } else {
-                    current_w = estimate_text_width(&part, font_size, false);
+                    current_w = measure_stamp_text_width(&part, font_size, false);
                     current = part;
                 }
             }
@@ -374,13 +359,14 @@ fn wrap_detail_entries_px(
 
 fn estimate_detail_row_width(row: &StampDetailRow, font_size: f32) -> f32 {
     let prefix_w = row.prefix.as_deref().map_or(0.0, |p| {
-        estimate_text_width(p, font_size, true) + font_size * 0.34
+        measure_stamp_text_width(p, font_size, true)
+            + measure_stamp_char_width(' ', font_size, false)
     });
-    prefix_w + estimate_text_width(&row.text, font_size, false)
+    prefix_w + measure_stamp_text_width(&row.text, font_size, false)
 }
 
 fn fit_bold_font_size(text: &str, max_width_px: f32, max_size: f32, min_size: f32) -> f32 {
-    let est = estimate_text_width(text, max_size, true);
+    let est = measure_stamp_text_width(text, max_size, true);
     if est > max_width_px && est > 1.0 {
         (max_size * (max_width_px / est)).clamp(min_size, max_size)
     } else {
@@ -635,7 +621,7 @@ fn compute_stamp_layout(
 
     let mut widest_px = 0.0_f32;
     for line in active_headers {
-        widest_px = widest_px.max(estimate_text_width(line, header_max_size, true));
+        widest_px = widest_px.max(measure_stamp_text_width(line, header_max_size, true));
     }
     for row in rows {
         widest_px = widest_px.max(estimate_detail_row_width(row, detail_max_size));

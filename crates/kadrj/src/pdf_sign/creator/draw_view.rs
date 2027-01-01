@@ -284,8 +284,13 @@ pub(super) fn view_draw_tab<'a>(
     .spacing(6)
     .align_y(Vertical::Center);
 
+    let hint_key = if creator.strokes.is_empty() && creator.existing_drawn_frame.is_some() {
+        "sign.draw_replace_hint"
+    } else {
+        "sign.draw_hint"
+    };
     column![
-        text(t!("sign.draw_hint").into_owned())
+        text(t!(hint_key).into_owned())
             .size(ui.tokens.text.micro)
             .color(ui.palette.text_muted.to_iced()),
         pad,

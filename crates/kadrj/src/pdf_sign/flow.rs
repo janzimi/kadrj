@@ -6,27 +6,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use iced::Task;
 use iced::widget::image::Handle as ImageHandle;
 use iced::widget::operation;
 use kadrj_platform::{
-    NotificationCategory, ResolvedLanguage, SignatureKind, SignatureProfile, SignatureStore,
+    NotificationCategory, ResolvedLanguage, SignatureProfile, SignatureStore,
     current_signing_timestamp,
 };
 use kadrj_resizer::fs_ops::{commit_temp_file, next_temp_path, save_bytes_atomic, to_fs_path};
 use kadrj_resizer::{
     CryptoError, PdfCryptoSignRequest, PdfCryptoVisual, PdfEditError, PdfStampImage,
-    PdfStampPlacement, PfxIdentity, VectorStampSpec, load_pfx_identity,
-    sign_pdf_file_with_progress, stamp_pdf_file_with_progress, stamp_pdf_vector_file_with_progress,
+    PdfStampPlacement, PfxIdentity, VectorStampSpec, format_signing_timestamp_gost,
+    load_pfx_identity, sign_pdf_file_with_progress, stamp_pdf_file_with_progress,
+    stamp_pdf_vector_file_with_progress,
 };
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
     FolderWatcher, NormalizedStampRect, RgbaFrame, SignDragHandle, StampAspect, StampLabels,
-    WatchPauseGuard, build_vector_stamp_spec, generate_signature_id, load_signature_png,
-    prepare_image_signature_rgba, read_properties, render_stamp_rgba, save_signature_png,
-    with_file_save_lock,
+    WatchPauseGuard, build_vector_stamp_spec, load_signature_png, read_properties,
+    render_stamp_rgba, with_file_save_lock,
 };
 use rust_i18n::t;
 
@@ -160,8 +160,10 @@ impl Default for PdfSignState {
 }
 
 impl PdfSignState {
-    pub(crate) const fn is_busy(&self) -> bool {
-        self.committing || self.dialog_generation.is_some()
+    pub(crate) fn is_busy(&self) -> bool {
+        self.committing
+            || self.dialog_generation.is_some()
+            || self.creator.as_ref().is_some_and(|c| c.generating_pfx)
     }
 
     pub(crate) fn close_panel(&mut self) {
@@ -173,6 +175,7 @@ impl PdfSignState {
         self.creator = None;
         self.pfx_prompt = None;
         self.batch.open = false;
+        self.batch.files.clear();
         self.pending_delete_id = None;
         self.dialog_generation = None;
     }
@@ -205,6 +208,7 @@ struct PdfSignBgJob {
     placement: PdfStampPlacement,
     visual: PdfSignVisualPayload,
     engine: PdfSignEngine,
+    signing_time_local: Option<SystemTime>,
     backup_original_to_trash: bool,
     pause_guard: Option<WatchPauseGuard>,
     percent: Arc<AtomicU8>,
@@ -217,26 +221,6 @@ pub(super) fn suggest_signed_copy_name(source: &Path, suffix: &str) -> String {
         |s| s.to_string_lossy().into_owned(),
     );
     format!("{stem}{suffix}.pdf")
-}
-
-fn suggest_profile_bundle_name(profile_name: &str) -> String {
-    let cleaned: String = profile_name
-        .trim()
-        .chars()
-        .map(|ch| {
-            if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect();
-    let stem = cleaned.trim_matches([' ', '.']);
-    if stem.is_empty() {
-        "signature.kadrj-sig.json".to_string()
-    } else {
-        format!("{stem}.kadrj-sig.json")
-    }
 }
 
 pub(super) fn write_pdf_stamped_bytes(
@@ -295,7 +279,7 @@ fn execute_pdf_sign_save_bg(bg: PdfSignBgJob) -> PdfSignSaveResult {
                     placement: bg.placement,
                     visual,
                     flatten_stamp: *flatten_stamp,
-                    signing_time_local: None,
+                    signing_time_local: bg.signing_time_local,
                     reason: None,
                     location: None,
                 };
@@ -589,7 +573,8 @@ impl KadrjApp {
             self.pdf_sign.batch.open = false;
             return;
         }
-        if self.pdf_sign.creator.take().is_some() {
+        if self.pdf_sign.creator.is_some() {
+            self.handle_pdf_sign_creator_escape();
             return;
         }
         if self.pdf_sign.pending_delete_id.take().is_some() {
@@ -685,221 +670,6 @@ impl KadrjApp {
         }
     }
 
-    fn start_import_signature_image(&mut self) -> Task<Message> {
-        if self.pdf_sign.is_busy() {
-            return Task::none();
-        }
-        let generation = self.media_generation;
-        self.pdf_sign.dialog_generation = Some(generation);
-        Task::perform(
-            async move {
-                rfd::AsyncFileDialog::new()
-                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file()
-                    .await
-                    .map(|handle| handle.path().to_path_buf())
-            },
-            move |picked| Message::PdfSign(PdfSignMessage::ImportImagePicked(generation, picked)),
-        )
-    }
-
-    fn handle_import_signature_picked(&mut self, generation: u64, picked: Option<PathBuf>) {
-        if self.pdf_sign.dialog_generation == Some(generation) {
-            self.pdf_sign.dialog_generation = None;
-        }
-        let Some(src_path) = picked else {
-            return;
-        };
-        let frame =
-            match prepare_image_signature_rgba(&src_path, self.pdf_sign.import_remove_white_bg) {
-                Ok(rgba) => rgba,
-                Err(err) => {
-                    self.show_toast(
-                        ToastTone::Warning,
-                        t!("sign.import_failed"),
-                        Some(err.to_string()),
-                    );
-                    return;
-                }
-            };
-        let id = generate_signature_id();
-        let image_file = format!("{id}.png");
-        let name = src_path
-            .file_stem()
-            .map_or_else(|| id.clone(), |s| s.to_string_lossy().into_owned());
-        let profile = SignatureProfile {
-            id: id.clone(),
-            name,
-            kind: SignatureKind::Image,
-            image_file,
-            facsimile_file: None,
-            default_width_ratio: self.config.signatures.default_width_ratio,
-            stamp: None,
-            pfx_path: None,
-        };
-        let dest_png = self.pdf_sign.store.profile_image_path(&profile);
-        if let Err(err) = save_signature_png(&dest_png, &frame)
-            .map_err(|e| e.to_string())
-            .and_then(|()| {
-                self.pdf_sign
-                    .store
-                    .upsert(profile)
-                    .map_err(|e| e.to_string())
-            })
-        {
-            self.show_toast(ToastTone::Danger, t!("edit.save_failed"), Some(err));
-            return;
-        }
-        self.pdf_sign.cache_profile_frame(&id, frame);
-        self.pdf_sign.active_profile_id = Some(id.clone());
-        self.config.signatures.last_profile_id = Some(id.clone());
-        self.persist();
-        self.place_signature_for_profile(&id, self.current_page);
-    }
-
-    fn start_export_signature_profile(&mut self, profile_id: String) -> Task<Message> {
-        if self.pdf_sign.is_busy() {
-            return Task::none();
-        }
-        let Some(profile) = self.pdf_sign.store.get(&profile_id) else {
-            return Task::none();
-        };
-        let generation = self.media_generation;
-        self.pdf_sign.dialog_generation = Some(generation);
-        let suggested = suggest_profile_bundle_name(&profile.name);
-        Task::perform(
-            async move {
-                rfd::AsyncFileDialog::new()
-                    .add_filter("KadrJ Signature", &["json"])
-                    .set_file_name(suggested)
-                    .save_file()
-                    .await
-                    .map(|handle| handle.path().to_path_buf())
-            },
-            move |picked| {
-                Message::PdfSign(PdfSignMessage::ExportProfilePicked(
-                    generation, profile_id, picked,
-                ))
-            },
-        )
-    }
-
-    fn handle_export_signature_profile_picked(
-        &mut self,
-        generation: u64,
-        profile_id: &str,
-        picked: Option<PathBuf>,
-    ) {
-        if self.pdf_sign.dialog_generation == Some(generation) {
-            self.pdf_sign.dialog_generation = None;
-        }
-        let Some(dest_path) = picked else {
-            return;
-        };
-        match self
-            .pdf_sign
-            .store
-            .export_profile_bundle(profile_id, &dest_path)
-        {
-            Ok(()) => {
-                let file_name = dest_path
-                    .file_name()
-                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                self.notify_toast(
-                    ToastNotice::new(
-                        NotificationCategory::Editing,
-                        ToastTone::Success,
-                        t!("sign.profile_exported_toast"),
-                    )
-                    .with_body(file_name),
-                );
-            }
-            Err(err) => {
-                self.notify_toast(
-                    ToastNotice::new(
-                        NotificationCategory::Alerts,
-                        ToastTone::Danger,
-                        t!("edit.save_failed"),
-                    )
-                    .with_body(err.to_string()),
-                );
-            }
-        }
-    }
-
-    fn start_import_signature_profile(&mut self) -> Task<Message> {
-        if self.pdf_sign.is_busy() {
-            return Task::none();
-        }
-        let generation = self.media_generation;
-        self.pdf_sign.dialog_generation = Some(generation);
-        Task::perform(
-            async move {
-                rfd::AsyncFileDialog::new()
-                    .add_filter("KadrJ Signature", &["json"])
-                    .pick_file()
-                    .await
-                    .map(|handle| handle.path().to_path_buf())
-            },
-            move |picked| Message::PdfSign(PdfSignMessage::ImportProfilePicked(generation, picked)),
-        )
-    }
-
-    fn handle_import_signature_profile_picked(&mut self, generation: u64, picked: Option<PathBuf>) {
-        if self.pdf_sign.dialog_generation == Some(generation) {
-            self.pdf_sign.dialog_generation = None;
-        }
-        let Some(src_path) = picked else {
-            return;
-        };
-        let new_id = generate_signature_id();
-        let profile = match self.pdf_sign.store.import_profile_bundle(&src_path, new_id) {
-            Ok(imported) => imported,
-            Err(err) => {
-                self.notify_toast(
-                    ToastNotice::new(
-                        NotificationCategory::Editing,
-                        ToastTone::Warning,
-                        t!("sign.import_profile_failed"),
-                    )
-                    .with_body(err.to_string()),
-                );
-                return;
-            }
-        };
-        let img_path = self.pdf_sign.store.profile_image_path(&profile);
-        let Ok(frame) = load_signature_png(&img_path) else {
-            let _ = self.pdf_sign.store.remove(&profile.id);
-            self.notify_toast(ToastNotice::new(
-                NotificationCategory::Editing,
-                ToastTone::Warning,
-                t!("sign.import_profile_failed"),
-            ));
-            return;
-        };
-        if let Some(fac_path) = self.pdf_sign.store.profile_facsimile_path(&profile)
-            && let Ok(fac_frame) = load_signature_png(&fac_path)
-        {
-            self.pdf_sign
-                .facsimiles
-                .insert(profile.id.clone(), fac_frame);
-        }
-        let id = profile.id.clone();
-        self.pdf_sign.cache_profile_frame(&id, frame);
-        self.pdf_sign.active_profile_id = Some(id.clone());
-        self.config.signatures.last_profile_id = Some(id.clone());
-        self.persist();
-        self.place_signature_for_profile(&id, self.current_page);
-        self.notify_toast(
-            ToastNotice::new(
-                NotificationCategory::Editing,
-                ToastTone::Success,
-                t!("sign.profile_imported_toast"),
-            )
-            .with_body(profile.name),
-        );
-    }
-
     fn start_save_copy_dialog(&mut self) -> Task<Message> {
         if self.pdf_sign.is_busy() || self.pdf_sign.placed.is_none() {
             return Task::none();
@@ -933,6 +703,10 @@ impl KadrjApp {
     }
 
     pub(crate) fn commit_pdf_sign_default(&mut self) -> Task<Message> {
+        if !self.pdf_sign.batch.files.is_empty() {
+            self.pdf_sign.batch.open = true;
+            return Task::none();
+        }
         if self.config.signatures.auto_save_on_place {
             self.spawn_pdf_sign_save(None)
         } else {
@@ -1075,12 +849,12 @@ impl KadrjApp {
     pub(super) fn build_sign_visual_payload(
         &mut self,
         profile: &SignatureProfile,
-        is_crypto: bool,
+        crypto_time: Option<SystemTime>,
     ) -> Option<PdfSignVisualPayload> {
         if let Some(mut fields) = profile.stamp.clone() {
             if fields.include_signed_date {
-                if is_crypto {
-                    let now_stamp = current_signing_timestamp();
+                if let Some(ts) = crypto_time {
+                    let now_stamp = format_signing_timestamp_gost(ts);
                     self.pdf_sign.signing_date_input.clone_from(&now_stamp);
                     fields.signed_date = now_stamp;
                 } else if self.pdf_sign.signing_date_input.trim().is_empty() {
@@ -1147,7 +921,13 @@ impl KadrjApp {
         let Some(profile) = self.pdf_sign.store.get(&placed.profile_id).cloned() else {
             return Task::none();
         };
-        let Some(visual) = self.build_sign_visual_payload(&profile, identity.is_some()) else {
+        let signing_time = identity.is_some().then(SystemTime::now);
+        let Some(visual) = self.build_sign_visual_payload(&profile, signing_time) else {
+            self.notify_toast(ToastNotice::new(
+                NotificationCategory::Alerts,
+                ToastTone::Danger,
+                t!("edit.save_failed"),
+            ));
             return Task::none();
         };
         let in_place = copy_target.is_none();
@@ -1178,6 +958,7 @@ impl KadrjApp {
             placement: placed.rect.to_pdf_placement(placed.page_index),
             visual,
             engine,
+            signing_time_local: signing_time,
             backup_original_to_trash: self.config.viewer.backup_original_to_trash,
             pause_guard,
             percent,

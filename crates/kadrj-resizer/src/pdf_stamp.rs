@@ -16,6 +16,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 use crate::fs_ops::to_fs_path;
 use crate::pdf_edit::{PdfEditError, inherited_page_rotation, map_lopdf_open_error, resolve_obj};
 
+pub use self::font_subset::{measure_stamp_char_width, measure_stamp_text_width};
 pub use self::vector::{
     BuiltVectorStamp, VectorStampEntry, VectorStampSpec, VectorStampStyle,
     build_vector_stamp_form_xobject, parse_hex_color_rgb,

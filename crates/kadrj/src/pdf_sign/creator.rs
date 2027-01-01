@@ -1,47 +1,47 @@
 //! Interactive signature profile creator modal (`Stamp` with 4 templates and live preview +
 //! freehand `Draw` canvas) saving `PNG` assets into `SignatureStore`.
 
+mod actions;
 mod cert_view;
 mod draw_view;
 mod stamp_view;
 
 use std::path::PathBuf;
 
-use iced::alignment::Vertical;
-use iced::widget::image::Handle as ImageHandle;
-use iced::widget::{row, text};
-use iced::{Element, Size, Task};
+use iced::alignment::{Horizontal, Vertical};
+use iced::widget::image::{Handle as ImageHandle, Image as ImageWidget};
+use iced::widget::{column, container, row, text};
+use iced::{Background, Border, Color, ContentFit, Element, Length, Size};
 use kadrj_platform::{
     DEFAULT_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT, MIN_STAMP_FONT_SCALE_PCT,
     ResolvedLanguage, SignatureKind, SignatureProfile, StampFields, StampTemplate,
     current_signing_timestamp,
 };
-use kadrj_resizer::{
-    CertInfo, CryptoError, SelfSignedCertParams, generate_pfx_bundle, load_pfx_identity,
-    parse_cms_signature_bytes,
-};
+use kadrj_resizer::CertInfo;
 use kadrj_ui::{
     ButtonTone, IconName, ModalDialogSpec, SegmentedOption, UiTheme, action_button,
     modal_dialog_custom, segmented_control,
 };
 use kadrj_viewer::{
     DEFAULT_STROKE_MIN_DIST, RgbaFrame, SIGNATURE_COLOR_PRESETS, StampLabels, StrokeBuffer,
-    generate_signature_id, load_signature_png, normalize_signature_color,
-    prepare_image_signature_rgba, render_drawn_strokes_rgba, render_stamp_rgba, save_signature_png,
+    normalize_signature_color, render_drawn_strokes_rgba, render_stamp_rgba,
 };
 use rust_i18n::t;
 
+use self::actions::apply_cert_message;
+use self::cert_view::view_cert_section;
 use self::draw_view::view_draw_tab;
 use self::stamp_view::{labeled_field, view_stamp_tab};
 use super::PdfSignMessage;
-use crate::app::{KadrjApp, Message};
+use crate::app::Message;
 
-const DRAW_CANVAS_ASPECT: f32 = 2.4;
+pub(super) const DRAW_CANVAS_ASPECT: f32 = 2.4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreatorTab {
     Stamp,
     Draw,
+    Image,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,6 +156,13 @@ impl StampFieldToggle {
 }
 
 #[derive(Debug, Clone)]
+pub struct GeneratedPfxResult {
+    pub pfx_bytes: Vec<u8>,
+    pub info: CertInfo,
+    pub password: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum PdfSignCreatorMessage {
     Close,
     SetTab(CreatorTab),
@@ -179,6 +186,8 @@ pub enum PdfSignCreatorMessage {
     PickFacsimileStart,
     PickFacsimilePicked(u64, Option<PathBuf>),
     ClearFacsimile,
+    PickProfileImageStart,
+    PickProfileImagePicked(u64, Option<PathBuf>),
     SetDrawWidth(u8),
     DrawStart(f32, f32),
     DrawMove(f32, f32),
@@ -192,6 +201,7 @@ pub enum PdfSignCreatorMessage {
     CertPasswordChanged(String),
     CertPasswordConfirmChanged(String),
     GeneratePfxConfirm,
+    PfxGenerated(Result<Box<GeneratedPfxResult>, String>),
     PickPfxStart,
     PickPfxPicked(u64, Option<PathBuf>),
     UnlockPickedPfx,
@@ -233,6 +243,9 @@ pub(crate) struct PdfSignCreatorState {
     pub(crate) strokes: StrokeBuffer,
     pub(crate) draw_width: u8,
     pub(crate) imported_facsimile: Option<RgbaFrame>,
+    pub(crate) imported_image: Option<RgbaFrame>,
+    pub(crate) image_preview_handle: Option<ImageHandle>,
+    pub(crate) existing_drawn_frame: Option<RgbaFrame>,
     pub(crate) cert_mode: CertPanelMode,
     pub(crate) attached_pfx_bytes: Option<Vec<u8>>,
     pub(crate) attached_pfx_password: Option<String>,
@@ -244,11 +257,12 @@ pub(crate) struct PdfSignCreatorState {
     pub(crate) cert_org_unit: String,
     pub(crate) cert_validity_years: u32,
     pub(crate) cert_error: Option<String>,
+    pub(crate) generating_pfx: bool,
     pub(crate) preview_handle: Option<ImageHandle>,
     pub(crate) error: Option<String>,
 }
 
-fn active_stamp_labels(lang: ResolvedLanguage) -> StampLabels<'static> {
+pub(super) fn active_stamp_labels(lang: ResolvedLanguage) -> StampLabels<'static> {
     match lang {
         ResolvedLanguage::Ru => StampLabels::RU,
         ResolvedLanguage::En => StampLabels::EN,
@@ -264,7 +278,7 @@ fn parse_exact_hex_color(raw: &str) -> Option<String> {
     }
 }
 
-fn format_cert_summary(info: &CertInfo) -> String {
+pub(super) fn format_cert_summary(info: &CertInfo) -> String {
     if info.owner_name.trim().is_empty() {
         format!("PFX · {}", info.serial_hex)
     } else {
@@ -309,6 +323,9 @@ impl PdfSignCreatorState {
             strokes: StrokeBuffer::new(),
             draw_width: 7,
             imported_facsimile: None,
+            imported_image: None,
+            image_preview_handle: None,
+            existing_drawn_frame: None,
             cert_mode: CertPanelMode::None,
             attached_pfx_bytes: None,
             attached_pfx_password: None,
@@ -320,6 +337,7 @@ impl PdfSignCreatorState {
             cert_org_unit: String::new(),
             cert_validity_years: 3,
             cert_error: None,
+            generating_pfx: false,
             preview_handle: None,
             error: None,
         };
@@ -330,105 +348,134 @@ impl PdfSignCreatorState {
     #[must_use]
     pub(crate) fn from_existing_profile(
         profile: &SignatureProfile,
+        existing_frame: Option<RgbaFrame>,
         facsimile: Option<RgbaFrame>,
         lang: ResolvedLanguage,
-    ) -> Option<Self> {
-        let fields = profile.stamp.as_ref()?;
-        let mut header_lines = fields.header.lines();
-        let title_top = header_lines.next().unwrap_or_default().trim().to_string();
-        let title_sub = header_lines.next().unwrap_or_default().trim().to_string();
-        let active_preset = StampPreset::ALL.iter().copied().find(|preset| {
-            let (top, sub) = preset.header_lines(lang);
-            top == title_top && sub == title_sub
-        });
-        let include_signed_date =
-            fields.include_signed_date || !fields.signed_date.trim().is_empty();
-        let preview_signed_date = if fields.signed_date.trim().is_empty() {
-            current_signing_timestamp()
-        } else {
-            fields.signed_date.clone()
-        };
-        let normalized_color = normalize_signature_color(&fields.color_hex);
-        let font_scale_pct = if fields.font_scale_pct == 0 {
-            DEFAULT_STAMP_FONT_SCALE_PCT
-        } else {
-            fields
-                .font_scale_pct
-                .clamp(MIN_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT)
-        };
+    ) -> Self {
+        let mut state = Self::new_for_language(lang);
+        state.editing_id = Some(profile.id.clone());
+        state.profile_name.clone_from(&profile.name);
+        state.imported_facsimile = facsimile;
         let keep_existing_pfx = profile.pfx_path.is_some();
-        let cert_summary = keep_existing_pfx.then(|| {
-            if fields.owner.trim().is_empty() {
+        state.keep_existing_pfx = keep_existing_pfx;
+        if let Some(fields) = profile.stamp.as_ref() {
+            let mut header_lines = fields.header.lines();
+            state.title_top = header_lines.next().unwrap_or_default().trim().to_string();
+            state.title_sub = header_lines.next().unwrap_or_default().trim().to_string();
+            state.active_preset = StampPreset::ALL.iter().copied().find(|preset| {
+                let (top, sub) = preset.header_lines(lang);
+                top == state.title_top && sub == state.title_sub
+            });
+            state.owner.clone_from(&fields.owner);
+            state.position.clone_from(&fields.position);
+            state.organization.clone_from(&fields.organization);
+            state.certificate.clone_from(&fields.certificate);
+            state.validity.clone_from(&fields.validity);
+            state.issuer.clone_from(&fields.issuer);
+            state.include_signed_date =
+                fields.include_signed_date || !fields.signed_date.trim().is_empty();
+            if !fields.signed_date.trim().is_empty() {
+                state.preview_signed_date.clone_from(&fields.signed_date);
+            }
+            state.note.clone_from(&fields.note);
+            state.show_owner = fields.show_owner;
+            state.show_position = fields.show_position;
+            state.show_organization = fields.show_organization;
+            state.show_certificate = fields.show_certificate;
+            state.show_issuer = fields.show_issuer;
+            state.show_validity = fields.show_validity;
+            state.show_note = fields.show_note;
+            let normalized_color = normalize_signature_color(&fields.color_hex);
+            state.color_hex_input.clone_from(&normalized_color);
+            state.color_hex = normalized_color;
+            state.font_scale_pct = if fields.font_scale_pct == 0 {
+                DEFAULT_STAMP_FONT_SCALE_PCT
+            } else {
+                fields
+                    .font_scale_pct
+                    .clamp(MIN_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT)
+            };
+            state.template = fields.template;
+            state.show_extra_fields = state.extra_fields_filled_count() > 0;
+            state.refresh_stamp_preview(lang);
+        }
+        state.cert_summary = keep_existing_pfx.then(|| {
+            let label = if state.owner.trim().is_empty() {
+                profile.name.trim()
+            } else {
+                state.owner.trim()
+            };
+            if label.is_empty() {
                 "PFX".to_string()
             } else {
-                format!("PFX · {}", fields.owner.trim())
+                format!("PFX · {label}")
             }
         });
-        let mut state = Self {
-            editing_id: Some(profile.id.clone()),
-            tab: CreatorTab::Stamp,
-            active_preset,
-            profile_name: profile.name.clone(),
-            title_top,
-            title_sub,
-            owner: fields.owner.clone(),
-            position: fields.position.clone(),
-            organization: fields.organization.clone(),
-            certificate: fields.certificate.clone(),
-            validity: fields.validity.clone(),
-            issuer: fields.issuer.clone(),
-            include_signed_date,
-            preview_signed_date,
-            note: fields.note.clone(),
-            show_owner: fields.show_owner,
-            show_position: fields.show_position,
-            show_organization: fields.show_organization,
-            show_certificate: fields.show_certificate,
-            show_issuer: fields.show_issuer,
-            show_validity: fields.show_validity,
-            show_note: fields.show_note,
-            show_extra_fields: false,
-            color_hex_input: normalized_color.clone(),
-            color_hex: normalized_color,
-            font_scale_pct,
-            template: fields.template,
-            strokes: StrokeBuffer::new(),
-            draw_width: 7,
-            imported_facsimile: facsimile,
-            cert_mode: CertPanelMode::None,
-            attached_pfx_bytes: None,
-            attached_pfx_password: None,
-            keep_existing_pfx,
-            cert_summary,
-            pending_import_pfx_bytes: None,
-            cert_pass: String::new(),
-            cert_pass_confirm: String::new(),
-            cert_org_unit: String::new(),
-            cert_validity_years: 3,
-            cert_error: None,
-            preview_handle: None,
-            error: None,
+        state.tab = match profile.kind {
+            SignatureKind::Stamp => CreatorTab::Stamp,
+            SignatureKind::Drawn => {
+                state.existing_drawn_frame = existing_frame;
+                CreatorTab::Draw
+            }
+            SignatureKind::Image => {
+                if let Some(frame) = existing_frame {
+                    state.set_imported_image(frame);
+                }
+                CreatorTab::Image
+            }
         };
-        state.show_extra_fields = state.extra_fields_filled_count() > 0;
-        state.refresh_stamp_preview(lang);
-        Some(state)
+        state
+    }
+
+    pub(super) fn set_imported_image(&mut self, frame: RgbaFrame) {
+        self.image_preview_handle = Some(ImageHandle::from_rgba(
+            frame.width,
+            frame.height,
+            frame.to_pixels_vec(),
+        ));
+        self.imported_image = Some(frame);
     }
 
     pub(crate) const fn has_attached_pfx(&self) -> bool {
         self.attached_pfx_bytes.is_some() || self.keep_existing_pfx
     }
 
+    pub(super) fn close_cert_panel(&mut self) {
+        self.cert_mode = CertPanelMode::None;
+        self.pending_import_pfx_bytes = None;
+        self.cert_pass.clear();
+        self.cert_pass_confirm.clear();
+        self.cert_error = None;
+    }
+
     pub(crate) fn apply_cert_info(&mut self, info: &CertInfo, lang: ResolvedLanguage) {
-        let (top, sub) = StampPreset::SimpleSign.header_lines(lang);
-        self.title_top = top.to_string();
-        self.title_sub = sub.to_string();
-        self.active_preset = Some(StampPreset::SimpleSign);
-        self.certificate.clone_from(&info.serial_hex);
-        self.owner.clone_from(&info.owner_name);
-        self.position = info.display_position().to_string();
-        self.organization.clone_from(&info.organization);
-        self.issuer.clone_from(&info.issuer_name);
-        self.validity.clone_from(&info.validity_gost);
+        if self.active_preset.is_some()
+            || (self.title_top.trim().is_empty() && self.title_sub.trim().is_empty())
+        {
+            let (top, sub) = StampPreset::SimpleSign.header_lines(lang);
+            self.title_top = top.to_string();
+            self.title_sub = sub.to_string();
+            self.active_preset = Some(StampPreset::SimpleSign);
+        }
+        if !info.serial_hex.is_empty() {
+            self.certificate.clone_from(&info.serial_hex);
+        }
+        if !info.owner_name.is_empty() {
+            self.owner.clone_from(&info.owner_name);
+        }
+        if !info.display_position().is_empty() {
+            self.position = info.display_position().to_string();
+        }
+        if !info.organization.is_empty() {
+            self.organization.clone_from(&info.organization);
+        }
+        if !info.issuer_name.is_empty() {
+            self.issuer.clone_from(&info.issuer_name);
+        }
+        let localized_validity = info.validity_localized(lang == ResolvedLanguage::Ru);
+        if !localized_validity.is_empty() {
+            self.validity = localized_validity;
+        }
         self.include_signed_date = true;
         self.preview_signed_date = current_signing_timestamp();
         self.show_extra_fields = self.extra_fields_filled_count() > 0;
@@ -494,7 +541,7 @@ impl PdfSignCreatorState {
         fields
     }
 
-    fn render_optional_facsimile(&self) -> Option<RgbaFrame> {
+    pub(super) fn render_optional_facsimile(&self) -> Option<RgbaFrame> {
         if self.template != StampTemplate::Combined {
             return None;
         }
@@ -535,6 +582,57 @@ fn msg_name(val: String) -> Message {
     wrap_msg(PdfSignCreatorMessage::NameChanged(val))
 }
 
+fn view_image_tab<'a>(
+    creator: &'a PdfSignCreatorState,
+    ui: &UiTheme,
+    modal_height: f32,
+    busy: bool,
+) -> Element<'a, Message> {
+    let preview_height = if modal_height < 520.0 {
+        ui.tokens.scaled(120.0)
+    } else {
+        ui.tokens.scaled(156.0)
+    };
+    let border_col = ui.palette.border.to_iced();
+    let mut content = column![
+        text(t!("sign.image_hint").into_owned())
+            .size(ui.tokens.text.micro)
+            .color(ui.palette.text_muted.to_iced()),
+        action_button(
+            ui,
+            t!("sign.pick_image_btn"),
+            Some(IconName::FolderOpen),
+            ButtonTone::Secondary,
+            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::PickProfileImageStart)),
+        ),
+    ]
+    .spacing(8);
+    if let Some(handle) = &creator.image_preview_handle {
+        content = content.push(
+            container(
+                ImageWidget::new(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fixed(preview_height))
+                    .content_fit(ContentFit::Contain),
+            )
+            .width(Length::Fill)
+            .padding(8.0)
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::WHITE)),
+                border: Border {
+                    color: border_col,
+                    width: 1.0,
+                    radius: 6.0.into(),
+                },
+                ..container::Style::default()
+            }),
+        );
+    }
+    content.into()
+}
+
 fn view_creator_body<'a>(
     creator: &'a PdfSignCreatorState,
     ui: &UiTheme,
@@ -544,19 +642,19 @@ fn view_creator_body<'a>(
     let tab_opts = [
         SegmentedOption::new(CreatorTab::Stamp, t!("sign.tab_stamp")),
         SegmentedOption::new(CreatorTab::Draw, t!("sign.tab_draw")),
+        SegmentedOption::new(CreatorTab::Image, t!("sign.tab_image")),
     ];
     let name_ph = t!("sign.profile_name_ph").into_owned();
     let active_body = match creator.tab {
         CreatorTab::Stamp => view_stamp_tab(creator, ui, modal_height, busy),
         CreatorTab::Draw => view_draw_tab(creator, ui, modal_height),
+        CreatorTab::Image => view_image_tab(creator, ui, modal_height, busy),
     };
-    let mut content = iced::widget::Column::new().spacing(10);
-    if creator.editing_id.is_none() || creator.template == StampTemplate::Combined {
-        content = content.push(segmented_control(ui, &tab_opts, &creator.tab, |tab| {
+    let mut content = iced::widget::Column::new()
+        .spacing(10)
+        .push(segmented_control(ui, &tab_opts, &creator.tab, |tab| {
             wrap_msg(PdfSignCreatorMessage::SetTab(tab))
-        }));
-    }
-    content = content
+        }))
         .push(labeled_field(
             ui,
             "sign.profile_name",
@@ -564,7 +662,15 @@ fn view_creator_body<'a>(
             &name_ph,
             msg_name,
         ))
+        .push(view_cert_section(creator, ui, busy))
         .push(active_body);
+    if !creator.has_attached_pfx() {
+        content = content.push(
+            text(t!("sign.visual_only_note").into_owned())
+                .size(ui.tokens.text.micro)
+                .color(ui.palette.text_muted.to_iced()),
+        );
+    }
     if let Some(err) = &creator.error {
         content = content.push(
             text(err)
@@ -613,7 +719,7 @@ pub fn view_pdf_sign_creator_dialog<'a>(
             t!(primary_key),
             Some(primary_icon),
             ButtonTone::Primary,
-            Some(wrap_msg(PdfSignCreatorMessage::Save)),
+            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::Save)),
         ),
     ]
     .spacing(6)
@@ -679,126 +785,7 @@ fn toggle_stamp_field(creator: &mut PdfSignCreatorState, field: StampFieldToggle
     }
 }
 
-fn generate_pfx_in_creator(creator: &mut PdfSignCreatorState, lang: ResolvedLanguage) -> bool {
-    if creator.owner.trim().is_empty() {
-        creator.cert_error = Some(t!("sign.cert_err_empty_owner").into_owned());
-        return false;
-    }
-    if creator.cert_pass != creator.cert_pass_confirm {
-        creator.cert_error = Some(t!("sign.cert_err_pass_mismatch").into_owned());
-        return false;
-    }
-    let params = SelfSignedCertParams {
-        common_name: creator.owner.trim().to_string(),
-        title: creator.position.trim().to_string(),
-        organization: creator.organization.trim().to_string(),
-        organizational_unit: creator.cert_org_unit.trim().to_string(),
-        validity_years: creator.cert_validity_years.clamp(1, 10),
-        ..SelfSignedCertParams::default()
-    };
-    match generate_pfx_bundle(&params, &creator.cert_pass) {
-        Ok((pfx_bytes, identity)) => {
-            creator.apply_cert_info(&identity.info, lang);
-            creator.attached_pfx_bytes = Some(pfx_bytes);
-            creator.attached_pfx_password = Some(creator.cert_pass.clone());
-            creator.keep_existing_pfx = false;
-            creator.cert_summary = Some(format_cert_summary(&identity.info));
-            creator.cert_mode = CertPanelMode::None;
-            creator.cert_pass.clear();
-            creator.cert_pass_confirm.clear();
-            creator.cert_error = None;
-            true
-        }
-        Err(err) => {
-            creator.cert_error = Some(err.to_string());
-            false
-        }
-    }
-}
-
-fn unlock_picked_pfx_in_creator(creator: &mut PdfSignCreatorState, lang: ResolvedLanguage) -> bool {
-    let Some(bytes) = creator.pending_import_pfx_bytes.clone() else {
-        return false;
-    };
-    match load_pfx_identity(&bytes, &creator.cert_pass) {
-        Ok(identity) => {
-            creator.apply_cert_info(&identity.info, lang);
-            creator.attached_pfx_bytes = Some(bytes);
-            creator.attached_pfx_password = Some(creator.cert_pass.clone());
-            creator.keep_existing_pfx = false;
-            creator.cert_summary = Some(format_cert_summary(&identity.info));
-            creator.pending_import_pfx_bytes = None;
-            creator.cert_mode = CertPanelMode::None;
-            creator.cert_pass.clear();
-            creator.cert_error = None;
-            true
-        }
-        Err(CryptoError::WrongPassword) => {
-            creator.cert_error = Some(t!("sign.cert_err_wrong_pass").into_owned());
-            false
-        }
-        Err(err) => {
-            creator.cert_error = Some(err.to_string());
-            false
-        }
-    }
-}
-
-fn apply_cert_message(
-    creator: &mut PdfSignCreatorState,
-    msg: &PdfSignCreatorMessage,
-    lang: ResolvedLanguage,
-) -> Option<bool> {
-    match msg {
-        PdfSignCreatorMessage::OpenCertWizard => {
-            creator.cert_mode = CertPanelMode::CreatePfx;
-            creator.cert_pass.clear();
-            creator.cert_pass_confirm.clear();
-            creator.cert_error = None;
-            Some(false)
-        }
-        PdfSignCreatorMessage::CancelCertPanel => {
-            creator.cert_mode = CertPanelMode::None;
-            creator.pending_import_pfx_bytes = None;
-            creator.cert_pass.clear();
-            creator.cert_pass_confirm.clear();
-            creator.cert_error = None;
-            Some(false)
-        }
-        PdfSignCreatorMessage::CertOrgUnitChanged(val) => {
-            creator.cert_org_unit.clone_from(val);
-            Some(false)
-        }
-        PdfSignCreatorMessage::CertValidityYearsChanged(yrs) => {
-            creator.cert_validity_years = (*yrs).clamp(1, 10);
-            Some(false)
-        }
-        PdfSignCreatorMessage::CertPasswordChanged(val) => {
-            creator.cert_pass.clone_from(val);
-            creator.cert_error = None;
-            Some(false)
-        }
-        PdfSignCreatorMessage::CertPasswordConfirmChanged(val) => {
-            creator.cert_pass_confirm.clone_from(val);
-            creator.cert_error = None;
-            Some(false)
-        }
-        PdfSignCreatorMessage::GeneratePfxConfirm => Some(generate_pfx_in_creator(creator, lang)),
-        PdfSignCreatorMessage::UnlockPickedPfx => Some(unlock_picked_pfx_in_creator(creator, lang)),
-        PdfSignCreatorMessage::DetachCert => {
-            creator.attached_pfx_bytes = None;
-            creator.attached_pfx_password = None;
-            creator.keep_existing_pfx = false;
-            creator.cert_summary = None;
-            creator.cert_mode = CertPanelMode::None;
-            creator.cert_error = None;
-            Some(false)
-        }
-        _ => None,
-    }
-}
-
-fn apply_creator_field_message(
+pub(super) fn apply_creator_field_message(
     creator: &mut PdfSignCreatorState,
     msg: PdfSignCreatorMessage,
     lang: ResolvedLanguage,
@@ -907,448 +894,6 @@ fn apply_creator_field_message(
     }
 }
 
-struct CreatorOutput {
-    frame: RgbaFrame,
-    kind: SignatureKind,
-    stamp: Option<StampFields>,
-    facsimile: Option<RgbaFrame>,
-    fallback_name: String,
-}
-
-fn render_creator_output(
-    creator: &PdfSignCreatorState,
-    lang: ResolvedLanguage,
-) -> Result<CreatorOutput, String> {
-    if creator.editing_id.is_some() || creator.tab == CreatorTab::Stamp {
-        let fields = creator.stamp_fields();
-        let facsimile = creator.render_optional_facsimile();
-        let rendered = render_stamp_rgba(&fields, active_stamp_labels(lang), facsimile.as_ref())
-            .map_err(|err| err.to_string())?;
-        let auto_name = if !creator.owner.trim().is_empty() {
-            creator.owner.trim().to_string()
-        } else if !creator.organization.trim().is_empty() {
-            creator.organization.trim().to_string()
-        } else if !creator.title_top.trim().is_empty() {
-            creator.title_top.trim().to_string()
-        } else {
-            t!("sign.default_stamp_name").into_owned()
-        };
-        return Ok(CreatorOutput {
-            frame: rendered,
-            kind: SignatureKind::Stamp,
-            stamp: Some(fields),
-            facsimile,
-            fallback_name: auto_name,
-        });
-    }
-    if creator.strokes.is_empty() {
-        return Err(t!("sign.err_empty_draw").into_owned());
-    }
-    let rendered = render_drawn_strokes_rgba(
-        creator.strokes.as_slice(),
-        &creator.color_hex,
-        f32::from(creator.draw_width),
-        DRAW_CANVAS_ASPECT,
-    )
-    .map_err(|err| err.to_string())?;
-    Ok(CreatorOutput {
-        frame: rendered,
-        kind: SignatureKind::Drawn,
-        stamp: None,
-        facsimile: None,
-        fallback_name: t!("sign.default_drawn_name").into_owned(),
-    })
-}
-
-impl KadrjApp {
-    pub(crate) fn open_pdf_sign_creator(&mut self) {
-        let lang = self.config.resolved_language();
-        self.pdf_sign.creator = Some(PdfSignCreatorState::new_for_language(lang));
-    }
-
-    pub(crate) fn open_pdf_sign_editor(&mut self, profile_id: &str) {
-        let lang = self.config.resolved_language();
-        let Some(profile) = self.pdf_sign.store.get(profile_id).cloned() else {
-            return;
-        };
-        let facsimile = self
-            .pdf_sign
-            .facsimiles
-            .get(profile_id)
-            .cloned()
-            .or_else(|| {
-                self.pdf_sign
-                    .store
-                    .profile_facsimile_path(&profile)
-                    .and_then(|path| load_signature_png(&path).ok())
-            });
-        if let Some(editor) = PdfSignCreatorState::from_existing_profile(&profile, facsimile, lang)
-        {
-            self.pdf_sign.creator = Some(editor);
-        }
-    }
-
-    fn persist_profile_facsimile(
-        &mut self,
-        profile_id: &str,
-        old_facsimile_file: Option<&str>,
-        facsimile: Option<RgbaFrame>,
-    ) -> Result<Option<String>, String> {
-        if let Some(fac_frame) = facsimile {
-            let file_name = old_facsimile_file
-                .filter(|name| !name.is_empty())
-                .map_or_else(|| format!("{profile_id}_facsimile.png"), str::to_string);
-            let dest = self.pdf_sign.store.dir().join(&file_name);
-            save_signature_png(&dest, &fac_frame).map_err(|e| e.to_string())?;
-            self.pdf_sign
-                .facsimiles
-                .insert(profile_id.to_string(), fac_frame);
-            return Ok(Some(file_name));
-        }
-        if let Some(old_name) = old_facsimile_file.filter(|name| !name.is_empty()) {
-            let _ = std::fs::remove_file(self.pdf_sign.store.dir().join(old_name));
-        }
-        self.pdf_sign.facsimiles.remove(profile_id);
-        Ok(None)
-    }
-
-    fn persist_profile_pfx(
-        &mut self,
-        profile_id: &str,
-        old_pfx_path: Option<PathBuf>,
-        attached_bytes: Option<Vec<u8>>,
-        attached_password: Option<String>,
-        keep_existing: bool,
-    ) -> Result<Option<PathBuf>, String> {
-        if let Some(bytes) = attached_bytes {
-            let rel_path = self
-                .pdf_sign
-                .store
-                .save_profile_pfx(profile_id, &bytes)
-                .map_err(|e| e.to_string())?;
-            if let Some(pw) = attached_password {
-                self.pdf_sign
-                    .pfx_passwords
-                    .insert(profile_id.to_string(), pw);
-            }
-            return Ok(Some(rel_path));
-        }
-        if keep_existing {
-            return Ok(old_pfx_path);
-        }
-        if let Some(old_rel) =
-            old_pfx_path.filter(|p| !p.as_os_str().is_empty() && !p.is_absolute())
-        {
-            let _ = std::fs::remove_file(self.pdf_sign.store.dir().join(old_rel));
-        }
-        self.pdf_sign.pfx_passwords.remove(profile_id);
-        Ok(None)
-    }
-
-    fn save_pdf_sign_creator(&mut self) {
-        let lang = self.config.resolved_language();
-        let Some(creator) = self.pdf_sign.creator.as_ref() else {
-            return;
-        };
-        let output = match render_creator_output(creator, lang) {
-            Ok(out) => out,
-            Err(err) => {
-                if let Some(slot) = self.pdf_sign.creator.as_mut() {
-                    slot.error = Some(err);
-                }
-                return;
-            }
-        };
-        let name = if creator.profile_name.trim().is_empty() {
-            output.fallback_name
-        } else {
-            creator.profile_name.trim().to_string()
-        };
-        let attached_pfx_bytes = creator.attached_pfx_bytes.clone();
-        let attached_pfx_password = creator.attached_pfx_password.clone();
-        let keep_existing_pfx = creator.keep_existing_pfx;
-        let (id, image_file, old_facsimile_file, default_width_ratio, old_pfx_path) =
-            if let Some(existing_id) = creator.editing_id.clone() {
-                let existing = self.pdf_sign.store.get(&existing_id);
-                let img_file = existing
-                    .filter(|p| !p.image_file.is_empty())
-                    .map_or_else(|| format!("{existing_id}.png"), |p| p.image_file.clone());
-                let ratio = existing.map_or(self.config.signatures.default_width_ratio, |p| {
-                    p.default_width_ratio
-                });
-                let old_fac = existing.and_then(|p| p.facsimile_file.clone());
-                let pfx = existing.and_then(|p| p.pfx_path.clone());
-                (existing_id, img_file, old_fac, ratio, pfx)
-            } else {
-                let new_id = generate_signature_id();
-                let img_file = format!("{new_id}.png");
-                (
-                    new_id,
-                    img_file,
-                    None,
-                    self.config.signatures.default_width_ratio,
-                    None,
-                )
-            };
-        let facsimile_file = match self.persist_profile_facsimile(
-            &id,
-            old_facsimile_file.as_deref(),
-            output.facsimile,
-        ) {
-            Ok(file) => file,
-            Err(err) => {
-                if let Some(slot) = self.pdf_sign.creator.as_mut() {
-                    slot.error = Some(err);
-                }
-                return;
-            }
-        };
-        let pfx_path = match self.persist_profile_pfx(
-            &id,
-            old_pfx_path,
-            attached_pfx_bytes,
-            attached_pfx_password,
-            keep_existing_pfx,
-        ) {
-            Ok(path) => path,
-            Err(err) => {
-                if let Some(slot) = self.pdf_sign.creator.as_mut() {
-                    slot.error = Some(err);
-                }
-                return;
-            }
-        };
-        let profile = SignatureProfile {
-            id: id.clone(),
-            name,
-            kind: output.kind,
-            image_file,
-            facsimile_file,
-            default_width_ratio,
-            stamp: output.stamp,
-            pfx_path,
-        };
-        let dest_png = self.pdf_sign.store.profile_image_path(&profile);
-        if let Err(err) = save_signature_png(&dest_png, &output.frame)
-            .map_err(|e| e.to_string())
-            .and_then(|()| {
-                self.pdf_sign
-                    .store
-                    .upsert(profile)
-                    .map_err(|e| e.to_string())
-            })
-        {
-            if let Some(slot) = self.pdf_sign.creator.as_mut() {
-                slot.error = Some(err);
-            }
-            return;
-        }
-        let target_page = self
-            .pdf_sign
-            .placed
-            .as_ref()
-            .map_or(self.current_page, |p| p.page_index);
-        self.pdf_sign.cache_profile_frame(&id, output.frame);
-        self.pdf_sign.active_profile_id = Some(id.clone());
-        self.config.signatures.last_profile_id = Some(id.clone());
-        self.persist();
-        self.pdf_sign.creator = None;
-        self.place_signature_for_profile(&id, target_page);
-    }
-
-    fn handle_pick_pfx_picked(
-        &mut self,
-        gen_id: u64,
-        picked: Option<PathBuf>,
-        lang: ResolvedLanguage,
-    ) {
-        if self.pdf_sign.dialog_generation == Some(gen_id) {
-            self.pdf_sign.dialog_generation = None;
-        }
-        let Some(src_path) = picked else {
-            return;
-        };
-        let Some(creator) = self.pdf_sign.creator.as_mut() else {
-            return;
-        };
-        let bytes = match std::fs::read(&src_path) {
-            Ok(b) => b,
-            Err(err) => {
-                creator.cert_error = Some(err.to_string());
-                return;
-            }
-        };
-        match load_pfx_identity(&bytes, "") {
-            Ok(identity) => {
-                creator.apply_cert_info(&identity.info, lang);
-                creator.attached_pfx_bytes = Some(bytes);
-                creator.attached_pfx_password = Some(String::new());
-                creator.keep_existing_pfx = false;
-                creator.cert_summary = Some(format_cert_summary(&identity.info));
-                creator.cert_mode = CertPanelMode::None;
-                creator.cert_error = None;
-                creator.refresh_stamp_preview(lang);
-            }
-            Err(CryptoError::WrongPassword) => {
-                creator.pending_import_pfx_bytes = Some(bytes);
-                creator.cert_mode = CertPanelMode::ImportPfxPassword;
-                creator.cert_pass.clear();
-                creator.cert_error = None;
-            }
-            Err(err) => {
-                creator.cert_error = Some(err.to_string());
-            }
-        }
-    }
-
-    fn handle_pick_sig_info_picked(
-        &mut self,
-        gen_id: u64,
-        picked: Option<PathBuf>,
-        lang: ResolvedLanguage,
-    ) {
-        if self.pdf_sign.dialog_generation == Some(gen_id) {
-            self.pdf_sign.dialog_generation = None;
-        }
-        let Some(src_path) = picked else {
-            return;
-        };
-        let Some(creator) = self.pdf_sign.creator.as_mut() else {
-            return;
-        };
-        match std::fs::read(&src_path)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| parse_cms_signature_bytes(&bytes).map_err(|e| e.to_string()))
-        {
-            Ok(sig_info) => {
-                creator.apply_cert_info(&sig_info.cert, lang);
-                creator.cert_error = None;
-                creator.refresh_stamp_preview(lang);
-            }
-            Err(err) => {
-                creator.cert_error = Some(err);
-            }
-        }
-    }
-
-    pub(crate) fn handle_pdf_sign_creator_message(
-        &mut self,
-        msg: PdfSignCreatorMessage,
-    ) -> Task<Message> {
-        let lang = self.config.resolved_language();
-        match msg {
-            PdfSignCreatorMessage::Close => {
-                self.pdf_sign.creator = None;
-                return Task::none();
-            }
-            PdfSignCreatorMessage::Save => {
-                self.save_pdf_sign_creator();
-                return Task::none();
-            }
-            PdfSignCreatorMessage::PickFacsimileStart => {
-                if self.pdf_sign.is_busy() {
-                    return Task::none();
-                }
-                let generation = self.media_generation;
-                self.pdf_sign.dialog_generation = Some(generation);
-                return Task::perform(
-                    async move {
-                        rfd::AsyncFileDialog::new()
-                            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
-                            .pick_file()
-                            .await
-                            .map(|handle| handle.path().to_path_buf())
-                    },
-                    move |picked| {
-                        wrap_msg(PdfSignCreatorMessage::PickFacsimilePicked(
-                            generation, picked,
-                        ))
-                    },
-                );
-            }
-            PdfSignCreatorMessage::PickFacsimilePicked(gen_id, picked) => {
-                if self.pdf_sign.dialog_generation == Some(gen_id) {
-                    self.pdf_sign.dialog_generation = None;
-                }
-                if let Some(src_path) = picked {
-                    let remove_bg = self.pdf_sign.import_remove_white_bg;
-                    match prepare_image_signature_rgba(&src_path, remove_bg) {
-                        Ok(frame) => {
-                            if let Some(creator) = self.pdf_sign.creator.as_mut() {
-                                creator.imported_facsimile = Some(frame);
-                                creator.error = None;
-                                creator.refresh_stamp_preview(lang);
-                            }
-                        }
-                        Err(err) => {
-                            if let Some(creator) = self.pdf_sign.creator.as_mut() {
-                                creator.error = Some(err.to_string());
-                            }
-                        }
-                    }
-                }
-                return Task::none();
-            }
-            PdfSignCreatorMessage::PickPfxStart => {
-                if self.pdf_sign.is_busy() {
-                    return Task::none();
-                }
-                let generation = self.media_generation;
-                self.pdf_sign.dialog_generation = Some(generation);
-                return Task::perform(
-                    async move {
-                        rfd::AsyncFileDialog::new()
-                            .add_filter("PKCS#12 (*.pfx, *.p12)", &["pfx", "p12"])
-                            .pick_file()
-                            .await
-                            .map(|handle| handle.path().to_path_buf())
-                    },
-                    move |picked| {
-                        wrap_msg(PdfSignCreatorMessage::PickPfxPicked(generation, picked))
-                    },
-                );
-            }
-            PdfSignCreatorMessage::PickPfxPicked(gen_id, picked) => {
-                self.handle_pick_pfx_picked(gen_id, picked, lang);
-                return Task::none();
-            }
-            PdfSignCreatorMessage::PickSigInfoStart => {
-                if self.pdf_sign.is_busy() {
-                    return Task::none();
-                }
-                let generation = self.media_generation;
-                self.pdf_sign.dialog_generation = Some(generation);
-                return Task::perform(
-                    async move {
-                        rfd::AsyncFileDialog::new()
-                            .add_filter("Signature (*.sig, *.p7s)", &["sig", "p7s"])
-                            .pick_file()
-                            .await
-                            .map(|handle| handle.path().to_path_buf())
-                    },
-                    move |picked| {
-                        wrap_msg(PdfSignCreatorMessage::PickSigInfoPicked(generation, picked))
-                    },
-                );
-            }
-            PdfSignCreatorMessage::PickSigInfoPicked(gen_id, picked) => {
-                self.handle_pick_sig_info_picked(gen_id, picked, lang);
-                return Task::none();
-            }
-            other => {
-                let Some(creator) = self.pdf_sign.creator.as_mut() else {
-                    return Task::none();
-                };
-                creator.error = None;
-                if apply_creator_field_message(creator, other, lang) {
-                    creator.refresh_stamp_preview(lang);
-                }
-            }
-        }
-        Task::none()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use kadrj_platform::{ResolvedLanguage, SignatureKind, SignatureProfile, StampTemplate};
@@ -1421,9 +966,12 @@ mod tests {
             pfx_path: None,
         };
         let fac = RgbaFrame::new(4, 4, [20u8, 60, 180, 255].repeat(16)).unwrap();
-        let loaded =
-            PdfSignCreatorState::from_existing_profile(&profile, Some(fac), ResolvedLanguage::Ru)
-                .unwrap();
+        let loaded = PdfSignCreatorState::from_existing_profile(
+            &profile,
+            None,
+            Some(fac),
+            ResolvedLanguage::Ru,
+        );
         assert_eq!(loaded.editing_id.as_deref(), Some("sig_existing"));
         assert_eq!(loaded.profile_name, "Организация 2");
         assert_eq!(loaded.owner, "Петров П.П.");
@@ -1437,5 +985,34 @@ mod tests {
         assert!(loaded.imported_facsimile.is_some());
         assert_eq!(loaded.active_preset, Some(StampPreset::CopyTrue));
         assert!(loaded.preview_handle.is_some());
+    }
+
+    #[test]
+    fn apply_cert_info_localizes_validity_and_keeps_custom_header_and_fields() {
+        let mut state = PdfSignCreatorState::new_for_language(ResolvedLanguage::En);
+        state.title_top = "CUSTOM HEADER".to_string();
+        state.active_preset = None;
+        state.organization = "Existing Org".to_string();
+        let info = kadrj_resizer::CertInfo {
+            serial_hex: "abcdef12".to_string(),
+            common_name: "Jane Doe".to_string(),
+            owner_name: "Jane Doe".to_string(),
+            title: String::new(),
+            organization: String::new(),
+            organizational_unit: String::new(),
+            issuer_name: "Local CA".to_string(),
+            not_before: "01.01.2026".to_string(),
+            not_after: "01.01.2029".to_string(),
+            validity_gost: "с 01.01.2026 до 01.01.2029".to_string(),
+            issuer_raw_der: Vec::new(),
+            serial_raw_der: Vec::new(),
+        };
+        state.apply_cert_info(&info, ResolvedLanguage::En);
+        assert_eq!(state.title_top, "CUSTOM HEADER");
+        assert_eq!(state.organization, "Existing Org");
+        assert_eq!(state.owner, "Jane Doe");
+        assert_eq!(state.certificate, "abcdef12");
+        assert_eq!(state.validity, "01.01.2026 – 01.01.2029");
+        assert!(state.include_signed_date);
     }
 }
