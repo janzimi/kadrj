@@ -1,13 +1,11 @@
-//! Signature image import and portable `.kadrj-sig.json` profile bundle export/import handlers.
+//! Portable `.kadrj-sig.json` profile bundle export/import handlers.
 
 use std::path::PathBuf;
 
 use iced::Task;
-use kadrj_platform::{NotificationCategory, SignatureKind, SignatureProfile};
+use kadrj_platform::NotificationCategory;
 use kadrj_ui::ToastTone;
-use kadrj_viewer::{
-    generate_signature_id, load_signature_png, prepare_image_signature_rgba, save_signature_png,
-};
+use kadrj_viewer::{generate_signature_id, load_signature_png};
 use rust_i18n::t;
 
 use super::PdfSignMessage;
@@ -35,82 +33,6 @@ fn suggest_profile_bundle_name(profile_name: &str) -> String {
 }
 
 impl KadrjApp {
-    pub(super) fn start_import_signature_image(&mut self) -> Task<Message> {
-        if self.pdf_sign.is_busy() {
-            return Task::none();
-        }
-        let generation = self.media_generation;
-        self.pdf_sign.dialog_generation = Some(generation);
-        Task::perform(
-            async move {
-                rfd::AsyncFileDialog::new()
-                    .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"])
-                    .pick_file()
-                    .await
-                    .map(|handle| handle.path().to_path_buf())
-            },
-            move |picked| Message::PdfSign(PdfSignMessage::ImportImagePicked(generation, picked)),
-        )
-    }
-
-    pub(super) fn handle_import_signature_picked(
-        &mut self,
-        generation: u64,
-        picked: Option<PathBuf>,
-    ) {
-        if self.pdf_sign.dialog_generation == Some(generation) {
-            self.pdf_sign.dialog_generation = None;
-        }
-        let Some(src_path) = picked else {
-            return;
-        };
-        let frame =
-            match prepare_image_signature_rgba(&src_path, self.pdf_sign.import_remove_white_bg) {
-                Ok(rgba) => rgba,
-                Err(err) => {
-                    self.show_toast(
-                        ToastTone::Warning,
-                        t!("sign.import_failed"),
-                        Some(err.to_string()),
-                    );
-                    return;
-                }
-            };
-        let id = generate_signature_id();
-        let image_file = format!("{id}.png");
-        let name = src_path
-            .file_stem()
-            .map_or_else(|| id.clone(), |s| s.to_string_lossy().into_owned());
-        let profile = SignatureProfile {
-            id: id.clone(),
-            name,
-            kind: SignatureKind::Image,
-            image_file,
-            facsimile_file: None,
-            default_width_ratio: self.config.signatures.default_width_ratio,
-            stamp: None,
-            pfx_path: None,
-        };
-        let dest_png = self.pdf_sign.store.profile_image_path(&profile);
-        if let Err(err) = save_signature_png(&dest_png, &frame)
-            .map_err(|e| e.to_string())
-            .and_then(|()| {
-                self.pdf_sign
-                    .store
-                    .upsert(profile)
-                    .map_err(|e| e.to_string())
-            })
-        {
-            self.show_toast(ToastTone::Danger, t!("edit.save_failed"), Some(err));
-            return;
-        }
-        self.pdf_sign.cache_profile_frame(&id, frame);
-        self.pdf_sign.active_profile_id = Some(id.clone());
-        self.config.signatures.last_profile_id = Some(id.clone());
-        self.persist();
-        self.place_signature_for_profile(&id, self.current_page);
-    }
-
     pub(super) fn start_export_signature_profile(&mut self, profile_id: String) -> Task<Message> {
         if self.pdf_sign.is_busy() {
             return Task::none();

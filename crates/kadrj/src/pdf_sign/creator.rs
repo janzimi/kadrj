@@ -1,5 +1,5 @@
-//! Interactive signature profile creator modal (`Stamp` with 4 templates and live preview +
-//! freehand `Draw` canvas) saving `PNG` assets into `SignatureStore`.
+//! Interactive signature profile creation wizard (`Scenario` -> `Details` -> `Appearance`) and
+//! two-tab profile editor (`Data & Cert` | `Appearance`) saving assets into `SignatureStore`.
 
 mod actions;
 mod cert_view;
@@ -8,10 +8,10 @@ mod stamp_view;
 
 use std::path::PathBuf;
 
-use iced::alignment::{Horizontal, Vertical};
-use iced::widget::image::{Handle as ImageHandle, Image as ImageWidget};
-use iced::widget::{column, container, row, text};
-use iced::{Background, Border, Color, ContentFit, Element, Length, Size};
+use iced::alignment::Vertical;
+use iced::widget::image::Handle as ImageHandle;
+use iced::widget::{Column, Row, Space, text};
+use iced::{Element, Length, Size};
 use kadrj_platform::{
     DEFAULT_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT, MIN_STAMP_FONT_SCALE_PCT,
     ResolvedLanguage, SignatureKind, SignatureProfile, StampFields, StampTemplate,
@@ -29,9 +29,8 @@ use kadrj_viewer::{
 use rust_i18n::t;
 
 use self::actions::apply_cert_message;
-use self::cert_view::view_cert_section;
-use self::draw_view::view_draw_tab;
-use self::stamp_view::{labeled_field, view_stamp_tab};
+use self::cert_view::{view_details_step, view_editor_data_tab, view_scenario_step};
+use self::stamp_view::view_appearance_screen;
 use super::PdfSignMessage;
 use crate::app::Message;
 
@@ -42,6 +41,26 @@ pub enum CreatorTab {
     Stamp,
     Draw,
     Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatorScenario {
+    NewPfx,
+    ImportCert,
+    VisualOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WizardStep {
+    Scenario,
+    Details,
+    Appearance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorTab {
+    DataAndCert,
+    Appearance,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +184,11 @@ pub struct GeneratedPfxResult {
 #[derive(Debug, Clone)]
 pub enum PdfSignCreatorMessage {
     Close,
+    SelectScenario(CreatorScenario),
+    NextStep,
+    PrevStep,
+    SetEditorTab(EditorTab),
+    ImportBundleFromWizard,
     SetTab(CreatorTab),
     ApplyPreset(StampPreset),
     NameChanged(String),
@@ -178,7 +202,6 @@ pub enum PdfSignCreatorMessage {
     IssuerChanged(String),
     NoteChanged(String),
     ToggleField(StampFieldToggle),
-    ToggleExtraFields,
     SetColorHex(String),
     SetColorHexInput(String),
     SetFontPreset(StampFontPreset),
@@ -188,6 +211,7 @@ pub enum PdfSignCreatorMessage {
     ClearFacsimile,
     PickProfileImageStart,
     PickProfileImagePicked(u64, Option<PathBuf>),
+    ToggleRemoveWhiteBg,
     SetDrawWidth(u8),
     DrawStart(f32, f32),
     DrawMove(f32, f32),
@@ -200,7 +224,6 @@ pub enum PdfSignCreatorMessage {
     CertValidityYearsChanged(u32),
     CertPasswordChanged(String),
     CertPasswordConfirmChanged(String),
-    GeneratePfxConfirm,
     PfxGenerated(Result<Box<GeneratedPfxResult>, String>),
     PickPfxStart,
     PickPfxPicked(u64, Option<PathBuf>),
@@ -214,9 +237,13 @@ pub enum PdfSignCreatorMessage {
 #[derive(Debug, Clone)]
 pub(crate) struct PdfSignCreatorState {
     pub(crate) editing_id: Option<String>,
+    pub(crate) scenario: CreatorScenario,
+    pub(crate) step: WizardStep,
+    pub(crate) editor_tab: EditorTab,
     pub(crate) tab: CreatorTab,
     pub(crate) active_preset: Option<StampPreset>,
     pub(crate) profile_name: String,
+    pub(crate) profile_name_manual: bool,
     pub(crate) title_top: String,
     pub(crate) title_sub: String,
     pub(crate) owner: String,
@@ -235,15 +262,17 @@ pub(crate) struct PdfSignCreatorState {
     pub(crate) show_issuer: bool,
     pub(crate) show_validity: bool,
     pub(crate) show_note: bool,
-    pub(crate) show_extra_fields: bool,
     pub(crate) color_hex: String,
     pub(crate) color_hex_input: String,
     pub(crate) font_scale_pct: u8,
     pub(crate) template: StampTemplate,
     pub(crate) strokes: StrokeBuffer,
     pub(crate) draw_width: u8,
+    pub(crate) remove_white_bg: bool,
     pub(crate) imported_facsimile: Option<RgbaFrame>,
+    pub(crate) imported_facsimile_path: Option<PathBuf>,
     pub(crate) imported_image: Option<RgbaFrame>,
+    pub(crate) imported_image_path: Option<PathBuf>,
     pub(crate) image_preview_handle: Option<ImageHandle>,
     pub(crate) existing_drawn_frame: Option<RgbaFrame>,
     pub(crate) cert_mode: CertPanelMode,
@@ -257,6 +286,8 @@ pub(crate) struct PdfSignCreatorState {
     pub(crate) cert_org_unit: String,
     pub(crate) cert_validity_years: u32,
     pub(crate) cert_error: Option<String>,
+    pub(crate) pending_create_pfx: bool,
+    pub(crate) pending_save_after_pfx: bool,
     pub(crate) generating_pfx: bool,
     pub(crate) preview_handle: Option<ImageHandle>,
     pub(crate) error: Option<String>,
@@ -286,19 +317,62 @@ pub(super) fn format_cert_summary(info: &CertInfo) -> String {
     }
 }
 
+pub(super) fn auto_profile_name(owner: &str, organization: &str) -> String {
+    let words: Vec<&str> = owner.split_whitespace().collect();
+    let short_owner = if words.len() >= 3 {
+        let mut out = words[0].to_string();
+        if let Some(first_ch) = words[1].chars().next() {
+            out.push(' ');
+            out.push(first_ch);
+            out.push('.');
+        }
+        if let Some(second_ch) = words[2].chars().next() {
+            out.push(second_ch);
+            out.push('.');
+        }
+        out
+    } else {
+        owner.trim().to_string()
+    };
+    let org = organization.trim();
+    match (short_owner.is_empty(), org.is_empty()) {
+        (false, false) => format!("{short_owner} — {org}"),
+        (false, true) => short_owner,
+        (true, false) => org.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
+fn preview_validity_range(preview_date: &str, years: u32, is_ru: bool) -> String {
+    let date_part = preview_date.split_whitespace().next().unwrap_or("");
+    if date_part.len() == 10
+        && let Ok(start_year) = date_part[6..10].parse::<u32>()
+    {
+        let end_date = format!("{}{}", &date_part[..6], start_year.saturating_add(years));
+        return if is_ru {
+            format!("с {date_part} по {end_date}")
+        } else {
+            format!("{date_part} – {end_date}")
+        };
+    }
+    String::new()
+}
+
 impl PdfSignCreatorState {
     #[must_use]
     pub(crate) fn new_for_language(lang: ResolvedLanguage) -> Self {
-        let preset = StampPreset::CopyTrue;
-        let (title_top, title_sub) = preset.header_lines(lang);
         let default_color = SIGNATURE_COLOR_PRESETS[0].0.to_string();
         let mut state = Self {
             editing_id: None,
+            scenario: CreatorScenario::NewPfx,
+            step: WizardStep::Scenario,
+            editor_tab: EditorTab::DataAndCert,
             tab: CreatorTab::Stamp,
-            active_preset: Some(preset),
+            active_preset: Some(StampPreset::SimpleSign),
             profile_name: String::new(),
-            title_top: title_top.to_string(),
-            title_sub: title_sub.to_string(),
+            profile_name_manual: false,
+            title_top: String::new(),
+            title_sub: String::new(),
             owner: String::new(),
             position: String::new(),
             organization: String::new(),
@@ -315,15 +389,17 @@ impl PdfSignCreatorState {
             show_issuer: true,
             show_validity: true,
             show_note: true,
-            show_extra_fields: false,
             color_hex_input: default_color.clone(),
             color_hex: default_color,
             font_scale_pct: DEFAULT_STAMP_FONT_SCALE_PCT,
             template: StampTemplate::Classic,
             strokes: StrokeBuffer::new(),
             draw_width: 7,
+            remove_white_bg: true,
             imported_facsimile: None,
+            imported_facsimile_path: None,
             imported_image: None,
+            imported_image_path: None,
             image_preview_handle: None,
             existing_drawn_frame: None,
             cert_mode: CertPanelMode::None,
@@ -337,10 +413,13 @@ impl PdfSignCreatorState {
             cert_org_unit: String::new(),
             cert_validity_years: 3,
             cert_error: None,
+            pending_create_pfx: true,
+            pending_save_after_pfx: false,
             generating_pfx: false,
             preview_handle: None,
             error: None,
         };
+        state.apply_scenario(CreatorScenario::NewPfx, lang);
         state.refresh_stamp_preview(lang);
         state
     }
@@ -355,9 +434,17 @@ impl PdfSignCreatorState {
         let mut state = Self::new_for_language(lang);
         state.editing_id = Some(profile.id.clone());
         state.profile_name.clone_from(&profile.name);
+        state.profile_name_manual = !profile.name.trim().is_empty();
+        state.editor_tab = EditorTab::DataAndCert;
         state.imported_facsimile = facsimile;
         let keep_existing_pfx = profile.pfx_path.is_some();
         state.keep_existing_pfx = keep_existing_pfx;
+        state.pending_create_pfx = false;
+        state.scenario = if keep_existing_pfx {
+            CreatorScenario::ImportCert
+        } else {
+            CreatorScenario::VisualOnly
+        };
         if let Some(fields) = profile.stamp.as_ref() {
             let mut header_lines = fields.header.lines();
             state.title_top = header_lines.next().unwrap_or_default().trim().to_string();
@@ -396,7 +483,6 @@ impl PdfSignCreatorState {
                     .clamp(MIN_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT)
             };
             state.template = fields.template;
-            state.show_extra_fields = state.extra_fields_filled_count() > 0;
             state.refresh_stamp_preview(lang);
         }
         state.cert_summary = keep_existing_pfx.then(|| {
@@ -425,6 +511,44 @@ impl PdfSignCreatorState {
             }
         };
         state
+    }
+
+    pub(crate) fn apply_scenario(&mut self, scenario: CreatorScenario, lang: ResolvedLanguage) {
+        self.scenario = scenario;
+        self.pending_create_pfx = scenario == CreatorScenario::NewPfx && !self.has_attached_pfx();
+        self.error = None;
+        self.cert_error = None;
+        self.close_cert_panel();
+        match scenario {
+            CreatorScenario::NewPfx | CreatorScenario::ImportCert => {
+                let (top, sub) = StampPreset::SimpleSign.header_lines(lang);
+                self.title_top = top.to_string();
+                self.title_sub = sub.to_string();
+                self.active_preset = Some(StampPreset::SimpleSign);
+                self.template = StampTemplate::Gost;
+                self.include_signed_date = true;
+                self.show_certificate = true;
+                self.show_validity = true;
+                self.show_issuer = true;
+            }
+            CreatorScenario::VisualOnly => {
+                let (top, sub) = StampPreset::CopyTrue.header_lines(lang);
+                self.title_top = top.to_string();
+                self.title_sub = sub.to_string();
+                self.active_preset = Some(StampPreset::CopyTrue);
+                self.template = StampTemplate::Classic;
+                self.include_signed_date = false;
+                self.show_certificate = false;
+                self.show_validity = false;
+                self.show_issuer = false;
+            }
+        }
+    }
+
+    pub(super) fn sync_auto_profile_name(&mut self) {
+        if !self.profile_name_manual {
+            self.profile_name = auto_profile_name(&self.owner, &self.organization);
+        }
     }
 
     pub(super) fn set_imported_image(&mut self, frame: RgbaFrame) {
@@ -478,15 +602,7 @@ impl PdfSignCreatorState {
         }
         self.include_signed_date = true;
         self.preview_signed_date = current_signing_timestamp();
-        self.show_extra_fields = self.extra_fields_filled_count() > 0;
-    }
-
-    fn extra_fields_filled_count(&self) -> usize {
-        usize::from(!self.organization.trim().is_empty())
-            + usize::from(!self.certificate.trim().is_empty())
-            + usize::from(!self.validity.trim().is_empty())
-            + usize::from(!self.issuer.trim().is_empty())
-            + usize::from(!self.note.trim().is_empty())
+        self.sync_auto_profile_name();
     }
 
     const fn is_field_visible(&self, field: StampFieldToggle) -> bool {
@@ -499,6 +615,24 @@ impl PdfSignCreatorState {
             StampFieldToggle::Validity => self.show_validity,
             StampFieldToggle::Issuer => self.show_issuer,
             StampFieldToggle::Note => self.show_note,
+        }
+    }
+
+    pub(super) fn field_has_value(&self, field: StampFieldToggle) -> bool {
+        let auto_cert = self.pending_create_pfx && !self.has_attached_pfx();
+        match field {
+            StampFieldToggle::Owner => !self.owner.trim().is_empty(),
+            StampFieldToggle::Position => !self.position.trim().is_empty(),
+            StampFieldToggle::Organization => !self.organization.trim().is_empty(),
+            StampFieldToggle::Date => true,
+            StampFieldToggle::Certificate => auto_cert || !self.certificate.trim().is_empty(),
+            StampFieldToggle::Validity => auto_cert || !self.validity.trim().is_empty(),
+            StampFieldToggle::Issuer => {
+                !self.issuer.trim().is_empty()
+                    || (auto_cert
+                        && (!self.organization.trim().is_empty() || !self.owner.trim().is_empty()))
+            }
+            StampFieldToggle::Note => !self.note.trim().is_empty(),
         }
     }
 
@@ -533,10 +667,27 @@ impl PdfSignCreatorState {
         }
     }
 
-    fn preview_stamp_fields(&self) -> StampFields {
+    fn preview_stamp_fields(&self, lang: ResolvedLanguage) -> StampFields {
         let mut fields = self.stamp_fields();
         if self.include_signed_date {
             fields.signed_date.clone_from(&self.preview_signed_date);
+        }
+        if self.pending_create_pfx && !self.has_attached_pfx() {
+            if fields.certificate.trim().is_empty() {
+                fields.certificate = t!("sign.preview_cert_auto").into_owned();
+            }
+            if fields.validity.trim().is_empty() {
+                fields.validity = preview_validity_range(
+                    &self.preview_signed_date,
+                    self.cert_validity_years.clamp(1, 10),
+                    lang == ResolvedLanguage::Ru,
+                );
+            }
+            if fields.issuer.trim().is_empty() {
+                let issuer = self.organization.trim();
+                fields.issuer =
+                    if issuer.is_empty() { self.owner.trim() } else { issuer }.to_string();
+            }
         }
         fields
     }
@@ -561,7 +712,7 @@ impl PdfSignCreatorState {
     }
 
     pub(crate) fn refresh_stamp_preview(&mut self, lang: ResolvedLanguage) {
-        let fields = self.preview_stamp_fields();
+        let fields = self.preview_stamp_fields(lang);
         let facsimile = self.render_optional_facsimile();
         if let Ok(frame) = render_stamp_rgba(&fields, active_stamp_labels(lang), facsimile.as_ref())
         {
@@ -578,98 +729,29 @@ pub(super) fn wrap_msg(msg: PdfSignCreatorMessage) -> Message {
     Message::PdfSign(PdfSignMessage::Creator(msg))
 }
 
-fn msg_name(val: String) -> Message {
-    wrap_msg(PdfSignCreatorMessage::NameChanged(val))
-}
-
-fn view_image_tab<'a>(
-    creator: &'a PdfSignCreatorState,
-    ui: &UiTheme,
-    modal_height: f32,
-    busy: bool,
-) -> Element<'a, Message> {
-    let preview_height = if modal_height < 520.0 {
-        ui.tokens.scaled(120.0)
-    } else {
-        ui.tokens.scaled(156.0)
-    };
-    let border_col = ui.palette.border.to_iced();
-    let mut content = column![
-        text(t!("sign.image_hint").into_owned())
-            .size(ui.tokens.text.micro)
-            .color(ui.palette.text_muted.to_iced()),
-        action_button(
-            ui,
-            t!("sign.pick_image_btn"),
-            Some(IconName::FolderOpen),
-            ButtonTone::Secondary,
-            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::PickProfileImageStart)),
-        ),
-    ]
-    .spacing(8);
-    if let Some(handle) = &creator.image_preview_handle {
-        content = content.push(
-            container(
-                ImageWidget::new(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(preview_height))
-                    .content_fit(ContentFit::Contain),
-            )
-            .width(Length::Fill)
-            .padding(8.0)
-            .align_x(Horizontal::Center)
-            .align_y(Vertical::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::WHITE)),
-                border: Border {
-                    color: border_col,
-                    width: 1.0,
-                    radius: 6.0.into(),
-                },
-                ..container::Style::default()
-            }),
-        );
-    }
-    content.into()
-}
-
 fn view_creator_body<'a>(
     creator: &'a PdfSignCreatorState,
     ui: &UiTheme,
-    modal_height: f32,
     busy: bool,
 ) -> Element<'a, Message> {
-    let tab_opts = [
-        SegmentedOption::new(CreatorTab::Stamp, t!("sign.tab_stamp")),
-        SegmentedOption::new(CreatorTab::Draw, t!("sign.tab_draw")),
-        SegmentedOption::new(CreatorTab::Image, t!("sign.tab_image")),
-    ];
-    let name_ph = t!("sign.profile_name_ph").into_owned();
-    let active_body = match creator.tab {
-        CreatorTab::Stamp => view_stamp_tab(creator, ui, modal_height, busy),
-        CreatorTab::Draw => view_draw_tab(creator, ui, modal_height),
-        CreatorTab::Image => view_image_tab(creator, ui, modal_height, busy),
-    };
-    let mut content = iced::widget::Column::new()
-        .spacing(10)
-        .push(segmented_control(ui, &tab_opts, &creator.tab, |tab| {
-            wrap_msg(PdfSignCreatorMessage::SetTab(tab))
-        }))
-        .push(labeled_field(
+    let mut content = Column::new().spacing(10);
+    if creator.editing_id.is_some() {
+        let editor_opts = [
+            SegmentedOption::new(EditorTab::DataAndCert, t!("sign.editor_tab_data")),
+            SegmentedOption::new(EditorTab::Appearance, t!("sign.editor_tab_appearance")),
+        ];
+        content = content.push(segmented_control(
             ui,
-            "sign.profile_name",
-            &creator.profile_name,
-            &name_ph,
-            msg_name,
-        ))
-        .push(view_cert_section(creator, ui, busy))
-        .push(active_body);
-    if !creator.has_attached_pfx() {
-        content = content.push(
-            text(t!("sign.visual_only_note").into_owned())
-                .size(ui.tokens.text.micro)
-                .color(ui.palette.text_muted.to_iced()),
-        );
+            &editor_opts,
+            &creator.editor_tab,
+            |tab| wrap_msg(PdfSignCreatorMessage::SetEditorTab(tab)),
+        ));
+        content = content.push(view_editor_data_tab(creator, ui, busy));
+    } else {
+        content = content.push(match creator.step {
+            WizardStep::Scenario => view_scenario_step(creator, ui),
+            WizardStep::Details | WizardStep::Appearance => view_details_step(creator, ui, busy),
+        });
     }
     if let Some(err) = &creator.error {
         content = content.push(
@@ -681,6 +763,80 @@ fn view_creator_body<'a>(
     content.into()
 }
 
+fn view_creator_footer<'a>(
+    creator: &'a PdfSignCreatorState,
+    ui: &UiTheme,
+    busy: bool,
+) -> Element<'a, Message> {
+    let mut footer = Row::new()
+        .width(Length::Fill)
+        .spacing(8)
+        .align_y(Vertical::Center);
+    if creator.editing_id.is_some() {
+        let label = if creator.generating_pfx {
+            t!("sign.generating_pfx").into_owned()
+        } else {
+            t!("file.save").into_owned()
+        };
+        return footer
+            .push(Space::new().width(Length::Fill))
+            .push(action_button(
+                ui,
+                label,
+                Some(IconName::Save),
+                ButtonTone::Primary,
+                (!busy).then(|| wrap_msg(PdfSignCreatorMessage::Save)),
+            ))
+            .into();
+    }
+    match creator.step {
+        WizardStep::Scenario => {
+            footer = footer.push(action_button(
+                ui,
+                t!("sign.wizard_import_pc_btn"),
+                Some(IconName::FolderOpen),
+                ButtonTone::Ghost,
+                (!busy).then(|| wrap_msg(PdfSignCreatorMessage::ImportBundleFromWizard)),
+            ));
+        }
+        WizardStep::Details | WizardStep::Appearance => {
+            footer = footer.push(action_button(
+                ui,
+                t!("sign.wizard_back_btn"),
+                Some(IconName::ChevronLeft),
+                ButtonTone::Secondary,
+                (!busy).then(|| wrap_msg(PdfSignCreatorMessage::PrevStep)),
+            ));
+        }
+    }
+    footer = footer.push(Space::new().width(Length::Fill));
+    let (primary_label, primary_icon, primary_msg) = match creator.step {
+        WizardStep::Scenario | WizardStep::Details => (
+            t!("sign.wizard_next_btn").into_owned(),
+            Some(IconName::ChevronRight),
+            PdfSignCreatorMessage::NextStep,
+        ),
+        WizardStep::Appearance => (
+            if creator.generating_pfx {
+                t!("sign.generating_pfx").into_owned()
+            } else {
+                t!("sign.create_action_btn").into_owned()
+            },
+            Some(IconName::Check),
+            PdfSignCreatorMessage::Save,
+        ),
+    };
+    footer
+        .push(action_button(
+            ui,
+            primary_label,
+            primary_icon,
+            ButtonTone::Primary,
+            (!busy).then(|| wrap_msg(primary_msg)),
+        ))
+        .into()
+}
+
 #[must_use]
 pub fn view_pdf_sign_creator_dialog<'a>(
     creator: &'a PdfSignCreatorState,
@@ -688,59 +844,60 @@ pub fn view_pdf_sign_creator_dialog<'a>(
     window_size: Size,
     busy: bool,
 ) -> Element<'a, Message> {
+    let is_appearance = if creator.editing_id.is_some() {
+        creator.editor_tab == EditorTab::Appearance
+    } else {
+        creator.step == WizardStep::Appearance
+    };
+    let wide_split =
+        is_appearance && creator.tab != CreatorTab::Draw && window_size.width >= ui.tokens.scaled(820.0);
+    let target_width = if wide_split { 860.0 } else { 600.0 };
     let modal_width = ui
         .tokens
-        .scaled(600.0)
+        .scaled(target_width)
         .min((window_size.width - 32.0).max(320.0));
     let modal_height = ui
         .tokens
         .scaled(640.0)
         .min((window_size.height - 32.0).max(260.0));
-    let content = view_creator_body(creator, ui, modal_height, busy);
-    let (title_key, primary_key, primary_icon) = if creator.editing_id.is_some() {
-        ("sign.editor_title", "file.save", IconName::Save)
+    let content = if is_appearance {
+        view_appearance_screen(creator, ui, modal_height, wide_split, busy)
     } else {
-        (
-            "sign.creator_title",
-            "sign.create_action_btn",
-            IconName::Check,
+        view_creator_body(creator, ui, busy)
+    };
+    let title = if creator.editing_id.is_some() {
+        t!("sign.editor_title").into_owned()
+    } else {
+        let step_num = match creator.step {
+            WizardStep::Scenario => 1,
+            WizardStep::Details => 2,
+            WizardStep::Appearance => 3,
+        };
+        format!(
+            "{} · {} {step_num}/3",
+            t!("sign.creator_title"),
+            t!("sign.wizard_step_label")
         )
     };
-    let header_actions = row![
-        action_button(
-            ui,
-            t!("edit.cancel"),
-            None,
-            ButtonTone::Secondary,
-            Some(wrap_msg(PdfSignCreatorMessage::Close)),
-        ),
-        action_button(
-            ui,
-            t!(primary_key),
-            Some(primary_icon),
-            ButtonTone::Primary,
-            (!busy).then(|| wrap_msg(PdfSignCreatorMessage::Save)),
-        ),
-    ]
-    .spacing(6)
-    .align_y(Vertical::Center);
 
-    modal_dialog_custom(
-        ui,
-        ModalDialogSpec {
-            title: t!(title_key).into_owned(),
-            title_icon: Some(IconName::Check),
-            header_actions: Some(header_actions.into()),
-            body: content,
-            footer: None,
-            on_close: Some((
-                wrap_msg(PdfSignCreatorMessage::Close),
-                t!("btn.close").into_owned(),
-            )),
-            max_width: Some(modal_width),
-            max_height: Some(modal_height),
-        },
-    )
+    let spec = ModalDialogSpec {
+        title,
+        title_icon: Some(IconName::Check),
+        header_actions: None,
+        body: content,
+        footer: Some(view_creator_footer(creator, ui, busy)),
+        on_close: Some((
+            wrap_msg(PdfSignCreatorMessage::Close),
+            t!("btn.close").into_owned(),
+        )),
+        max_width: Some(modal_width),
+        max_height: Some(modal_height),
+    };
+    if is_appearance {
+        spec.view_fixed_body(ui)
+    } else {
+        modal_dialog_custom(ui, spec)
+    }
 }
 
 fn apply_draw_message(creator: &mut PdfSignCreatorState, msg: &PdfSignCreatorMessage) {
@@ -785,6 +942,60 @@ fn toggle_stamp_field(creator: &mut PdfSignCreatorState, field: StampFieldToggle
     }
 }
 
+fn apply_stamp_text_message(
+    creator: &mut PdfSignCreatorState,
+    msg: &PdfSignCreatorMessage,
+) -> Option<bool> {
+    match msg {
+        PdfSignCreatorMessage::NameChanged(val) => {
+            creator.profile_name_manual = !val.trim().is_empty();
+            creator.profile_name.clone_from(val);
+            Some(false)
+        }
+        PdfSignCreatorMessage::TitleTopChanged(val) => {
+            creator.title_top.clone_from(val);
+            creator.active_preset = None;
+            Some(true)
+        }
+        PdfSignCreatorMessage::TitleSubChanged(val) => {
+            creator.title_sub.clone_from(val);
+            creator.active_preset = None;
+            Some(true)
+        }
+        PdfSignCreatorMessage::OwnerChanged(val) => {
+            creator.owner.clone_from(val);
+            creator.sync_auto_profile_name();
+            Some(true)
+        }
+        PdfSignCreatorMessage::PositionChanged(val) => {
+            creator.position.clone_from(val);
+            Some(true)
+        }
+        PdfSignCreatorMessage::OrganizationChanged(val) => {
+            creator.organization.clone_from(val);
+            creator.sync_auto_profile_name();
+            Some(true)
+        }
+        PdfSignCreatorMessage::CertificateChanged(val) => {
+            creator.certificate.clone_from(val);
+            Some(true)
+        }
+        PdfSignCreatorMessage::ValidityChanged(val) => {
+            creator.validity.clone_from(val);
+            Some(true)
+        }
+        PdfSignCreatorMessage::IssuerChanged(val) => {
+            creator.issuer.clone_from(val);
+            Some(true)
+        }
+        PdfSignCreatorMessage::NoteChanged(val) => {
+            creator.note.clone_from(val);
+            Some(true)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn apply_creator_field_message(
     creator: &mut PdfSignCreatorState,
     msg: PdfSignCreatorMessage,
@@ -793,7 +1004,18 @@ pub(super) fn apply_creator_field_message(
     if let Some(refresh) = apply_cert_message(creator, &msg, lang) {
         return refresh;
     }
+    if let Some(refresh) = apply_stamp_text_message(creator, &msg) {
+        return refresh;
+    }
     match msg {
+        PdfSignCreatorMessage::SelectScenario(scenario) => {
+            creator.apply_scenario(scenario, lang);
+            true
+        }
+        PdfSignCreatorMessage::SetEditorTab(tab) => {
+            creator.editor_tab = tab;
+            tab == EditorTab::Appearance && creator.tab == CreatorTab::Stamp
+        }
         PdfSignCreatorMessage::SetTab(tab) => {
             creator.tab = tab;
             tab == CreatorTab::Stamp
@@ -805,55 +1027,9 @@ pub(super) fn apply_creator_field_message(
             creator.active_preset = Some(preset);
             true
         }
-        PdfSignCreatorMessage::NameChanged(val) => {
-            creator.profile_name = val;
-            false
-        }
-        PdfSignCreatorMessage::TitleTopChanged(val) => {
-            creator.title_top = val;
-            creator.active_preset = None;
-            true
-        }
-        PdfSignCreatorMessage::TitleSubChanged(val) => {
-            creator.title_sub = val;
-            creator.active_preset = None;
-            true
-        }
-        PdfSignCreatorMessage::OwnerChanged(val) => {
-            creator.owner = val;
-            true
-        }
-        PdfSignCreatorMessage::PositionChanged(val) => {
-            creator.position = val;
-            true
-        }
-        PdfSignCreatorMessage::OrganizationChanged(val) => {
-            creator.organization = val;
-            true
-        }
-        PdfSignCreatorMessage::CertificateChanged(val) => {
-            creator.certificate = val;
-            true
-        }
-        PdfSignCreatorMessage::ValidityChanged(val) => {
-            creator.validity = val;
-            true
-        }
-        PdfSignCreatorMessage::IssuerChanged(val) => {
-            creator.issuer = val;
-            true
-        }
-        PdfSignCreatorMessage::NoteChanged(val) => {
-            creator.note = val;
-            true
-        }
         PdfSignCreatorMessage::ToggleField(field) => {
             toggle_stamp_field(creator, field);
             true
-        }
-        PdfSignCreatorMessage::ToggleExtraFields => {
-            creator.show_extra_fields = !creator.show_extra_fields;
-            false
         }
         PdfSignCreatorMessage::SetColorHex(hex) => {
             creator.color_hex_input.clone_from(&hex);
@@ -877,6 +1053,7 @@ pub(super) fn apply_creator_field_message(
             true
         }
         PdfSignCreatorMessage::ClearFacsimile => {
+            creator.imported_facsimile_path = None;
             if creator.imported_facsimile.take().is_none() {
                 creator.strokes.clear();
             }
@@ -900,21 +1077,22 @@ mod tests {
     use kadrj_viewer::RgbaFrame;
 
     use super::{
-        PdfSignCreatorState, StampFieldToggle, StampFontPreset, StampPreset, parse_exact_hex_color,
-        toggle_stamp_field,
+        CreatorScenario, PdfSignCreatorState, StampFieldToggle, StampFontPreset, StampPreset,
+        auto_profile_name, parse_exact_hex_color, toggle_stamp_field,
     };
 
     #[test]
     fn creator_builds_localized_stamp_fields_and_preview() {
         let mut state = PdfSignCreatorState::new_for_language(ResolvedLanguage::Ru);
         assert!(state.preview_handle.is_some());
+        assert_eq!(state.template, StampTemplate::Gost);
+        assert!(state.include_signed_date);
         let (top, sub) = StampPreset::SimpleSign.header_lines(ResolvedLanguage::Ru);
         state.title_top = top.to_string();
         state.title_sub = sub.to_string();
         state.owner = "Иванов Иван Иванович".to_string();
         state.position = "Руководитель".to_string();
         state.certificate = "1a111aaa000000000011".to_string();
-        toggle_stamp_field(&mut state, StampFieldToggle::Date);
         toggle_stamp_field(&mut state, StampFieldToggle::Position);
         state.font_scale_pct = StampFontPreset::Large.scale_pct();
         state.color_hex = parse_exact_hex_color("2a4b8d").unwrap();
@@ -940,13 +1118,14 @@ mod tests {
         assert_eq!(parse_exact_hex_color("#123"), None);
         assert_eq!(fields.certificate, "1a111aaa000000000011");
         assert_eq!(fields.template, StampTemplate::Gost);
-        let preview_fields = state.preview_stamp_fields();
+        let preview_fields = state.preview_stamp_fields(ResolvedLanguage::Ru);
         assert_ne!(preview_fields.signed_date, "");
     }
 
     #[test]
     fn editor_restores_existing_stamp_profile_and_expands_extra_fields() {
         let mut draft = PdfSignCreatorState::new_for_language(ResolvedLanguage::Ru);
+        draft.apply_scenario(CreatorScenario::VisualOnly, ResolvedLanguage::Ru);
         draft.owner = "Петров П.П.".to_string();
         draft.organization = "Организация № 2".to_string();
         draft.certificate = "abcdef012345".to_string();
@@ -981,7 +1160,8 @@ mod tests {
         assert!(loaded.include_signed_date);
         assert!(!loaded.show_organization);
         assert_eq!(loaded.font_scale_pct, 130);
-        assert!(loaded.show_extra_fields);
+        assert!(loaded.field_has_value(StampFieldToggle::Owner));
+        assert!(!loaded.field_has_value(StampFieldToggle::Note));
         assert!(loaded.imported_facsimile.is_some());
         assert_eq!(loaded.active_preset, Some(StampPreset::CopyTrue));
         assert!(loaded.preview_handle.is_some());
@@ -1014,5 +1194,30 @@ mod tests {
         assert_eq!(state.certificate, "abcdef12");
         assert_eq!(state.validity, "01.01.2026 – 01.01.2029");
         assert!(state.include_signed_date);
+        assert_eq!(state.profile_name, "Jane Doe — Existing Org");
+    }
+
+    #[test]
+    fn auto_profile_name_formats_fio_and_organization() {
+        assert_eq!(
+            auto_profile_name("Иванов Иван Иванович", "МБОУ Школа № 7"),
+            "Иванов И.И. — МБОУ Школа № 7"
+        );
+        assert_eq!(auto_profile_name("Петров П.П.", ""), "Петров П.П.");
+        assert_eq!(auto_profile_name("", "Организация № 1"), "Организация № 1");
+        assert_eq!(auto_profile_name("   ", "   "), "");
+
+        let mut state = PdfSignCreatorState::new_for_language(ResolvedLanguage::Ru);
+        state.owner = "Иванов Иван Иванович".to_string();
+        state.organization = "Школа № 7".to_string();
+        state.sync_auto_profile_name();
+        assert_eq!(state.profile_name, "Иванов И.И. — Школа № 7");
+        let preview = state.preview_stamp_fields(ResolvedLanguage::Ru);
+        assert_ne!(preview.certificate, "");
+        assert_ne!(preview.validity, "");
+        assert_eq!(preview.issuer, "Школа № 7");
+        state.apply_scenario(CreatorScenario::VisualOnly, ResolvedLanguage::Ru);
+        assert!(!state.pending_create_pfx);
+        assert_eq!(state.template, StampTemplate::Classic);
     }
 }

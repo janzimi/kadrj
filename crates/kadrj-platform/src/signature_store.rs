@@ -22,8 +22,9 @@ pub const DEFAULT_STAMP_FONT_SCALE_PCT: u8 = 100;
 pub const MIN_STAMP_FONT_SCALE_PCT: u8 = 80;
 pub const MAX_STAMP_FONT_SCALE_PCT: u8 = 150;
 pub const SIGNATURE_BUNDLE_VERSION: u32 = 1;
+pub const SIGNATURE_LIBRARY_BUNDLE_VERSION: u32 = 2;
 
-const MAX_SIGNATURE_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SIGNATURE_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -209,6 +210,30 @@ impl Default for SignatureProfileBundle {
             pfx_base64: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignatureLibraryBundle {
+    pub version: u32,
+    pub profiles: Vec<SignatureProfileBundle>,
+}
+
+impl Default for SignatureLibraryBundle {
+    fn default() -> Self {
+        Self {
+            version: SIGNATURE_LIBRARY_BUNDLE_VERSION,
+            profiles: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureBundleEntryInfo {
+    pub name: String,
+    pub kind: SignatureKind,
+    pub template: Option<StampTemplate>,
+    pub has_pfx: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -418,6 +443,132 @@ fn decode_optional_pfx_base64(raw: Option<&str>) -> io::Result<Option<Vec<u8>>> 
     Ok(Some(bytes))
 }
 
+fn write_file_atomic(dest_path: &Path, bytes: &[u8], tmp_prefix: &str) -> io::Result<()> {
+    let parent = dest_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = SIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{tmp_prefix}.tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = replace_atomic(&tmp_path, dest_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+struct ValidatedBundleEntry {
+    name: String,
+    kind: SignatureKind,
+    default_width_ratio: f32,
+    stamp: Option<StampFields>,
+    image_bytes: Vec<u8>,
+    facsimile_bytes: Option<Vec<u8>>,
+    pfx_bytes: Option<Vec<u8>>,
+}
+
+fn validate_bundle_entry(
+    bundle: SignatureProfileBundle,
+    fallback_name: &str,
+) -> io::Result<ValidatedBundleEntry> {
+    let image_bytes = decode_base64(&bundle.image_png_base64)?;
+    if !image_bytes.starts_with(PNG_MAGIC) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "signature bundle image is not a valid PNG",
+        ));
+    }
+    let facsimile_bytes = match bundle.facsimile_png_base64.as_deref() {
+        Some(raw_b64) if !raw_b64.trim().is_empty() => {
+            let bytes = decode_base64(raw_b64)?;
+            if !bytes.starts_with(PNG_MAGIC) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "signature bundle facsimile is not a valid PNG",
+                ));
+            }
+            Some(bytes)
+        }
+        _ => None,
+    };
+    let pfx_bytes = decode_optional_pfx_base64(bundle.pfx_base64.as_deref())?;
+    let default_width_ratio = if bundle.default_width_ratio.is_finite() {
+        bundle
+            .default_width_ratio
+            .clamp(MIN_STAMP_WIDTH_RATIO, MAX_STAMP_WIDTH_RATIO)
+    } else {
+        DEFAULT_STAMP_WIDTH_RATIO
+    };
+    let name = if bundle.name.trim().is_empty() {
+        fallback_name.to_string()
+    } else {
+        bundle.name.trim().to_string()
+    };
+    Ok(ValidatedBundleEntry {
+        name,
+        kind: bundle.kind,
+        default_width_ratio,
+        stamp: bundle.stamp,
+        image_bytes,
+        facsimile_bytes,
+        pfx_bytes,
+    })
+}
+
+fn parse_bundle_file(src_path: &Path) -> io::Result<Vec<ValidatedBundleEntry>> {
+    if fs::metadata(src_path)?.len() > MAX_SIGNATURE_BUNDLE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "signature bundle exceeds maximum size",
+        ));
+    }
+    let raw = fs::read_to_string(src_path)?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let val: serde_json::Value = serde_json::from_str(clean)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let base_fallback = fallback_bundle_name(src_path, "profile");
+    if val
+        .get("profiles")
+        .and_then(serde_json::Value::as_array)
+        .is_some()
+    {
+        let library: SignatureLibraryBundle = serde_json::from_value(val)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if library.version == 0 || library.version > SIGNATURE_LIBRARY_BUNDLE_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported signature bundle version",
+            ));
+        }
+        if library.profiles.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "signature bundle contains no profiles",
+            ));
+        }
+        let mut out = Vec::with_capacity(library.profiles.len());
+        for (idx, item) in library.profiles.into_iter().enumerate() {
+            let fallback = format!("{base_fallback} {}", idx + 1);
+            out.push(validate_bundle_entry(item, &fallback)?);
+        }
+        return Ok(out);
+    }
+    let bundle: SignatureProfileBundle = serde_json::from_value(val)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    if bundle.version == 0 || bundle.version > SIGNATURE_BUNDLE_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported signature bundle version",
+        ));
+    }
+    Ok(vec![validate_bundle_entry(bundle, &base_fallback)?])
+}
+
 impl SignatureStore {
     #[must_use]
     pub fn default_dir_path() -> PathBuf {
@@ -576,20 +727,25 @@ impl SignatureStore {
         Ok(())
     }
 
-    pub fn export_profile_bundle(&self, id: &str, dest_path: &Path) -> io::Result<()> {
-        let profile = self.get(id).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "signature profile not found")
-        })?;
+    fn build_profile_bundle(
+        &self,
+        profile: &SignatureProfile,
+        include_pfx: bool,
+    ) -> io::Result<SignatureProfileBundle> {
         let image_bytes = fs::read(self.profile_image_path(profile))?;
         let facsimile_png_base64 = match self.profile_facsimile_path(profile) {
             Some(path) if path.exists() => Some(encode_base64(&fs::read(path)?)),
             _ => None,
         };
-        let pfx_base64 = match self.profile_pfx_path(profile) {
-            Some(path) if path.exists() => Some(encode_base64(&fs::read(path)?)),
-            _ => None,
+        let pfx_base64 = if include_pfx {
+            match self.profile_pfx_path(profile) {
+                Some(path) if path.exists() => Some(encode_base64(&fs::read(path)?)),
+                _ => None,
+            }
+        } else {
+            None
         };
-        let bundle = SignatureProfileBundle {
+        Ok(SignatureProfileBundle {
             version: SIGNATURE_BUNDLE_VERSION,
             name: profile.name.clone(),
             kind: profile.kind,
@@ -598,86 +754,20 @@ impl SignatureStore {
             image_png_base64: encode_base64(&image_bytes),
             facsimile_png_base64,
             pfx_base64,
-        };
-        let json = serde_json::to_string_pretty(&bundle)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        let parent = dest_path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let seq = SIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".kadrj-sig.tmp.{}.{seq}", std::process::id()));
-        if let Err(err) = fs::write(&tmp_path, json) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(err) = replace_atomic(&tmp_path, dest_path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        Ok(())
+        })
     }
 
-    pub fn import_profile_bundle(
+    fn install_validated_entry(
         &mut self,
-        src_path: &Path,
+        entry: ValidatedBundleEntry,
         new_id: String,
+        include_pfx: bool,
     ) -> io::Result<SignatureProfile> {
-        if fs::metadata(src_path)?.len() > MAX_SIGNATURE_BUNDLE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "signature bundle exceeds maximum size",
-            ));
-        }
-        let raw = fs::read_to_string(src_path)?;
-        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-        let bundle: SignatureProfileBundle = serde_json::from_str(clean)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-        if bundle.version == 0 || bundle.version > SIGNATURE_BUNDLE_VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported signature bundle version",
-            ));
-        }
-        let image_bytes = decode_base64(&bundle.image_png_base64)?;
-        if !image_bytes.starts_with(PNG_MAGIC) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "signature bundle image is not a valid PNG",
-            ));
-        }
-        let facsimile_bytes = match bundle.facsimile_png_base64.as_deref() {
-            Some(raw_b64) if !raw_b64.trim().is_empty() => {
-                let bytes = decode_base64(raw_b64)?;
-                if !bytes.starts_with(PNG_MAGIC) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "signature bundle facsimile is not a valid PNG",
-                    ));
-                }
-                Some(bytes)
-            }
-            _ => None,
-        };
-        let pfx_bytes = decode_optional_pfx_base64(bundle.pfx_base64.as_deref())?;
-        let width_ratio = if bundle.default_width_ratio.is_finite() {
-            bundle
-                .default_width_ratio
-                .clamp(MIN_STAMP_WIDTH_RATIO, MAX_STAMP_WIDTH_RATIO)
-        } else {
-            DEFAULT_STAMP_WIDTH_RATIO
-        };
-        let name = if bundle.name.trim().is_empty() {
-            fallback_bundle_name(src_path, &new_id)
-        } else {
-            bundle.name.trim().to_string()
-        };
         fs::create_dir_all(&self.dir)?;
         let image_file = format!("{new_id}.png");
         let image_path = self.dir.join(&image_file);
-        fs::write(&image_path, &image_bytes)?;
-        let facsimile_file = if let Some(fac_bytes) = facsimile_bytes {
+        fs::write(&image_path, &entry.image_bytes)?;
+        let facsimile_file = if let Some(fac_bytes) = entry.facsimile_bytes {
             let fac_name = format!("{new_id}_facsimile.png");
             if let Err(err) = fs::write(self.dir.join(&fac_name), &fac_bytes) {
                 let _ = fs::remove_file(&image_path);
@@ -687,7 +777,7 @@ impl SignatureStore {
         } else {
             None
         };
-        let pfx_path = if let Some(raw_pfx) = pfx_bytes {
+        let pfx_path = if include_pfx && let Some(raw_pfx) = entry.pfx_bytes {
             match self.save_profile_pfx(&new_id, &raw_pfx) {
                 Ok(rel_path) => Some(rel_path),
                 Err(err) => {
@@ -703,12 +793,12 @@ impl SignatureStore {
         };
         let profile = SignatureProfile {
             id: new_id,
-            name,
-            kind: bundle.kind,
+            name: entry.name,
+            kind: entry.kind,
             image_file,
             facsimile_file: facsimile_file.clone(),
-            default_width_ratio: width_ratio,
-            stamp: bundle.stamp,
+            default_width_ratio: entry.default_width_ratio,
+            stamp: entry.stamp,
             pfx_path: pfx_path.clone(),
         };
         if let Err(err) = self.upsert(profile.clone()) {
@@ -722,6 +812,113 @@ impl SignatureStore {
             return Err(err);
         }
         Ok(profile)
+    }
+
+    pub fn export_profile_bundle(&self, id: &str, dest_path: &Path) -> io::Result<()> {
+        self.export_profile_bundle_with_options(id, dest_path, true)
+    }
+
+    pub fn export_profile_bundle_with_options(
+        &self,
+        id: &str,
+        dest_path: &Path,
+        include_pfx: bool,
+    ) -> io::Result<()> {
+        let profile = self.get(id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "signature profile not found")
+        })?;
+        let bundle = self.build_profile_bundle(profile, include_pfx)?;
+        let json = serde_json::to_string_pretty(&bundle)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        write_file_atomic(dest_path, json.as_bytes(), "kadrj-sig")
+    }
+
+    pub fn export_library_bundle(&self, dest_path: &Path, include_pfx: bool) -> io::Result<usize> {
+        if self.profiles.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no signature profiles to export",
+            ));
+        }
+        let mut exported = Vec::with_capacity(self.profiles.len());
+        for profile in &self.profiles {
+            exported.push(self.build_profile_bundle(profile, include_pfx)?);
+        }
+        let count = exported.len();
+        let library = SignatureLibraryBundle {
+            version: SIGNATURE_LIBRARY_BUNDLE_VERSION,
+            profiles: exported,
+        };
+        let json = serde_json::to_string_pretty(&library)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        write_file_atomic(dest_path, json.as_bytes(), "kadrj-sig-lib")?;
+        Ok(count)
+    }
+
+    pub fn export_profile_pfx(&self, id: &str, dest_path: &Path) -> io::Result<()> {
+        let profile = self.get(id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "signature profile not found")
+        })?;
+        let pfx_path = self.profile_pfx_path(profile).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "signature profile has no PFX certificate",
+            )
+        })?;
+        let bytes = fs::read(&pfx_path)?;
+        write_file_atomic(dest_path, &bytes, "kadrj-pfx")
+    }
+
+    pub fn inspect_bundle(src_path: &Path) -> io::Result<Vec<SignatureBundleEntryInfo>> {
+        let entries = parse_bundle_file(src_path)?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| SignatureBundleEntryInfo {
+                name: entry.name,
+                kind: entry.kind,
+                template: entry.stamp.as_ref().map(|s| s.template),
+                has_pfx: entry.pfx_bytes.is_some(),
+            })
+            .collect())
+    }
+
+    pub fn import_bundle_selected<F>(
+        &mut self,
+        src_path: &Path,
+        selected_indices: &[usize],
+        include_pfx: bool,
+        mut next_id: F,
+    ) -> io::Result<Vec<SignatureProfile>>
+    where
+        F: FnMut() -> String,
+    {
+        let entries = parse_bundle_file(src_path)?;
+        let mut imported = Vec::new();
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if !selected_indices.contains(&idx) {
+                continue;
+            }
+            let profile = self.install_validated_entry(entry, next_id(), include_pfx)?;
+            imported.push(profile);
+        }
+        Ok(imported)
+    }
+
+    pub fn import_profile_bundle(
+        &mut self,
+        src_path: &Path,
+        new_id: String,
+    ) -> io::Result<SignatureProfile> {
+        let entry = parse_bundle_file(src_path)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "signature bundle contains no profiles",
+                )
+            })?;
+        self.install_validated_entry(entry, new_id, true)
     }
 }
 
@@ -983,6 +1180,103 @@ mod tests {
                 .import_profile_bundle(&bad_bundle, "sig_bad".to_string())
                 .is_err()
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_and_import_library_partial_and_raw_pfx() {
+        let seq = STORE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "kadrj_sig_lib_bundle_{}_{seq}",
+            std::process::id()
+        ));
+        let source_dir = root.join("src");
+        let target_dir = root.join("dst");
+        let _ = fs::remove_dir_all(&root);
+
+        let mut source_store = SignatureStore::load_from_dir(source_dir.clone());
+        let p_with_pfx = SignatureProfile {
+            id: "org_a".to_string(),
+            name: "Org A".to_string(),
+            kind: SignatureKind::Stamp,
+            image_file: "org_a.png".to_string(),
+            facsimile_file: None,
+            default_width_ratio: 0.28,
+            stamp: Some(StampFields {
+                template: StampTemplate::Gost,
+                ..StampFields::default()
+            }),
+            pfx_path: Some(PathBuf::from("org_a.pfx")),
+        };
+        let p_visual = SignatureProfile {
+            id: "org_b".to_string(),
+            name: "Org B".to_string(),
+            kind: SignatureKind::Drawn,
+            image_file: "org_b.png".to_string(),
+            facsimile_file: None,
+            default_width_ratio: 0.24,
+            stamp: None,
+            pfx_path: None,
+        };
+        let mut png_bytes = PNG_MAGIC.to_vec();
+        png_bytes.extend_from_slice(b"payload");
+        let fake_pfx = [0x30u8; 24];
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_store.profile_image_path(&p_with_pfx), &png_bytes).unwrap();
+        fs::write(source_store.profile_image_path(&p_visual), &png_bytes).unwrap();
+        source_store.save_profile_pfx("org_a", &fake_pfx).unwrap();
+        source_store.upsert(p_with_pfx).unwrap();
+        source_store.upsert(p_visual).unwrap();
+
+        let partial_path = root.join("partial.kadrj-sig.json");
+        source_store
+            .export_profile_bundle_with_options("org_a", &partial_path, false)
+            .unwrap();
+        let partial_info = SignatureStore::inspect_bundle(&partial_path).unwrap();
+        assert_eq!(partial_info.len(), 1);
+        assert_eq!(partial_info[0].template, Some(StampTemplate::Gost));
+        assert!(!partial_info[0].has_pfx);
+
+        let raw_pfx_out = root.join("exported.pfx");
+        source_store
+            .export_profile_pfx("org_a", &raw_pfx_out)
+            .unwrap();
+        assert_eq!(fs::read(&raw_pfx_out).unwrap(), fake_pfx);
+        assert!(
+            source_store
+                .export_profile_pfx("org_b", &root.join("missing.pfx"))
+                .is_err()
+        );
+
+        let lib_path = root.join("library.kadrj-sig.json");
+        assert_eq!(
+            source_store.export_library_bundle(&lib_path, true).unwrap(),
+            2
+        );
+        let lib_info = SignatureStore::inspect_bundle(&lib_path).unwrap();
+        assert_eq!(lib_info.len(), 2);
+        assert!(lib_info[0].has_pfx);
+        assert!(!lib_info[1].has_pfx);
+
+        let mut target_store = SignatureStore::load_from_dir(target_dir);
+        let mut counter = 0usize;
+        let mut next_id = || {
+            counter += 1;
+            format!("imp_{counter}")
+        };
+        let imported_no_pfx = target_store
+            .import_bundle_selected(&lib_path, &[0], false, &mut next_id)
+            .unwrap();
+        assert_eq!(imported_no_pfx.len(), 1);
+        assert_eq!(imported_no_pfx[0].pfx_path, None);
+
+        let imported_full = target_store
+            .import_bundle_selected(&lib_path, &[0, 1], true, &mut next_id)
+            .unwrap();
+        assert_eq!(imported_full.len(), 2);
+        assert!(imported_full[0].pfx_path.is_some());
+        assert_eq!(imported_full[1].pfx_path, None);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

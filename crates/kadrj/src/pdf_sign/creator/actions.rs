@@ -16,9 +16,9 @@ use kadrj_viewer::{
 use rust_i18n::t;
 
 use super::{
-    CertPanelMode, CreatorTab, DRAW_CANVAS_ASPECT, GeneratedPfxResult, PdfSignCreatorMessage,
-    PdfSignCreatorState, active_stamp_labels, apply_creator_field_message, format_cert_summary,
-    wrap_msg,
+    CertPanelMode, CreatorScenario, CreatorTab, DRAW_CANVAS_ASPECT, GeneratedPfxResult,
+    PdfSignCreatorMessage, PdfSignCreatorState, WizardStep, active_stamp_labels,
+    apply_creator_field_message, format_cert_summary, wrap_msg,
 };
 use crate::app::{KadrjApp, Message};
 
@@ -47,6 +47,7 @@ fn unlock_picked_pfx_in_creator(creator: &mut PdfSignCreatorState, lang: Resolve
             creator.apply_cert_info(&identity.info, lang);
             creator.attached_pfx_bytes = Some(bytes);
             creator.attached_pfx_password = Some(creator.cert_pass.clone());
+            creator.pending_create_pfx = false;
             creator.keep_existing_pfx = false;
             creator.cert_summary = Some(format_cert_summary(&identity.info));
             creator.close_cert_panel();
@@ -71,6 +72,7 @@ pub(super) fn apply_cert_message(
     match msg {
         PdfSignCreatorMessage::OpenCertWizard => {
             creator.cert_mode = CertPanelMode::CreatePfx;
+            creator.pending_create_pfx = true;
             if creator.owner.trim().is_empty() && !creator.profile_name.trim().is_empty() {
                 creator.owner.clone_from(&creator.profile_name);
             }
@@ -81,6 +83,7 @@ pub(super) fn apply_cert_message(
         }
         PdfSignCreatorMessage::CancelCertPanel => {
             if !creator.generating_pfx {
+                creator.pending_create_pfx = false;
                 creator.close_cert_panel();
             }
             Some(false)
@@ -107,6 +110,7 @@ pub(super) fn apply_cert_message(
         PdfSignCreatorMessage::DetachCert => {
             creator.attached_pfx_bytes = None;
             creator.attached_pfx_password = None;
+            creator.pending_create_pfx = false;
             creator.keep_existing_pfx = false;
             creator.cert_summary = None;
             creator.close_cert_panel();
@@ -116,16 +120,23 @@ pub(super) fn apply_cert_message(
     }
 }
 
+fn validate_new_pfx_fields(creator: &PdfSignCreatorState) -> Result<(), String> {
+    if creator.owner.trim().is_empty() {
+        return Err(t!("sign.cert_err_empty_owner").into_owned());
+    }
+    if creator.cert_pass != creator.cert_pass_confirm {
+        return Err(t!("sign.cert_err_pass_mismatch").into_owned());
+    }
+    Ok(())
+}
+
 fn start_generate_pfx(creator: &mut PdfSignCreatorState) -> Task<Message> {
     if creator.generating_pfx {
         return Task::none();
     }
-    if creator.owner.trim().is_empty() {
-        creator.cert_error = Some(t!("sign.cert_err_empty_owner").into_owned());
-        return Task::none();
-    }
-    if creator.cert_pass != creator.cert_pass_confirm {
-        creator.cert_error = Some(t!("sign.cert_err_pass_mismatch").into_owned());
+    if let Err(err) = validate_new_pfx_fields(creator) {
+        creator.cert_error = Some(err.clone());
+        creator.error = Some(err);
         return Task::none();
     }
     let params = SelfSignedCertParams {
@@ -138,6 +149,7 @@ fn start_generate_pfx(creator: &mut PdfSignCreatorState) -> Task<Message> {
     };
     let password = creator.cert_pass.clone();
     creator.generating_pfx = true;
+    creator.pending_save_after_pfx = true;
     creator.cert_error = None;
     Task::perform(
         async move {
@@ -241,7 +253,9 @@ fn pick_file_task(
 impl KadrjApp {
     pub(crate) fn open_pdf_sign_creator(&mut self) {
         let lang = self.config.resolved_language();
-        self.pdf_sign.creator = Some(PdfSignCreatorState::new_for_language(lang));
+        let mut state = PdfSignCreatorState::new_for_language(lang);
+        state.remove_white_bg = self.pdf_sign.import_remove_white_bg;
+        self.pdf_sign.creator = Some(state);
     }
 
     pub(crate) fn open_pdf_sign_editor(&mut self, profile_id: &str) {
@@ -264,12 +278,10 @@ impl KadrjApp {
                     .profile_facsimile_path(&profile)
                     .and_then(|path| load_signature_png(&path).ok())
             });
-        self.pdf_sign.creator = Some(PdfSignCreatorState::from_existing_profile(
-            &profile,
-            existing_frame,
-            facsimile,
-            lang,
-        ));
+        let mut state =
+            PdfSignCreatorState::from_existing_profile(&profile, existing_frame, facsimile, lang);
+        state.remove_white_bg = self.pdf_sign.import_remove_white_bg;
+        self.pdf_sign.creator = Some(state);
     }
 
     pub(crate) fn handle_pdf_sign_creator_escape(&mut self) {
@@ -278,6 +290,9 @@ impl KadrjApp {
                 return;
             }
             if creator.cert_mode != CertPanelMode::None {
+                if creator.editing_id.is_some() {
+                    creator.pending_create_pfx = false;
+                }
                 creator.close_cert_panel();
                 return;
             }
@@ -377,7 +392,30 @@ impl KadrjApp {
         }
     }
 
-    fn save_pdf_sign_creator(&mut self) {
+    fn save_pdf_sign_creator(&mut self) -> Task<Message> {
+        let lang = self.config.resolved_language();
+        let Some(creator) = self.pdf_sign.creator.as_ref() else {
+            return Task::none();
+        };
+        if creator.generating_pfx {
+            return Task::none();
+        }
+        if let Err(err) = render_creator_output(creator, lang) {
+            self.set_creator_error(err);
+            return Task::none();
+        }
+        if creator.pending_create_pfx && creator.attached_pfx_bytes.is_none() {
+            return self
+                .pdf_sign
+                .creator
+                .as_mut()
+                .map_or_else(Task::none, start_generate_pfx);
+        }
+        self.finish_save_pdf_sign_creator();
+        Task::none()
+    }
+
+    fn finish_save_pdf_sign_creator(&mut self) {
         let lang = self.config.resolved_language();
         let Some(creator) = self.pdf_sign.creator.as_ref() else {
             return;
@@ -488,6 +526,7 @@ impl KadrjApp {
                 creator.apply_cert_info(&identity.info, lang);
                 creator.attached_pfx_bytes = Some(bytes);
                 creator.attached_pfx_password = Some(String::new());
+                creator.pending_create_pfx = false;
                 creator.keep_existing_pfx = false;
                 creator.cert_summary = Some(format_cert_summary(&identity.info));
                 creator.close_cert_panel();
@@ -547,11 +586,17 @@ impl KadrjApp {
         let Some(src_path) = picked else {
             return;
         };
-        let remove_bg = self.pdf_sign.import_remove_white_bg;
+        let remove_bg = self
+            .pdf_sign
+            .creator
+            .as_ref()
+            .map_or(self.pdf_sign.import_remove_white_bg, |c| c.remove_white_bg);
         match prepare_image_signature_rgba(&src_path, remove_bg) {
             Ok(frame) => {
                 if let Some(creator) = self.pdf_sign.creator.as_mut() {
                     creator.imported_facsimile = Some(frame);
+                    creator.imported_facsimile_path = Some(src_path);
+                    creator.strokes.clear();
                     creator.error = None;
                     creator.refresh_stamp_preview(lang);
                 }
@@ -567,15 +612,40 @@ impl KadrjApp {
         let Some(src_path) = picked else {
             return;
         };
-        let remove_bg = self.pdf_sign.import_remove_white_bg;
+        let remove_bg = self
+            .pdf_sign
+            .creator
+            .as_ref()
+            .map_or(self.pdf_sign.import_remove_white_bg, |c| c.remove_white_bg);
         match prepare_image_signature_rgba(&src_path, remove_bg) {
             Ok(frame) => {
                 if let Some(creator) = self.pdf_sign.creator.as_mut() {
                     creator.set_imported_image(frame);
+                    creator.imported_image_path = Some(src_path);
                     creator.error = None;
                 }
             }
             Err(err) => self.set_creator_error(err.to_string()),
+        }
+    }
+
+    fn toggle_creator_remove_white_bg(&mut self, lang: ResolvedLanguage) {
+        self.pdf_sign.import_remove_white_bg = !self.pdf_sign.import_remove_white_bg;
+        let remove_bg = self.pdf_sign.import_remove_white_bg;
+        let Some(creator) = self.pdf_sign.creator.as_mut() else {
+            return;
+        };
+        creator.remove_white_bg = remove_bg;
+        if let Some(img_path) = creator.imported_image_path.clone()
+            && let Ok(frame) = prepare_image_signature_rgba(&img_path, remove_bg)
+        {
+            creator.set_imported_image(frame);
+        }
+        if let Some(fac_path) = creator.imported_facsimile_path.clone()
+            && let Ok(frame) = prepare_image_signature_rgba(&fac_path, remove_bg)
+        {
+            creator.imported_facsimile = Some(frame);
+            creator.refresh_stamp_preview(lang);
         }
     }
 
@@ -588,21 +658,65 @@ impl KadrjApp {
             return;
         };
         creator.generating_pfx = false;
+        let finish_save = std::mem::take(&mut creator.pending_save_after_pfx);
         match result {
             Ok(boxed) => {
                 let generated = *boxed;
                 creator.apply_cert_info(&generated.info, lang);
                 creator.attached_pfx_bytes = Some(generated.pfx_bytes);
                 creator.attached_pfx_password = Some(generated.password);
+                creator.pending_create_pfx = false;
                 creator.keep_existing_pfx = false;
                 creator.cert_summary = Some(format_cert_summary(&generated.info));
                 creator.close_cert_panel();
                 creator.refresh_stamp_preview(lang);
+                if finish_save {
+                    self.finish_save_pdf_sign_creator();
+                }
             }
             Err(err) => {
+                creator.error = Some(err.clone());
                 creator.cert_error = Some(err);
             }
         }
+    }
+
+    fn advance_creator_wizard_step(&mut self, lang: ResolvedLanguage) {
+        let Some(creator) = self.pdf_sign.creator.as_mut() else {
+            return;
+        };
+        creator.error = None;
+        creator.cert_error = None;
+        match creator.step {
+            WizardStep::Scenario => {
+                creator.step = WizardStep::Details;
+            }
+            WizardStep::Details => {
+                if creator.scenario == CreatorScenario::NewPfx
+                    && creator.attached_pfx_bytes.is_none()
+                    && let Err(err) = validate_new_pfx_fields(creator)
+                {
+                    creator.cert_error = Some(err.clone());
+                    creator.error = Some(err);
+                    return;
+                }
+                creator.step = WizardStep::Appearance;
+                creator.refresh_stamp_preview(lang);
+            }
+            WizardStep::Appearance => {}
+        }
+    }
+
+    fn step_back_creator_wizard(&mut self) {
+        let Some(creator) = self.pdf_sign.creator.as_mut() else {
+            return;
+        };
+        creator.error = None;
+        creator.cert_error = None;
+        creator.step = match creator.step {
+            WizardStep::Scenario | WizardStep::Details => WizardStep::Scenario,
+            WizardStep::Appearance => WizardStep::Details,
+        };
     }
 
     fn start_creator_file_picker(
@@ -629,15 +743,19 @@ impl KadrjApp {
                 self.pdf_sign.creator = None;
                 Task::none()
             }
-            PdfSignCreatorMessage::Save => {
-                self.save_pdf_sign_creator();
+            PdfSignCreatorMessage::NextStep => {
+                self.advance_creator_wizard_step(lang);
                 Task::none()
             }
-            PdfSignCreatorMessage::GeneratePfxConfirm => self
-                .pdf_sign
-                .creator
-                .as_mut()
-                .map_or_else(Task::none, start_generate_pfx),
+            PdfSignCreatorMessage::PrevStep => {
+                self.step_back_creator_wizard();
+                Task::none()
+            }
+            PdfSignCreatorMessage::ImportBundleFromWizard => {
+                self.pdf_sign.creator = None;
+                self.start_import_signature_profile()
+            }
+            PdfSignCreatorMessage::Save => self.save_pdf_sign_creator(),
             PdfSignCreatorMessage::PfxGenerated(result) => {
                 self.handle_pfx_generated(result, lang);
                 Task::none()
@@ -658,6 +776,10 @@ impl KadrjApp {
             ),
             PdfSignCreatorMessage::PickProfileImagePicked(gen_id, picked) => {
                 self.handle_pick_profile_image_picked(gen_id, picked);
+                Task::none()
+            }
+            PdfSignCreatorMessage::ToggleRemoveWhiteBg => {
+                self.toggle_creator_remove_white_bg(lang);
                 Task::none()
             }
             PdfSignCreatorMessage::PickPfxStart => self.start_creator_file_picker(

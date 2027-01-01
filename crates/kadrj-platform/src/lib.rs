@@ -57,7 +57,8 @@ pub use notification_config::{
 };
 pub use signature_store::{
     DEFAULT_STAMP_FONT_SCALE_PCT, DEFAULT_STAMP_WIDTH_RATIO, MAX_STAMP_FONT_SCALE_PCT,
-    MIN_STAMP_FONT_SCALE_PCT, SIGNATURE_BUNDLE_VERSION, SignatureConfig, SignatureKind,
+    MIN_STAMP_FONT_SCALE_PCT, SIGNATURE_BUNDLE_VERSION, SIGNATURE_LIBRARY_BUNDLE_VERSION,
+    SignatureBundleEntryInfo, SignatureConfig, SignatureKind, SignatureLibraryBundle,
     SignatureProfile, SignatureProfileBundle, SignatureStore, StampFields, StampTemplate,
     current_signing_timestamp, default_signed_copy_suffix,
 };

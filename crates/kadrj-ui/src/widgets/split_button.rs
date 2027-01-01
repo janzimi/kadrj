@@ -156,7 +156,7 @@ pub fn split_dropdown_button<'a, Message: Clone + 'a>(
     let theme_copy = *ui;
     let radius = ui.tokens.radius.sm;
     let height = ui.tokens.control.height_md;
-    let menu_enabled = on_primary.is_some() && !items.is_empty();
+    let menu_enabled = !items.is_empty();
     let (_, primary_fg, _) = button_colors(
         ui,
         tone,

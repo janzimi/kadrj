@@ -60,9 +60,7 @@ pub enum PdfSignMessage {
     RequestDeleteProfile(String),
     CancelDeleteProfile,
     ConfirmDeleteProfile(String),
-    ImportImageStart,
-    ImportImagePicked(u64, Option<PathBuf>),
-    ToggleImportRemoveWhiteBg,
+    ProfileFilterChanged(String),
     ExportProfileStart(String),
     ExportProfilePicked(u64, String, Option<PathBuf>),
     ImportProfileStart,
@@ -110,6 +108,7 @@ pub(crate) struct PdfSignState {
     store_loaded: bool,
     pub(crate) store: SignatureStore,
     pub(crate) active_profile_id: Option<String>,
+    pub(crate) profile_filter: String,
     pub(crate) frames: HashMap<String, RgbaFrame>,
     pub(crate) facsimiles: HashMap<String, RgbaFrame>,
     pub(crate) handles: HashMap<String, ImageHandle>,
@@ -137,6 +136,7 @@ impl Default for PdfSignState {
             store_loaded: false,
             store: SignatureStore::empty_default(),
             active_profile_id: None,
+            profile_filter: String::new(),
             frames: HashMap::new(),
             facsimiles: HashMap::new(),
             handles: HashMap::new(),
@@ -169,6 +169,7 @@ impl PdfSignState {
     pub(crate) fn close_panel(&mut self) {
         self.open = false;
         self.placed = None;
+        self.profile_filter.clear();
         self.signing_date_input.clear();
         self.active_stamp_frame = None;
         self.active_stamp_handle = None;
@@ -1171,13 +1172,8 @@ impl KadrjApp {
                 self.delete_signature_profile(&id);
                 Task::none()
             }
-            PdfSignMessage::ImportImageStart => self.start_import_signature_image(),
-            PdfSignMessage::ImportImagePicked(gen_id, picked) => {
-                self.handle_import_signature_picked(gen_id, picked);
-                Task::none()
-            }
-            PdfSignMessage::ToggleImportRemoveWhiteBg => {
-                self.pdf_sign.import_remove_white_bg = !self.pdf_sign.import_remove_white_bg;
+            PdfSignMessage::ProfileFilterChanged(query) => {
+                self.pdf_sign.profile_filter = query;
                 Task::none()
             }
             PdfSignMessage::ExportProfileStart(id) => self.start_export_signature_profile(id),

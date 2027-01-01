@@ -398,23 +398,27 @@ fn pdf_save_split_button<'a>(
     let can_commit =
         !panel.committing && panel.save_as_generation.is_none() && panel.estimate_error.is_none();
     let save_mode = panel.session.save_mode();
-    let items = vec![
-        SplitMenuItem::new(
-            t!("pdf_compress.save_mode_as"),
-            save_mode == PdfSaveMode::SaveAs,
-            Message::PdfCompressSetSaveMode(PdfSaveMode::SaveAs),
-        ),
-        SplitMenuItem::new(
-            t!("pdf_compress.save_mode_next"),
-            save_mode == PdfSaveMode::SaveNextTo,
-            Message::PdfCompressSetSaveMode(PdfSaveMode::SaveNextTo),
-        ),
-        SplitMenuItem::new(
-            t!("pdf_compress.save_mode_replace"),
-            save_mode == PdfSaveMode::ReplaceOriginal,
-            Message::PdfCompressSetSaveMode(PdfSaveMode::ReplaceOriginal),
-        ),
-    ];
+    let items = if can_commit {
+        vec![
+            SplitMenuItem::new(
+                t!("pdf_compress.save_mode_as"),
+                save_mode == PdfSaveMode::SaveAs,
+                Message::PdfCompressSetSaveMode(PdfSaveMode::SaveAs),
+            ),
+            SplitMenuItem::new(
+                t!("pdf_compress.save_mode_next"),
+                save_mode == PdfSaveMode::SaveNextTo,
+                Message::PdfCompressSetSaveMode(PdfSaveMode::SaveNextTo),
+            ),
+            SplitMenuItem::new(
+                t!("pdf_compress.save_mode_replace"),
+                save_mode == PdfSaveMode::ReplaceOriginal,
+                Message::PdfCompressSetSaveMode(PdfSaveMode::ReplaceOriginal),
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
     split_dropdown_button(
         ui,
         pdf_save_label(panel),

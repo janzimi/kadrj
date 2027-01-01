@@ -546,6 +546,13 @@ pub struct ModalDialogSpec<'a, Message> {
     pub max_height: Option<f32>,
 }
 
+impl<'a, Message: Clone + 'a> ModalDialogSpec<'a, Message> {
+    #[must_use]
+    pub fn view_fixed_body(self, ui: &UiTheme) -> Element<'a, Message> {
+        build_modal_dialog(ui, self, false)
+    }
+}
+
 fn build_modal_header<'a, Message: Clone + 'a>(
     ui: &UiTheme,
     title: String,
@@ -588,10 +595,10 @@ fn build_modal_header<'a, Message: Clone + 'a>(
         .into()
 }
 
-#[must_use]
-pub fn modal_dialog_custom<'a, Message: Clone + 'a>(
+fn build_modal_dialog<'a, Message: Clone + 'a>(
     ui: &UiTheme,
     spec: ModalDialogSpec<'a, Message>,
+    scroll_body: bool,
 ) -> Element<'a, Message> {
     let pal = ui.palette;
     let elev = ui.tokens.elevation;
@@ -609,8 +616,10 @@ pub fn modal_dialog_custom<'a, Message: Clone + 'a>(
         Padding::from([ui.tokens.scaled(12.0), ui.tokens.scaled(14.0)])
     };
     let body_inner = container(spec.body).width(Length::Fill).padding(body_pad);
-    let body_el: Element<'a, Message> = if bounded_height.is_some() {
+    let body_el: Element<'a, Message> = if bounded_height.is_some() && scroll_body {
         scrollable(body_inner).height(Length::Fill).into()
+    } else if bounded_height.is_some() {
+        body_inner.height(Length::Fill).into()
     } else {
         body_inner.into()
     };
@@ -686,6 +695,14 @@ pub fn modal_dialog_custom<'a, Message: Clone + 'a>(
         });
 
     opaque(backdrop)
+}
+
+#[must_use]
+pub fn modal_dialog_custom<'a, Message: Clone + 'a>(
+    ui: &UiTheme,
+    spec: ModalDialogSpec<'a, Message>,
+) -> Element<'a, Message> {
+    build_modal_dialog(ui, spec, true)
 }
 
 #[must_use]
