@@ -3,6 +3,7 @@
 
 pub mod asn1;
 pub mod cms;
+pub mod inspect;
 pub mod pbe;
 pub mod pdf_sign;
 pub mod pfx;
@@ -12,6 +13,9 @@ use std::error::Error;
 use std::fmt;
 
 pub use cms::{DetachedSigInfo, create_detached_cms_signature, parse_cms_signature_bytes};
+pub use inspect::{
+    PdfSigIntegrity, PdfSignatureRecord, inspect_pdf_signatures, inspect_pdf_signatures_file,
+};
 pub use pdf_sign::{
     PdfCryptoSignOutcome, PdfCryptoSignRequest, PdfCryptoVisual, format_signing_timestamp_gost,
     sign_pdf_bytes_with_progress, sign_pdf_file_with_progress,

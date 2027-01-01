@@ -62,6 +62,7 @@ impl KadrjApp {
         self.pdf_last_request.clear();
         self.pdf_region_debounce = None;
         self.pdf_tools.clear_all();
+        self.pdf_sign.clear_inspected_signatures();
     }
 
     fn invalidate_pdf_pages_for_reading_mode(&mut self) {
@@ -411,7 +412,7 @@ impl KadrjApp {
         }
     }
 
-    pub(super) fn pdf_render_scale(&self) -> f32 {
+    pub(crate) fn pdf_render_scale(&self) -> f32 {
         if self.display_scale_factor.is_finite() && self.display_scale_factor > 0.25 {
             self.display_scale_factor.clamp(1.0, 3.0)
         } else {
@@ -883,6 +884,7 @@ impl KadrjApp {
             self.clamp_pdf_scroll();
             tasks.push(self.sync_pdf_visible_pages(true));
             self.sync_pdf_highres_regions();
+            tasks.push(self.spawn_pdf_signature_inspect_task());
             return;
         }
         let saved_state = self.pending_file_state.take();
@@ -931,6 +933,7 @@ impl KadrjApp {
         self.clamp_pdf_scroll();
         tasks.push(self.sync_pdf_visible_pages(true));
         tasks.push(self.ensure_filmstrip_item_visible(true));
+        tasks.push(self.spawn_pdf_signature_inspect_task());
         if self.edit.pending_reopen_mode.is_some() {
             tasks.push(self.reopen_pending_edit_mode());
         }

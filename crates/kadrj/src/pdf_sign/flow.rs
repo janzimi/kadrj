@@ -32,6 +32,7 @@ use rust_i18n::t;
 
 use super::batch::{BatchSignMessage, BatchSignState};
 use super::creator::{PdfSignCreatorMessage, PdfSignCreatorState};
+use super::inspect_view::{PdfSigInspectMessage, PdfSigInspectState};
 use super::overlay::PdfPlacedStampOverlay;
 use super::panel::pfx_password_input_id;
 use super::profile_io::{ExportProfileDialogState, ImportProfileDialogState, ProfileIoMessage};
@@ -62,6 +63,8 @@ pub enum PdfSignMessage {
     CancelDeleteProfile,
     ConfirmDeleteProfile(String),
     ProfileFilterChanged(String),
+    ToggleProfileSearch,
+    ToggleActivePreview,
     ExportProfileStart(String),
     ImportProfileStart,
     ProfileIo(ProfileIoMessage),
@@ -77,6 +80,7 @@ pub enum PdfSignMessage {
     PfxPasswordSubmit,
     PfxPasswordCancel,
     Batch(BatchSignMessage),
+    Inspect(PdfSigInspectMessage),
     SaveCompleted(PdfSignSaveResult),
 }
 
@@ -84,6 +88,7 @@ pub enum PdfSignMessage {
 pub(super) enum PfxPasswordAction {
     Single(Option<PathBuf>),
     Batch,
+    ExportCer(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +114,8 @@ pub(crate) struct PdfSignState {
     pub(crate) store: SignatureStore,
     pub(crate) active_profile_id: Option<String>,
     pub(crate) profile_filter: String,
+    pub(crate) show_profile_search: bool,
+    pub(crate) show_active_preview: bool,
     pub(crate) frames: HashMap<String, RgbaFrame>,
     pub(crate) facsimiles: HashMap<String, RgbaFrame>,
     pub(crate) handles: HashMap<String, ImageHandle>,
@@ -124,6 +131,7 @@ pub(crate) struct PdfSignState {
     pub(crate) pfx_passwords: HashMap<String, String>,
     pub(crate) pfx_prompt: Option<PfxPasswordPrompt>,
     pub(crate) batch: BatchSignState,
+    pub(crate) inspect: PdfSigInspectState,
     pub(crate) export_dialog: Option<ExportProfileDialogState>,
     pub(crate) import_dialog: Option<ImportProfileDialogState>,
     pub(crate) pending_open_on_load: bool,
@@ -139,6 +147,8 @@ impl Default for PdfSignState {
             store: SignatureStore::empty_default(),
             active_profile_id: None,
             profile_filter: String::new(),
+            show_profile_search: false,
+            show_active_preview: false,
             frames: HashMap::new(),
             facsimiles: HashMap::new(),
             handles: HashMap::new(),
@@ -154,6 +164,7 @@ impl Default for PdfSignState {
             pfx_passwords: HashMap::new(),
             pfx_prompt: None,
             batch: BatchSignState::default(),
+            inspect: PdfSigInspectState::default(),
             export_dialog: None,
             import_dialog: None,
             pending_open_on_load: false,
@@ -174,6 +185,7 @@ impl PdfSignState {
         self.open = false;
         self.placed = None;
         self.profile_filter.clear();
+        self.show_profile_search = false;
         self.signing_date_input.clear();
         self.active_stamp_frame = None;
         self.active_stamp_handle = None;
@@ -185,6 +197,12 @@ impl PdfSignState {
         self.import_dialog = None;
         self.pending_delete_id = None;
         self.dialog_generation = None;
+    }
+
+    pub(crate) fn clear_inspected_signatures(&mut self) {
+        self.inspect.records.clear();
+        self.inspect.hovered_index = None;
+        self.inspect.active_modal = None;
     }
 
     pub(crate) fn cache_profile_frame(&mut self, id: &str, frame: RgbaFrame) {
@@ -548,6 +566,8 @@ impl KadrjApp {
         self.pdf_tools.text_tool_active = false;
         self.ensure_signature_store_loaded();
         self.pdf_sign.open = true;
+        self.pdf_sign.inspect.hovered_index = None;
+        self.pdf_sign.inspect.active_modal = None;
         if self.pdf_sign.active_profile_id.is_none()
             || self
                 .pdf_sign
@@ -834,6 +854,10 @@ impl KadrjApp {
                         self.spawn_pdf_sign_bg_job(copy_target, Some(identity))
                     }
                     PfxPasswordAction::Batch => self.spawn_batch_sign_bg_job(Some(identity)),
+                    PfxPasswordAction::ExportCer(dest_path) => {
+                        self.write_exported_cer_file(&dest_path, &identity.cert_der);
+                        Task::none()
+                    }
                 }
             }
             Err(CryptoError::WrongPassword) => {
@@ -1116,6 +1140,10 @@ impl KadrjApp {
                 self.config.signatures.last_profile_id = self.pdf_sign.active_profile_id.clone();
                 self.persist();
             }
+            if self.pdf_sign.store.profiles().len() < 7 {
+                self.pdf_sign.show_profile_search = false;
+                self.pdf_sign.profile_filter.clear();
+            }
         }
     }
 
@@ -1187,6 +1215,17 @@ impl KadrjApp {
                 self.pdf_sign.profile_filter = query;
                 Task::none()
             }
+            PdfSignMessage::ToggleProfileSearch => {
+                self.pdf_sign.show_profile_search = !self.pdf_sign.show_profile_search;
+                if !self.pdf_sign.show_profile_search {
+                    self.pdf_sign.profile_filter.clear();
+                }
+                Task::none()
+            }
+            PdfSignMessage::ToggleActivePreview => {
+                self.pdf_sign.show_active_preview = !self.pdf_sign.show_active_preview;
+                Task::none()
+            }
             PdfSignMessage::ExportProfileStart(id) => {
                 self.open_export_profile_dialog(&id);
                 Task::none()
@@ -1243,6 +1282,9 @@ impl KadrjApp {
                 Task::none()
             }
             PdfSignMessage::Batch(batch_msg) => self.handle_batch_sign_message(batch_msg),
+            PdfSignMessage::Inspect(inspect_msg) => {
+                self.handle_pdf_sig_inspect_message(inspect_msg)
+            }
             PdfSignMessage::SaveCompleted(res) => self.handle_pdf_sign_save_completed(res),
         }
     }

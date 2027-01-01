@@ -320,6 +320,8 @@ impl KadrjApp {
             self.cancel_active_progress();
         } else if self.pdf_auth.prompt.is_some() {
             self.cancel_pdf_password_prompt();
+        } else if self.pdf_sign.inspect.active_modal.take().is_some() {
+            return Task::none();
         } else if self.pending_delete_confirm.is_some() {
             self.pending_delete_confirm = None;
         } else if self.edit.pending_unsaved.is_some() {
@@ -689,6 +691,7 @@ impl KadrjApp {
         self.win_max_hovered = false;
         self.edge_nav_hover = EdgeHoverZone::None;
         self.edge_nav_btn_hover = EdgeHoverZone::None;
+        self.pdf_sign.inspect.hovered_index = None;
         if self.floating_bar_hovered {
             self.floating_bar_hovered = false;
             self.schedule_floating_bar_hide();
@@ -758,6 +761,12 @@ impl KadrjApp {
             if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
                 self.pdf_sign.export_dialog = None;
                 self.pdf_sign.import_dialog = None;
+            }
+            return Task::none();
+        }
+        if self.pdf_sign.inspect.active_modal.is_some() {
+            if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
+                self.pdf_sign.inspect.active_modal = None;
             }
             return Task::none();
         }
@@ -876,6 +885,7 @@ impl KadrjApp {
                 self.win_chrome.clear_max_hover();
                 self.win_max_hovered = false;
                 self.space_held = false;
+                self.pdf_sign.inspect.hovered_index = None;
                 self.held_modifiers = Modifiers::NONE;
                 self.close_all_menus_and_popovers();
                 if self.floating_bar_hovered {
@@ -1142,6 +1152,17 @@ impl KadrjApp {
             }
             CanvasEvent::PdfStampDragEnd => {
                 self.handle_pdf_stamp_drag_end();
+                Task::none()
+            }
+            CanvasEvent::PdfSigHover(idx) => {
+                self.pdf_sign.inspect.hovered_index = idx;
+                Task::none()
+            }
+            CanvasEvent::PdfSigClicked(idx) => {
+                if idx < self.pdf_sign.inspect.records.len() {
+                    self.pdf_sign.inspect.hovered_index = None;
+                    self.pdf_sign.inspect.active_modal = Some(idx);
+                }
                 Task::none()
             }
             _ => Task::none(),

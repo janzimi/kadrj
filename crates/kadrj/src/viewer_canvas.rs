@@ -13,6 +13,7 @@ use iced::{Color, Event, Point, Rectangle, Renderer, Size, Theme, mouse};
 use kadrj_pdf::{PdfDocumentLayout, PdfLayoutPage, PdfPageTextLayer, PdfSearchMatch};
 use kadrj_platform::viewer_config::PdfHighlightColor;
 use kadrj_platform::{BackdropMode, PdfReadingMode};
+use kadrj_resizer::PdfSignatureRecord;
 use kadrj_ui::UiTheme;
 use kadrj_viewer::{
     CropHandle, FitResult, MouseButton, MouseInput, NormalizedStampRect, SignDragHandle,
@@ -23,8 +24,9 @@ use crate::edit_canvas::{
 };
 use crate::input::map_mouse_button;
 use crate::pdf_sign::{
-    PdfPlacedStampOverlay, PdfStampDrag, StampPressOutcome, draw_pdf_placed_stamp,
-    hover_stamp_cursor, stamp_drag_move_event, stamp_handle_cursor, try_start_stamp_interaction,
+    PdfHoveredSigOverlay, PdfPlacedStampOverlay, PdfStampDrag, StampPressOutcome,
+    draw_pdf_hovered_sig, draw_pdf_placed_stamp, hover_stamp_cursor, stamp_drag_move_event,
+    stamp_handle_cursor, try_start_stamp_interaction,
 };
 
 const DOUBLE_CLICK_MS: u64 = 360;
@@ -100,6 +102,8 @@ pub enum CanvasEvent {
         orig_rect: NormalizedStampRect,
     },
     PdfStampDragEnd,
+    PdfSigHover(Option<usize>),
+    PdfSigClicked(usize),
 }
 
 #[derive(Debug, Default)]
@@ -119,6 +123,7 @@ pub struct CanvasInteraction {
     pdf_text_drag_page: Option<usize>,
     pdf_text_drag_origin: Option<Point>,
     pdf_stamp_drag: Option<PdfStampDrag>,
+    last_sig_hover: Option<usize>,
 }
 
 pub struct PdfDrawData<'a> {
@@ -136,6 +141,8 @@ pub struct PdfDrawData<'a> {
     pub text_select_strict_only: bool,
     pub sign_place_enabled: bool,
     pub placed_stamp: Option<(usize, NormalizedStampRect)>,
+    pub inspected_sigs: &'a [PdfSignatureRecord],
+    pub sig_inspect_enabled: bool,
 }
 
 pub struct PdfOverlayData<'a> {
@@ -153,6 +160,7 @@ pub struct PdfOverlayData<'a> {
     pub search_matches: &'a [PdfSearchMatch],
     pub active_search_match: Option<usize>,
     pub placed_stamp: Option<PdfPlacedStampOverlay<'a>>,
+    pub hovered_sig: Option<PdfHoveredSigOverlay<'a>>,
 }
 
 impl PdfOverlayData<'_> {
@@ -163,6 +171,7 @@ impl PdfOverlayData<'_> {
             || self.selection.is_some()
             || !self.search_matches.is_empty()
             || self.placed_stamp.is_some()
+            || self.hovered_sig.is_some()
     }
 }
 
@@ -504,6 +513,26 @@ fn pdf_hit_text_char(
     Some((page_index, char_idx))
 }
 
+fn hit_test_inspected_sig(pdf: &PdfDrawData<'_>, bounds: Rectangle, local: Point) -> Option<usize> {
+    if !pdf.sig_inspect_enabled || pdf.inspected_sigs.is_empty() {
+        return None;
+    }
+    let (page_index, norm_x, norm_y) = pdf_page_uv_at(pdf, bounds, local)?;
+    pdf.inspected_sigs
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, sig)| {
+            if sig.page_index != page_index {
+                return None;
+            }
+            let [left, top, width, height] = sig.rect?;
+            let inside =
+                norm_x >= left && norm_x <= left + width && norm_y >= top && norm_y <= top + height;
+            inside.then_some(idx)
+        })
+}
+
 fn draw_pdf_search_highlights(
     frame: &mut Frame,
     pdf: &PdfOverlayData<'_>,
@@ -663,6 +692,9 @@ fn draw_pdf_overlay(frame: &mut Frame, bounds: Rectangle, ui: &UiTheme, pdf: &Pd
             if let Some(stamp) = pdf.placed_stamp {
                 draw_pdf_placed_stamp(frame, ui, stamp, page.page_index, rect);
             }
+            if let Some(hovered) = pdf.hovered_sig {
+                draw_pdf_hovered_sig(frame, ui, hovered, page.page_index, rect);
+            }
 
             if pdf.highlight_current_page
                 && page.page_index == pdf.current_page
@@ -804,6 +836,11 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
                 StampPressOutcome::PlaceAt(ev) => {
                     return Action::publish((self.on_event)(ev)).and_capture();
                 }
+            }
+            if let Some(sig_idx) = hit_test_inspected_sig(pdf, bounds, local) {
+                state.last_sig_hover = None;
+                return Action::publish((self.on_event)(CanvasEvent::PdfSigClicked(sig_idx)))
+                    .and_capture();
             }
         }
         if button == MouseButton::Right {
@@ -963,6 +1000,11 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             return Some(drag_action);
         }
         let Some(local) = cursor.position_in(bounds) else {
+            if state.last_sig_hover.take().is_some() {
+                return Some(Action::publish((self.on_event)(CanvasEvent::PdfSigHover(
+                    None,
+                ))));
+            }
             if self.track_edge_hover && state.last_edge_hover != EdgeHoverZone::None {
                 state.last_edge_hover = EdgeHoverZone::None;
                 return Some(Action::publish((self.on_event)(CanvasEvent::EdgeHover(
@@ -972,6 +1014,20 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             return None;
         };
         state.last_cursor = Some(local);
+        let next_sig_hover = if !self.space_held
+            && let CanvasContent::Pdf(pdf) = &self.content
+            && pdf.sig_inspect_enabled
+        {
+            hit_test_inspected_sig(pdf, bounds, local)
+        } else {
+            None
+        };
+        if next_sig_hover != state.last_sig_hover {
+            state.last_sig_hover = next_sig_hover;
+            return Some(Action::publish((self.on_event)(CanvasEvent::PdfSigHover(
+                next_sig_hover,
+            ))));
+        }
         if self.track_edge_hover {
             let zone_w = EDGE_HOVER_ZONE_PX.min(bounds.width * 0.25);
             let next_zone = if local.x <= zone_w {
@@ -1115,6 +1171,7 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             state.pdf_text_drag_page = None;
             state.pdf_text_drag_origin = None;
             state.pdf_stamp_drag = None;
+            state.last_sig_hover = None;
             return None;
         }
 
@@ -1240,6 +1297,12 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             && let Some(interaction) = hover_stamp_cursor(pdf, bounds, local)
         {
             interaction
+        } else if !self.space_held
+            && let CanvasContent::Pdf(pdf) = &self.content
+            && let Some(local) = cursor.position_in(bounds)
+            && hit_test_inspected_sig(pdf, bounds, local).is_some()
+        {
+            mouse::Interaction::Pointer
         } else if !self.space_held
             && let CanvasContent::Pdf(pdf) = &self.content
             && let Some(local) = cursor.position_in(bounds)

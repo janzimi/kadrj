@@ -18,7 +18,7 @@ use rust_i18n::t;
 
 use super::PdfSignMessage;
 use super::batch::BatchSignMessage;
-use super::flow::PfxPasswordPrompt;
+use super::flow::{PfxPasswordAction, PfxPasswordPrompt};
 use crate::app::{KadrjApp, Message};
 use crate::overlays::{PanelShadowKind, ui_panel_shadow};
 use crate::pdf_compress_panel::{
@@ -99,7 +99,7 @@ fn view_delete_confirm_bar<'a>(ui: &UiTheme, profile_id: String) -> Element<'a, 
                 ui,
                 t!("edit.cancel"),
                 None,
-                ButtonTone::Ghost,
+                ButtonTone::Secondary,
                 Some(Message::PdfSign(PdfSignMessage::CancelDeleteProfile)),
             ),
             action_button(
@@ -190,6 +190,79 @@ fn view_quiet_badge<'a>(ui: &UiTheme, label: String, accent: bool) -> Element<'a
     .into()
 }
 
+fn view_empty_card_button<'a>(
+    ui: &UiTheme,
+    label: String,
+    icon_name: IconName,
+    primary: bool,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let enabled = on_press.is_some();
+    let pal = ui.palette;
+    let (base_bg, hover_bg, pressed_bg, active_fg, active_border) = if primary {
+        (
+            pal.accent.to_iced(),
+            pal.accent_hover.to_iced(),
+            pal.accent_pressed.to_iced(),
+            pal.accent_text.to_iced(),
+            pal.accent_border.to_iced(),
+        )
+    } else {
+        (
+            pal.surface_raised.to_iced(),
+            pal.surface_hover.to_iced(),
+            pal.surface_pressed.to_iced(),
+            pal.text_primary.to_iced(),
+            pal.border_strong.to_iced(),
+        )
+    };
+    let disabled_surface = pal.surface_sunken.to_iced();
+    let disabled_text = pal.text_muted.to_iced();
+    let disabled_border = pal.border.to_iced();
+    let fg = if enabled { active_fg } else { disabled_text };
+    let radius = ui.tokens.radius.md;
+    let border_w = ui.tokens.control.border_width;
+    let inner = row![
+        icon(icon_name, ui.tokens.control.icon_sm, fg),
+        text(label)
+            .size(ui.tokens.text.body)
+            .font(ui.tokens.fonts.medium)
+            .color(fg),
+    ]
+    .spacing(ui.tokens.spacing.xs)
+    .align_y(Vertical::Center);
+
+    button(
+        container(inner)
+            .width(Length::Fill)
+            .height(Length::Fixed(ui.tokens.control.height_md))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([0.0, ui.tokens.spacing.md]))
+    .on_press_maybe(on_press)
+    .style(move |_, status| {
+        let (bg, txt_col, border_col) = match status {
+            button::Status::Active => (base_bg, active_fg, active_border),
+            button::Status::Hovered => (hover_bg, active_fg, active_border),
+            button::Status::Pressed => (pressed_bg, active_fg, active_border),
+            button::Status::Disabled => (disabled_surface, disabled_text, disabled_border),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: txt_col,
+            border: Border {
+                color: border_col,
+                width: border_w,
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
 fn view_empty_library_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let busy = app.pdf_sign.is_busy();
     let bg = ui.palette.canvas.to_iced();
@@ -205,26 +278,31 @@ fn view_empty_library_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
             text(t!("sign.empty_title").into_owned())
                 .size(ui.tokens.text.body)
                 .font(ui.tokens.fonts.semibold)
-                .color(ui.palette.text_primary.to_iced()),
+                .color(ui.palette.text_primary.to_iced())
+                .width(Length::Fill)
+                .align_x(Horizontal::Center),
             text(t!("sign.empty_library").into_owned())
                 .size(ui.tokens.text.micro)
-                .color(ui.palette.text_muted.to_iced()),
+                .color(ui.palette.text_muted.to_iced())
+                .width(Length::Fill)
+                .align_x(Horizontal::Center),
             Space::new().height(Length::Fixed(4.0)),
-            action_button(
+            view_empty_card_button(
                 ui,
-                t!("sign.create_first_btn"),
-                Some(IconName::Plus),
-                ButtonTone::Primary,
+                t!("sign.create_first_btn").into_owned(),
+                IconName::UserPlus,
+                true,
                 (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
             ),
-            action_button(
+            view_empty_card_button(
                 ui,
-                t!("sign.import_kadrj_btn"),
-                Some(IconName::FolderOpen),
-                ButtonTone::Secondary,
+                t!("sign.import_kadrj_btn").into_owned(),
+                IconName::FolderOpen,
+                false,
                 (!busy).then_some(Message::PdfSign(PdfSignMessage::ImportProfileStart)),
             ),
         ]
+        .width(Length::Fill)
         .spacing(8)
         .align_x(Horizontal::Center),
     )
@@ -308,25 +386,23 @@ fn view_profile_row<'a>(
         .into()
 }
 
-fn view_active_profile_preview<'a>(
+fn view_profile_preview_box<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
-    profile: &'a SignatureProfile,
+    profile_id: &str,
+    confirming_delete: bool,
 ) -> Element<'a, Message> {
-    let busy = app.pdf_sign.is_busy();
-    let confirming_delete = app.pdf_sign.pending_delete_id.as_deref() == Some(profile.id.as_str());
     let handle = app
         .pdf_sign
         .active_stamp_handle
         .as_ref()
-        .or_else(|| app.pdf_sign.handles.get(&profile.id));
+        .or_else(|| app.pdf_sign.handles.get(profile_id));
     let border_col = if confirming_delete {
         ui.palette.danger.to_iced()
     } else {
         ui.palette.border.to_iced()
     };
-
-    let preview_el: Element<'a, Message> = if let Some(img_handle) = handle {
+    if let Some(img_handle) = handle {
         container(
             ImageWidget::new(img_handle.clone())
                 .width(Length::Fill)
@@ -349,7 +425,17 @@ fn view_active_profile_preview<'a>(
         .into()
     } else {
         Space::new().height(Length::Fixed(24.0)).into()
-    };
+    }
+}
+
+fn view_active_profile_preview<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    profile: &'a SignatureProfile,
+) -> Element<'a, Message> {
+    let busy = app.pdf_sign.is_busy();
+    let confirming_delete = app.pdf_sign.pending_delete_id.as_deref() == Some(profile.id.as_str());
+    let preview_shown = app.pdf_sign.show_active_preview;
 
     let actions = row![
         action_button(
@@ -360,6 +446,21 @@ fn view_active_profile_preview<'a>(
             (!busy).then(|| Message::PdfSign(PdfSignMessage::EditProfile(profile.id.clone()))),
         ),
         Space::new().width(Length::Fill),
+        ui_tooltip(
+            ui,
+            icon_button(
+                ui,
+                IconName::Image,
+                if preview_shown {
+                    ButtonTone::Secondary
+                } else {
+                    ButtonTone::Ghost
+                },
+                Some(Message::PdfSign(PdfSignMessage::ToggleActivePreview)),
+            ),
+            t!("sign.toggle_preview_tip"),
+            TooltipPosition::Top,
+        ),
         ui_tooltip(
             ui,
             icon_button(
@@ -390,11 +491,128 @@ fn view_active_profile_preview<'a>(
     .spacing(4)
     .align_y(Vertical::Center);
 
-    let mut block = column![hairline_h(ui), preview_el, actions].spacing(6);
+    let mut block = Column::new().spacing(6).push(hairline_h(ui));
+    if preview_shown {
+        block = block.push(view_profile_preview_box(
+            app,
+            ui,
+            &profile.id,
+            confirming_delete,
+        ));
+    }
+    block = block.push(actions);
     if confirming_delete {
         block = block.push(view_delete_confirm_bar(ui, profile.id.clone()));
     }
     block.into()
+}
+
+fn header_toggle_icon_btn<'a>(
+    ui: &UiTheme,
+    icon_name: IconName,
+    active: bool,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let enabled = on_press.is_some();
+    let accent_soft = ui.palette.accent.to_iced_alpha(0.18);
+    let accent_border = ui.palette.accent_border.to_iced();
+    let hover_bg = ui.palette.surface_hover.to_iced();
+    let fg = if enabled {
+        if active {
+            ui.palette.accent_fg.to_iced()
+        } else {
+            ui.palette.text_secondary.to_iced()
+        }
+    } else {
+        ui.palette.text_muted.to_iced_alpha(0.45)
+    };
+    let fg_hover = if active {
+        ui.palette.accent_fg.to_iced()
+    } else {
+        ui.palette.text_primary.to_iced()
+    };
+    let radius = ui.tokens.radius.sm;
+    let side = ui.tokens.scaled(24.0);
+    let icon_sz = ui.tokens.scaled(14.0);
+
+    button(
+        container(icon(icon_name, icon_sz, fg))
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .padding(0)
+    .on_press_maybe(on_press)
+    .style(move |_, status| {
+        let hovered =
+            enabled && matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                accent_soft
+            } else if hovered {
+                hover_bg
+            } else {
+                Color::TRANSPARENT
+            })),
+            text_color: if hovered { fg_hover } else { fg },
+            border: Border {
+                color: if active {
+                    accent_border
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if active { 1.0 } else { 0.0 },
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
+fn view_profiles_header_actions<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+    total_profiles: usize,
+    busy: bool,
+) -> Element<'a, Message> {
+    let mut actions = Row::new().spacing(2).align_y(Vertical::Center);
+    if total_profiles >= 7 || app.pdf_sign.show_profile_search {
+        actions = actions.push(ui_tooltip(
+            ui,
+            header_toggle_icon_btn(
+                ui,
+                IconName::Search,
+                app.pdf_sign.show_profile_search,
+                Some(Message::PdfSign(PdfSignMessage::ToggleProfileSearch)),
+            ),
+            t!("sign.toggle_search_tip"),
+            TooltipPosition::Bottom,
+        ));
+    }
+    actions
+        .push(ui_tooltip(
+            ui,
+            header_icon_btn(
+                ui,
+                IconName::UserPlus,
+                (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
+            ),
+            t!("sign.create_btn"),
+            TooltipPosition::Bottom,
+        ))
+        .push(ui_tooltip(
+            ui,
+            header_icon_btn(
+                ui,
+                IconName::FolderOpen,
+                (!busy).then_some(Message::PdfSign(PdfSignMessage::ImportProfileStart)),
+            ),
+            t!("sign.import_profile_tip"),
+            TooltipPosition::Bottom,
+        ))
+        .into()
 }
 
 fn view_profiles_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
@@ -406,33 +624,10 @@ fn view_profiles_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messag
         .filter(|profile| profile_matches_filter(profile, &query_lower))
         .collect();
 
-    let header_actions = row![
-        ui_tooltip(
-            ui,
-            header_icon_btn(
-                ui,
-                IconName::Plus,
-                (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
-            ),
-            t!("sign.create_btn"),
-            TooltipPosition::Bottom,
-        ),
-        ui_tooltip(
-            ui,
-            header_icon_btn(
-                ui,
-                IconName::FolderOpen,
-                (!busy).then_some(Message::PdfSign(PdfSignMessage::ImportProfileStart)),
-            ),
-            t!("sign.import_profile_tip"),
-            TooltipPosition::Bottom,
-        ),
-    ]
-    .spacing(2)
-    .align_y(Vertical::Center);
+    let header_actions = view_profiles_header_actions(app, ui, profiles.len(), busy);
 
     let mut body = Column::new().spacing(6);
-    if profiles.len() >= 6 || !app.pdf_sign.profile_filter.is_empty() {
+    if app.pdf_sign.show_profile_search {
         let ph = t!("sign.filter_placeholder").into_owned();
         let mut filter_row = row![text_field(
             ui,
@@ -469,10 +664,20 @@ fn view_profiles_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messag
             let selected = app.pdf_sign.active_profile_id.as_deref() == Some(profile.id.as_str());
             list = list.push(view_profile_row(ui, profile, selected));
         }
-        let list_el: Element<'a, Message> = if filtered.len() > 5 {
-            scrollable(list)
-                .height(Length::Fixed(ui.tokens.scaled(168.0)))
-                .into()
+        let (scroll_threshold, list_height) = if app.pdf_sign.show_active_preview {
+            (5usize, 168.0)
+        } else {
+            (7usize, 248.0)
+        };
+        let list_el: Element<'a, Message> = if filtered.len() > scroll_threshold {
+            scrollable(container(list).padding(Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 0.0,
+            }))
+            .height(Length::Fixed(ui.tokens.scaled(list_height)))
+            .into()
         } else {
             list.into()
         };
@@ -492,7 +697,7 @@ fn view_profiles_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messag
         ui,
         IconName::Image,
         format!("{} ({})", t!("sign.profiles_title"), profiles.len()),
-        Some(header_actions.into()),
+        Some(header_actions),
         body.into(),
     )
 }
@@ -577,7 +782,7 @@ fn view_placement_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
             ui,
             t!("sign.clear_btn"),
             None,
-            ButtonTone::Ghost,
+            ButtonTone::Secondary,
             app.pdf_sign
                 .placed
                 .is_some()
@@ -752,7 +957,7 @@ fn view_sign_bar_tools<'a>(
         action_button(
             ui,
             t!("sign.create_btn"),
-            Some(IconName::Plus),
+            Some(IconName::UserPlus),
             ButtonTone::Secondary,
             (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
         ),
@@ -808,7 +1013,7 @@ fn view_sign_bar_empty<'a>(
         action_button(
             ui,
             t!("sign.create_first_btn"),
-            Some(IconName::Plus),
+            Some(IconName::UserPlus),
             ButtonTone::Primary,
             (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
         ),
@@ -1034,6 +1239,11 @@ pub(crate) fn view_pfx_password_dialog<'a>(
     }
 
     let can_submit = !prompt.input.is_empty();
+    let submit_label = if matches!(prompt.action, PfxPasswordAction::ExportCer(_)) {
+        t!("file.save")
+    } else {
+        t!("sign.pfx_password_unlock")
+    };
     let footer = row![
         action_button(
             ui,
@@ -1044,7 +1254,7 @@ pub(crate) fn view_pfx_password_dialog<'a>(
         ),
         action_button(
             ui,
-            t!("sign.pfx_password_unlock"),
+            submit_label,
             Some(IconName::Check),
             ButtonTone::Primary,
             can_submit.then_some(Message::PdfSign(PdfSignMessage::PfxPasswordSubmit)),

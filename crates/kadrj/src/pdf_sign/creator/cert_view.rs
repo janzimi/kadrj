@@ -361,7 +361,7 @@ fn view_import_pfx_password<'a>(
             ui,
             t!("edit.cancel"),
             None,
-            ButtonTone::Ghost,
+            ButtonTone::Secondary,
             (!busy).then(|| wrap_msg(PdfSignCreatorMessage::CancelCertPanel)),
         ),
         action_button(
@@ -405,7 +405,7 @@ fn view_cert_card_actions<'a>(
             ui,
             t!("sign.cert_import_sig_btn"),
             None,
-            ButtonTone::Ghost,
+            ButtonTone::Secondary,
             (!busy).then(|| wrap_msg(PdfSignCreatorMessage::PickSigInfoStart)),
         ));
     if attached {
@@ -413,7 +413,7 @@ fn view_cert_card_actions<'a>(
             ui,
             t!("sign.cert_detach_btn"),
             None,
-            ButtonTone::Ghost,
+            ButtonTone::Secondary,
             (!busy).then(|| wrap_msg(PdfSignCreatorMessage::DetachCert)),
         ));
     }
@@ -479,7 +479,7 @@ fn view_cert_import_card<'a>(
                     ui,
                     t!("sign.cert_cancel_new_btn"),
                     None,
-                    ButtonTone::Ghost,
+                    ButtonTone::Secondary,
                     (!busy).then(|| wrap_msg(PdfSignCreatorMessage::CancelCertPanel)),
                 ));
         }

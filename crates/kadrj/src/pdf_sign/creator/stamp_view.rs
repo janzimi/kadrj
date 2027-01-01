@@ -304,7 +304,7 @@ fn view_combined_facsimile_row<'a>(
             ui,
             t!("sign.clear_btn"),
             None,
-            ButtonTone::Ghost,
+            ButtonTone::Secondary,
             Some(wrap_msg(PdfSignCreatorMessage::ClearFacsimile)),
         ));
     }

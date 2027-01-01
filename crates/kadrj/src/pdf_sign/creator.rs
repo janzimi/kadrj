@@ -799,7 +799,7 @@ fn view_creator_footer<'a>(
                 ui,
                 t!("sign.wizard_import_pc_btn"),
                 Some(IconName::FolderOpen),
-                ButtonTone::Ghost,
+                ButtonTone::Secondary,
                 (!busy).then(|| wrap_msg(PdfSignCreatorMessage::ImportBundleFromWizard)),
             ));
         }

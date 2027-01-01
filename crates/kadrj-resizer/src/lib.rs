@@ -41,10 +41,12 @@ pub use pdf_compress::{
 };
 pub use pdf_crypto::{
     CertInfo, CryptoError, DetachedSigInfo, GeneratedIdentity, PdfCryptoSignOutcome,
-    PdfCryptoSignRequest, PdfCryptoVisual, PfxIdentity, SelfSignedCertParams, build_pfx_bytes,
-    create_detached_cms_signature, format_signing_timestamp_gost, generate_pfx_bundle,
-    generate_self_signed_identity, load_pfx_identity, parse_cms_signature_bytes,
-    parse_x509_cert_info, sign_pdf_bytes_with_progress, sign_pdf_file_with_progress,
+    PdfCryptoSignRequest, PdfCryptoVisual, PdfSigIntegrity, PdfSignatureRecord, PfxIdentity,
+    SelfSignedCertParams, build_pfx_bytes, create_detached_cms_signature,
+    format_signing_timestamp_gost, generate_pfx_bundle, generate_self_signed_identity,
+    inspect_pdf_signatures, inspect_pdf_signatures_file, load_pfx_identity,
+    parse_cms_signature_bytes, parse_x509_cert_info, sign_pdf_bytes_with_progress,
+    sign_pdf_file_with_progress,
 };
 pub use pdf_edit::{
     PdfEditError, PdfRotateOutcome, compose_pdf_rotation, rotate_pdf_page_bytes_with_progress,

@@ -498,7 +498,7 @@ fn view_batch_files_section<'a>(
             ui,
             t!("sign.clear_btn"),
             None,
-            ButtonTone::Ghost,
+            ButtonTone::Secondary,
             (!busy).then(|| wrap_batch(BatchSignMessage::ClearFiles)),
         ));
     }

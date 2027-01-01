@@ -1,11 +1,12 @@
 //! Portable `.kadrj-sig.json` profile/library export & selective import dialogs and handlers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use iced::alignment::Vertical;
-use iced::widget::{Column, Row, Space, button, column, row, scrollable, text};
+use iced::widget::{Column, Row, Space, button, column, container, row, scrollable, text};
 use iced::{Background, Border, Color, Element, Length, Padding, Task};
 use kadrj_platform::{NotificationCategory, SignatureBundleEntryInfo, SignatureStore};
+use kadrj_resizer::fs_ops::save_bytes_atomic;
 use kadrj_ui::{
     ButtonTone, IconName, ModalDialogSpec, SegmentedOption, ToastTone, UiTheme, action_button,
     hairline_h, icon, modal_dialog_custom, segmented_control, toggle_switch,
@@ -14,6 +15,7 @@ use kadrj_viewer::{generate_signature_id, load_signature_png};
 use rust_i18n::t;
 
 use super::PdfSignMessage;
+use super::flow::PfxPasswordAction;
 use crate::app::{KadrjApp, Message};
 use crate::notifications::ToastNotice;
 
@@ -28,6 +30,7 @@ pub enum ExportContent {
     FullBundle,
     PartialNoPfx,
     RawPfxOnly,
+    PublicCerOnly,
 }
 
 #[derive(Debug, Clone)]
@@ -65,7 +68,7 @@ fn wrap_io(msg: ProfileIoMessage) -> Message {
     Message::PdfSign(PdfSignMessage::ProfileIo(msg))
 }
 
-fn sanitize_export_stem(profile_name: &str, fallback: &str) -> String {
+pub(super) fn sanitize_export_stem(profile_name: &str, fallback: &str) -> String {
     let cleaned: String = profile_name
         .trim()
         .chars()
@@ -109,11 +112,16 @@ fn view_export_options_body<'a>(
             ExportContent::RawPfxOnly,
             t!("sign.export_content_pfx"),
         ));
+        content_opts.push(SegmentedOption::new(
+            ExportContent::PublicCerOnly,
+            t!("sign.export_content_cer"),
+        ));
     }
     let hint_key = match dlg.content {
         ExportContent::FullBundle => "sign.export_hint_full",
         ExportContent::PartialNoPfx => "sign.export_hint_partial",
         ExportContent::RawPfxOnly => "sign.export_hint_pfx",
+        ExportContent::PublicCerOnly => "sign.export_hint_cer",
     };
     let mut body = Column::new().spacing(10);
     if dlg.scope == ExportScope::SingleProfile {
@@ -191,7 +199,7 @@ pub(crate) fn view_export_profile_dialog<'a>(
 
     let modal_width = ui
         .tokens
-        .scaled(500.0)
+        .scaled(580.0)
         .min((app.window_size.width - 32.0).max(320.0));
     modal_dialog_custom(
         ui,
@@ -298,9 +306,15 @@ pub(crate) fn view_import_profile_dialog<'a>(
         list = list.push(view_import_entry_row(ui, entry, checked, idx));
     }
     let list_el: Element<'a, Message> = if dlg.entries.len() > 6 {
-        scrollable(list)
-            .height(Length::Fixed(ui.tokens.scaled(220.0)))
-            .into()
+        scrollable(container(list).width(Length::Fill).padding(Padding {
+            top: 0.0,
+            right: 12.0,
+            bottom: 2.0,
+            left: 0.0,
+        }))
+        .width(Length::Fill)
+        .height(Length::Fixed(ui.tokens.scaled(236.0)))
+        .into()
     } else {
         list.into()
     };
@@ -402,22 +416,35 @@ impl KadrjApp {
         };
         let generation = self.media_generation;
         self.pdf_sign.dialog_generation = Some(generation);
-        let (filter_name, exts, suggested) = if dlg.content == ExportContent::RawPfxOnly {
-            let stem = sanitize_export_stem(&dlg.profile_name, "certificate");
-            ("PKCS#12 (*.pfx)", &["pfx"][..], format!("{stem}.pfx"))
-        } else if dlg.scope == ExportScope::FullLibrary {
-            (
-                "KadrJ Signature",
-                &["json"][..],
-                "kadrj-signatures.kadrj-sig.json".to_string(),
-            )
-        } else {
-            let stem = sanitize_export_stem(&dlg.profile_name, "signature");
-            (
-                "KadrJ Signature",
-                &["json"][..],
-                format!("{stem}.kadrj-sig.json"),
-            )
+        let (filter_name, exts, suggested) = match dlg.content {
+            ExportContent::RawPfxOnly => {
+                let stem = sanitize_export_stem(&dlg.profile_name, "certificate");
+                ("PKCS#12 (*.pfx)", &["pfx"][..], format!("{stem}.pfx"))
+            }
+            ExportContent::PublicCerOnly => {
+                let stem = sanitize_export_stem(&dlg.profile_name, "certificate");
+                (
+                    "X.509 Certificate (*.cer)",
+                    &["cer"][..],
+                    format!("{stem}.cer"),
+                )
+            }
+            ExportContent::FullBundle | ExportContent::PartialNoPfx => {
+                if dlg.scope == ExportScope::FullLibrary {
+                    (
+                        "KadrJ Signature",
+                        &["json"][..],
+                        "kadrj-signatures.kadrj-sig.json".to_string(),
+                    )
+                } else {
+                    let stem = sanitize_export_stem(&dlg.profile_name, "signature");
+                    (
+                        "KadrJ Signature",
+                        &["json"][..],
+                        format!("{stem}.kadrj-sig.json"),
+                    )
+                }
+            }
         };
         Task::perform(
             async move {
@@ -432,16 +459,63 @@ impl KadrjApp {
         )
     }
 
-    fn handle_export_dest_picked(&mut self, generation: u64, picked: Option<PathBuf>) {
+    pub(super) fn write_exported_cer_file(&mut self, dest_path: &Path, cert_der: &[u8]) {
+        match save_bytes_atomic(cert_der, dest_path) {
+            Ok(()) => {
+                let file_name = dest_path
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Editing,
+                        ToastTone::Success,
+                        t!("sign.cer_exported_toast"),
+                    )
+                    .with_body(file_name),
+                );
+            }
+            Err(err) => {
+                self.notify_toast(
+                    ToastNotice::new(
+                        NotificationCategory::Alerts,
+                        ToastTone::Danger,
+                        t!("edit.save_failed"),
+                    )
+                    .with_body(err.to_string()),
+                );
+            }
+        }
+    }
+
+    fn handle_export_dest_picked(
+        &mut self,
+        generation: u64,
+        picked: Option<PathBuf>,
+    ) -> Task<Message> {
         if self.pdf_sign.dialog_generation == Some(generation) {
             self.pdf_sign.dialog_generation = None;
         }
         let Some(dest_path) = picked else {
-            return;
+            return Task::none();
         };
         let Some(dlg) = self.pdf_sign.export_dialog.take() else {
-            return;
+            return Task::none();
         };
+        if dlg.scope == ExportScope::SingleProfile && dlg.content == ExportContent::PublicCerOnly {
+            let Some(profile) = self.pdf_sign.store.get(&dlg.profile_id).cloned() else {
+                return Task::none();
+            };
+            return match self
+                .resolve_pfx_for_profile(&profile, PfxPasswordAction::ExportCer(dest_path.clone()))
+            {
+                Ok(Some(identity)) => {
+                    self.write_exported_cer_file(&dest_path, &identity.cert_der);
+                    Task::none()
+                }
+                Ok(None) => Task::none(),
+                Err(task) => task,
+            };
+        }
         let include_pfx = dlg.content == ExportContent::FullBundle;
         let result: std::io::Result<String> = match (dlg.scope, dlg.content) {
             (ExportScope::SingleProfile, ExportContent::RawPfxOnly) => self
@@ -496,6 +570,7 @@ impl KadrjApp {
                 );
             }
         }
+        Task::none()
     }
 
     pub(super) fn start_import_signature_profile(&mut self) -> Task<Message> {
@@ -622,7 +697,11 @@ impl KadrjApp {
             ProfileIoMessage::SetExportScope(scope) => {
                 if let Some(dlg) = self.pdf_sign.export_dialog.as_mut() {
                     dlg.scope = scope;
-                    if scope == ExportScope::FullLibrary && dlg.content == ExportContent::RawPfxOnly
+                    if scope == ExportScope::FullLibrary
+                        && matches!(
+                            dlg.content,
+                            ExportContent::RawPfxOnly | ExportContent::PublicCerOnly
+                        )
                     {
                         dlg.content = ExportContent::FullBundle;
                     }
@@ -637,8 +716,7 @@ impl KadrjApp {
             }
             ProfileIoMessage::ConfirmExport => self.start_export_save_dialog(),
             ProfileIoMessage::ExportDestPicked(gen_id, picked) => {
-                self.handle_export_dest_picked(gen_id, picked);
-                Task::none()
+                self.handle_export_dest_picked(gen_id, picked)
             }
             ProfileIoMessage::ImportFilePicked(gen_id, picked) => {
                 self.handle_import_file_picked(gen_id, picked);

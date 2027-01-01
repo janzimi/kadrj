@@ -21,7 +21,8 @@ use crate::overlays::{
 };
 use crate::pdf_sign::{
     view_batch_sign_dialog, view_export_profile_dialog, view_import_profile_dialog,
-    view_pdf_sign_creator_dialog, view_pdf_sign_panel, view_pfx_password_dialog,
+    view_pdf_hovered_sig_pill, view_pdf_sign_creator_dialog, view_pdf_sign_panel,
+    view_pfx_password_dialog, view_sig_inspect_dialog,
 };
 use crate::pdf_tools::view_pdf_search_bar;
 use crate::progress::view_progress_overlay;
@@ -141,6 +142,8 @@ impl KadrjApp {
                     text_select_strict_only: true,
                     sign_place_enabled: false,
                     placed_stamp: None,
+                    inspected_sigs: &[],
+                    sig_inspect_enabled: false,
                 }),
                 backdrop: BackdropMode::Auto,
                 pdf_overlay: Some(PdfOverlayData {
@@ -158,6 +161,7 @@ impl KadrjApp {
                     search_matches: &[],
                     active_search_match: None,
                     placed_stamp: None,
+                    hovered_sig: None,
                 }),
             },
         }
@@ -229,6 +233,8 @@ impl KadrjApp {
                                 .map(|p| (p.page_index, p.rect))
                         })
                         .flatten(),
+                    inspected_sigs: &self.pdf_sign.inspect.records,
+                    sig_inspect_enabled: self.is_pdf_sig_inspect_interactive(),
                 }),
                 backdrop: BackdropMode::Auto,
                 pdf_overlay: Some(PdfOverlayData {
@@ -246,6 +252,7 @@ impl KadrjApp {
                     search_matches: &self.pdf_tools.search.matches,
                     active_search_match: self.pdf_tools.search.current_match,
                     placed_stamp: self.active_pdf_stamp_overlay(),
+                    hovered_sig: self.active_hovered_sig_overlay(),
                 }),
             };
         }
@@ -401,6 +408,9 @@ impl KadrjApp {
             && pdf_overlay.has_visible_content()
         {
             layers = layers.push(Self::view_pdf_overlay_layer(ui, pdf_overlay));
+        }
+        if let Some(sig_pill) = view_pdf_hovered_sig_pill(self, ui) {
+            layers = layers.push(sig_pill);
         }
 
         if let Some((img_fit, overlay)) = edit_overlay_layer {
@@ -731,6 +741,9 @@ impl KadrjApp {
         }
         if let Some(prompt) = &self.pdf_sign.pfx_prompt {
             layers = layers.push(view_pfx_password_dialog(prompt, &ui));
+        }
+        if self.pdf_sign.inspect.active_modal.is_some() {
+            layers = layers.push(view_sig_inspect_dialog(self, &ui));
         }
         if self.edit.pending_unsaved.is_some() {
             layers = layers.push(view_unsaved_edits_dialog(self, &ui));

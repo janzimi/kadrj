@@ -277,7 +277,7 @@ pub(super) fn view_draw_tab<'a>(
             ui,
             t!("sign.clear_btn"),
             None,
-            ButtonTone::Ghost,
+            ButtonTone::Secondary,
             (!creator.strokes.is_empty()).then(|| wrap_msg(PdfSignCreatorMessage::ClearStrokes)),
         ),
     ]

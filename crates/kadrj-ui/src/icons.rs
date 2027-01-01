@@ -70,6 +70,7 @@ const SVG_COMPRESS: &[u8] = include_bytes!("../assets/icons/compress.svg");
 const SVG_BELL: &[u8] = include_bytes!("../assets/icons/bell.svg");
 const SVG_TYPE: &[u8] = include_bytes!("../assets/icons/type.svg");
 const SVG_OUTLINE: &[u8] = include_bytes!("../assets/icons/outline.svg");
+const SVG_USER_PLUS: &[u8] = include_bytes!("../assets/icons/user-plus.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -138,6 +139,7 @@ pub enum IconName {
     Bell,
     Type,
     Outline,
+    UserPlus,
 }
 
 impl IconName {
@@ -206,6 +208,7 @@ impl IconName {
         Self::Bell,
         Self::Type,
         Self::Outline,
+        Self::UserPlus,
     ];
 
     #[must_use]
@@ -275,6 +278,7 @@ impl IconName {
             Self::Bell => SVG_BELL,
             Self::Type => SVG_TYPE,
             Self::Outline => SVG_OUTLINE,
+            Self::UserPlus => SVG_USER_PLUS,
         }
     }
 
