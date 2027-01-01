@@ -10,6 +10,7 @@ pub mod locale;
 pub mod migrate_legacy;
 pub mod native_notify;
 pub mod notification_config;
+pub mod signature_store;
 pub mod sys_mem;
 pub mod system_prefs;
 pub mod taskbar;
@@ -53,6 +54,12 @@ pub use notification_config::{
     MIN_ALERT_TOAST_DURATION_SECS, MIN_TOAST_DURATION_SECS, NotificationCategories,
     NotificationCategory, NotificationConfig, ToastCardPreset, ToastPosition, ToastSize,
     ToastTextSize, ToastTextStyle, ToastTextWrap,
+};
+pub use signature_store::{
+    DEFAULT_STAMP_FONT_SCALE_PCT, DEFAULT_STAMP_WIDTH_RATIO, MAX_STAMP_FONT_SCALE_PCT,
+    MIN_STAMP_FONT_SCALE_PCT, SIGNATURE_BUNDLE_VERSION, SignatureConfig, SignatureKind,
+    SignatureProfile, SignatureProfileBundle, SignatureStore, StampFields, StampTemplate,
+    current_signing_timestamp,
 };
 pub use sys_mem::{
     BUDGET_HIGH_RAM_BYTES, BUDGET_LOW_RAM_BYTES, BUDGET_MID_RAM_BYTES, BUDGET_UNKNOWN_RAM_BYTES,

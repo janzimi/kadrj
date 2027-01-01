@@ -720,7 +720,8 @@ impl KadrjApp {
                                 || !self.rotate.is_idle()
                                 || self.has_unsaved_edits()
                                 || self.is_editing_tool_active()
-                                || self.is_compress_panel_open());
+                                || self.is_compress_panel_open()
+                                || self.pdf_sign.is_busy());
                         if self.is_recent_self_save(&modified_path) || active_busy {
                             continue;
                         }

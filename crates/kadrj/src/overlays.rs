@@ -547,7 +547,8 @@ fn build_floating_toolbar_box<'a>(
     for &tool in tools {
         let enabled = is_tool_supported_for_media(tool, media);
         let active = (tool == ToolActionId::PdfTextOcr && app.pdf_tools.text_tool_active)
-            || (tool == ToolActionId::PdfSearch && app.pdf_tools.search.open);
+            || (tool == ToolActionId::PdfSearch && app.pdf_tools.search.open)
+            || (tool == ToolActionId::PdfStampSign && app.is_pdf_sign_open());
         let btn = float_icon_btn(
             ui,
             tool_icon(tool),

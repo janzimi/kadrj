@@ -25,6 +25,7 @@ pub(crate) enum ProgressKind {
     Rotating,
     Restoring,
     Deleting,
+    Signing,
 }
 
 impl ProgressKind {
@@ -36,6 +37,7 @@ impl ProgressKind {
             Self::Rotating => "progress.rotating",
             Self::Restoring => "progress.restoring",
             Self::Deleting => "progress.deleting",
+            Self::Signing => "progress.signing",
         }
     }
 }
@@ -213,6 +215,7 @@ impl KadrjApp {
             .or(self.rotate.save_progress.as_ref())
             .or(self.compress.undo_restore_progress.as_ref())
             .or(self.delete_page.progress.as_ref())
+            .or(self.pdf_sign.save_progress.as_ref())
             .or_else(|| {
                 self.compress
                     .pdf_panel

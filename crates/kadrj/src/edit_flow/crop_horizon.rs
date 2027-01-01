@@ -278,6 +278,7 @@ impl KadrjApp {
         let was_preview_dirty = self.is_horizon_preview_dirty();
         self.edit.active_tool = None;
         self.compress.close_panel();
+        self.pdf_sign.close_panel();
         self.edit.pending_reopen_mode = None;
         self.maybe_restore_sidebar_after_edit();
         self.fitter

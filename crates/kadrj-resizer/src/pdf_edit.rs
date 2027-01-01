@@ -50,7 +50,7 @@ pub fn compose_pdf_rotation(current_deg: i64, quarter_turns_cw: u8) -> u16 {
     (base + delta).rem_euclid(360) as u16
 }
 
-fn map_lopdf_open_error(err: &lopdf::Error) -> PdfEditError {
+pub(crate) fn map_lopdf_open_error(err: &lopdf::Error) -> PdfEditError {
     let lower = err.to_string().to_ascii_lowercase();
     if lower.contains("decrypt") || lower.contains("encrypt") || lower.contains("password") {
         PdfEditError::Encrypted
@@ -59,7 +59,7 @@ fn map_lopdf_open_error(err: &lopdf::Error) -> PdfEditError {
     }
 }
 
-fn resolve_obj<'a>(doc: &'a Document, mut obj: &'a Object) -> Option<&'a Object> {
+pub(crate) fn resolve_obj<'a>(doc: &'a Document, mut obj: &'a Object) -> Option<&'a Object> {
     for _ in 0..8 {
         match obj {
             Object::Reference(id) => {
@@ -71,7 +71,7 @@ fn resolve_obj<'a>(doc: &'a Document, mut obj: &'a Object) -> Option<&'a Object>
     None
 }
 
-fn inherited_page_rotation(doc: &Document, page_id: ObjectId) -> i64 {
+pub(crate) fn inherited_page_rotation(doc: &Document, page_id: ObjectId) -> i64 {
     let mut current_id = Some(page_id);
     for _ in 0..16 {
         let Some(id) = current_id else {

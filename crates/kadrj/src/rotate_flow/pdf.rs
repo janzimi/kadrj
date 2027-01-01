@@ -308,6 +308,7 @@ impl KadrjApp {
             self.compress.close_panel();
             self.maybe_restore_sidebar_after_edit();
         }
+        self.pdf_sign.placed = None;
         if self.rotate.pdf_preview.is_none() {
             self.rotate.pdf_preview = self.capture_pdf_rotate_preview(self.current_page);
         }

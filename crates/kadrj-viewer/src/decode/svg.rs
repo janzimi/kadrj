@@ -112,6 +112,16 @@ fn render_tree_at_scale(
     pixmap_to_rgba(&pixmap)
 }
 
+pub(crate) fn render_svg_xml_rgba(xml: &str, max_side: u32) -> Result<RgbaFrame, DecodeError> {
+    let options = usvg::Options {
+        fontdb: Arc::clone(&SYSTEM_FONTDB),
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_data(xml.as_bytes(), &options)
+        .map_err(|err| DecodeError::new(format!("SVG stamp parse failed: {err}")))?;
+    render_tree_at_scale(&tree, 1.0, max_side)
+}
+
 fn render_tree_region(
     tree: &usvg::Tree,
     region_uv: [f32; 4],

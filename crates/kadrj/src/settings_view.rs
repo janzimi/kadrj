@@ -21,7 +21,7 @@ use crate::app::{KadrjApp, Message};
 use crate::settings_sections::{
     view_about_section, view_actions_section, view_appearance_section, view_compression_section,
     view_general_section, view_input_section, view_notifications_section, view_sidebar_section,
-    view_viewer_section,
+    view_signatures_section, view_viewer_section,
 };
 
 const SETTINGS_HEADER_HEIGHT: f32 = 44.0;
@@ -35,6 +35,7 @@ pub enum SettingsTab {
     Sidebar,
     Actions,
     Compression,
+    Signatures,
     Notifications,
     Input,
     About,
@@ -48,6 +49,7 @@ impl SettingsTab {
         Self::Sidebar,
         Self::Actions,
         Self::Compression,
+        Self::Signatures,
         Self::Notifications,
         Self::Input,
         Self::About,
@@ -62,6 +64,7 @@ impl SettingsTab {
             Self::Sidebar => "nav.sidebar",
             Self::Actions => "nav.actions",
             Self::Compression => "nav.compression",
+            Self::Signatures => "nav.signatures",
             Self::Notifications => "nav.notifications",
             Self::Input => "nav.input",
             Self::About => "nav.about",
@@ -77,6 +80,7 @@ impl SettingsTab {
             Self::Sidebar => IconName::SidebarLeft,
             Self::Actions => IconName::LayoutOrientation,
             Self::Compression => IconName::Compress,
+            Self::Signatures => IconName::Check,
             Self::Notifications => IconName::Bell,
             Self::Input => IconName::Monitor,
             Self::About => IconName::Info,
@@ -416,6 +420,24 @@ const SEARCH_INDEX: &[SearchEntry] = &[
         keywords: "office documents docx odt xlsx ods pptx odp pdf офис документы",
     },
     SearchEntry {
+        tab: SettingsTab::Signatures,
+        title_key: "settings.sig_auto_save",
+        desc_key: Some("settings.sig_auto_save_desc"),
+        keywords: "signature stamp sign pdf auto save подпись факсимиле штамп автосохранение",
+    },
+    SearchEntry {
+        tab: SettingsTab::Signatures,
+        title_key: "settings.sig_remember_pos",
+        desc_key: Some("settings.sig_remember_pos_desc"),
+        keywords: "signature position size width stamp подпись позиция размер ширина штамп",
+    },
+    SearchEntry {
+        tab: SettingsTab::Signatures,
+        title_key: "settings.sig_library_folder",
+        desc_key: Some("settings.sig_pfx_batch_planned_desc"),
+        keywords: "signature library pfx batch explorer dolphin подпись библиотека сертификат пакетное",
+    },
+    SearchEntry {
         tab: SettingsTab::Notifications,
         title_key: "settings.notif_in_app",
         desc_key: Some("settings.notif_in_app_desc"),
@@ -640,6 +662,16 @@ fn compression_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.resizer.enable_tiff_to_pdf != def.resizer.enable_tiff_to_pdf)
 }
 
+fn signatures_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
+    let cur = &cfg.signatures;
+    let base = &def.signatures;
+    let width_changed = (cur.default_width_ratio * 100.0).round() as u8
+        != (base.default_width_ratio * 100.0).round() as u8;
+    usize::from(cur.auto_save_on_place != base.auto_save_on_place)
+        + usize::from(cur.remember_last_position != base.remember_last_position)
+        + usize::from(width_changed)
+}
+
 fn notifications_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
     let cur = &cfg.notifications;
     let base = &def.notifications;
@@ -690,6 +722,7 @@ pub fn changed_count_for_tab(cfg: &KadrjConfig, tab: SettingsTab) -> usize {
         SettingsTab::Sidebar => sidebar_changed_count(cfg, &def),
         SettingsTab::Actions => actions_changed_count(cfg, &def),
         SettingsTab::Compression => compression_changed_count(cfg, &def),
+        SettingsTab::Signatures => signatures_changed_count(cfg, &def),
         SettingsTab::Notifications => notifications_changed_count(cfg, &def),
         SettingsTab::Input => input_changed_count(cfg, &def),
         SettingsTab::About => 0,
@@ -704,6 +737,7 @@ pub fn total_changed_count(cfg: &KadrjConfig) -> usize {
         + changed_count_for_tab(cfg, SettingsTab::Sidebar)
         + changed_count_for_tab(cfg, SettingsTab::Actions)
         + changed_count_for_tab(cfg, SettingsTab::Compression)
+        + changed_count_for_tab(cfg, SettingsTab::Signatures)
         + changed_count_for_tab(cfg, SettingsTab::Notifications)
         + changed_count_for_tab(cfg, SettingsTab::Input)
 }
@@ -813,6 +847,11 @@ pub fn reset_tab_defaults(cfg: &mut KadrjConfig, tab: SettingsTab) {
             cfg.resizer.enable_images_to_pdf = def.resizer.enable_images_to_pdf;
             cfg.resizer.images_to_pdf_use_originals = def.resizer.images_to_pdf_use_originals;
             cfg.resizer.enable_tiff_to_pdf = def.resizer.enable_tiff_to_pdf;
+        }
+        SettingsTab::Signatures => {
+            cfg.signatures.auto_save_on_place = def.signatures.auto_save_on_place;
+            cfg.signatures.remember_last_position = def.signatures.remember_last_position;
+            cfg.signatures.default_width_ratio = def.signatures.default_width_ratio;
         }
         SettingsTab::Notifications => {
             cfg.notifications = def.notifications;
@@ -985,6 +1024,7 @@ fn view_settings_sidebar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Mes
         SettingsTab::Sidebar,
         SettingsTab::Actions,
         SettingsTab::Compression,
+        SettingsTab::Signatures,
         SettingsTab::Notifications,
         SettingsTab::Input,
     ] {
@@ -1170,6 +1210,7 @@ pub fn view_settings_overlay<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a,
             SettingsTab::Sidebar => view_sidebar_section(app, ui),
             SettingsTab::Actions => view_actions_section(app, ui),
             SettingsTab::Compression => view_compression_section(app, ui),
+            SettingsTab::Signatures => view_signatures_section(app, ui),
             SettingsTab::Notifications => view_notifications_section(app, ui),
             SettingsTab::Input => view_input_section(app, ui),
             SettingsTab::About => view_about_section(app, ui),
@@ -1241,17 +1282,22 @@ mod tests {
         cfg.resizer.delete_pdf_originals = true;
         cfg.notifications.duration_secs = 8;
         cfg.notifications.categories.clipboard = false;
+        cfg.signatures.auto_save_on_place = false;
+        cfg.signatures.default_width_ratio = 0.40;
 
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::General), 2);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Appearance), 1);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Viewer), 1);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 7);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Signatures), 2);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Notifications), 2);
 
         reset_tab_defaults(&mut cfg, SettingsTab::Viewer);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Viewer), 0);
         reset_tab_defaults(&mut cfg, SettingsTab::Compression);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Compression), 0);
+        reset_tab_defaults(&mut cfg, SettingsTab::Signatures);
+        assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Signatures), 0);
         reset_tab_defaults(&mut cfg, SettingsTab::Notifications);
         assert_eq!(changed_count_for_tab(&cfg, SettingsTab::Notifications), 0);
         cfg.notifications.set_app_mode(AppNotificationMode::Os);
@@ -1276,6 +1322,8 @@ mod tests {
         );
         let sepia_hits = filter_search_entries("сепия");
         assert!(sepia_hits.iter().any(|e| e.tab == SettingsTab::Viewer));
+        let sig_hits_ru = filter_search_entries("подпись");
+        assert!(sig_hits_ru.iter().any(|e| e.tab == SettingsTab::Signatures));
 
         apply_locale(LanguageMode::En);
         let pdf_hits = filter_search_entries("pdf");
@@ -1292,6 +1340,8 @@ mod tests {
                 .iter()
                 .any(|e| e.tab == SettingsTab::Notifications)
         );
+        let sig_hits_en = filter_search_entries("signature");
+        assert!(sig_hits_en.iter().any(|e| e.tab == SettingsTab::Signatures));
         assert!(filter_search_entries("   ").is_empty());
     }
 }

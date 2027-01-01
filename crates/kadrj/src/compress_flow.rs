@@ -525,6 +525,7 @@ impl KadrjApp {
         }) {
             return task;
         }
+        self.pdf_sign.close_panel();
         if self.is_pdf_active() {
             return self.open_pdf_compress_panel();
         }

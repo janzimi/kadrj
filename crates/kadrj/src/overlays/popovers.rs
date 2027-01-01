@@ -822,7 +822,7 @@ fn edit_pdf_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Messag
             Some(IconName::Check),
             tool_label(ToolActionId::PdfStampSign),
             None,
-            false,
+            app.is_pdf_sign_open(),
             Some(Message::RunToolAction(ToolActionId::PdfStampSign)),
         ),
         pop_item(

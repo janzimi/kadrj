@@ -12,6 +12,7 @@ pub mod pdf_compress;
 pub mod pdf_edit;
 pub mod pdf_merge;
 pub mod pdf_render;
+pub mod pdf_stamp;
 pub mod pipeline;
 pub mod preview_decode;
 pub mod resize;
@@ -44,6 +45,10 @@ pub use pdf_edit::{
 pub use pdf_merge::{
     PreparedPage, compute_dpi_target_dimensions, prepare_dynamic_page_for_dpi,
     save_pdf_pages_atomic,
+};
+pub use pdf_stamp::{
+    PdfStampImage, PdfStampOutcome, PdfStampPlacement, stamp_pdf_bytes_with_progress,
+    stamp_pdf_file_with_progress,
 };
 pub use pipeline::{compress_pdf_batch, images_to_pdf_batch, process_batch};
 pub use resize::resize_rgba_raw;

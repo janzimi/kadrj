@@ -98,7 +98,7 @@ impl ToolActionId {
     pub const fn is_planned(self) -> bool {
         matches!(
             self,
-            Self::BatchMode | Self::ContactSheet | Self::PdfStampSign | Self::PdfPageOrganizer
+            Self::BatchMode | Self::ContactSheet | Self::PdfPageOrganizer
         )
     }
 }
@@ -466,6 +466,7 @@ mod tests {
         assert!(ToolActionId::BatchMode.is_planned());
         assert!(!ToolActionId::PdfTextOcr.is_planned());
         assert!(!ToolActionId::PdfSearch.is_planned());
+        assert!(!ToolActionId::PdfStampSign.is_planned());
         assert!(ToolActionId::PdfPageOrganizer.is_planned());
         assert!(!ToolActionId::PdfReadingMode.is_planned());
         assert!(!ToolActionId::CompressResize.is_planned());

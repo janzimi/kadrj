@@ -10,7 +10,8 @@ use kadrj_platform::{
     MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX, MAX_TOAST_DURATION_SECS,
     MIN_EDGE_NAV_SIZE_PX, MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX,
     MIN_TOAST_DURATION_SECS, NotificationCategory, PdfModeSwitcherStyle, SidebarDefaultTab,
-    SidebarDocAutoOpen, ThemePreference, WindowBehaviorMode, open_allowed_url, open_local_path,
+    SidebarDocAutoOpen, SignatureStore, ThemePreference, WindowBehaviorMode, open_allowed_url,
+    open_local_path,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, DEFAULT_ACCENT, MAX_UI_SCALE_PERCENT, MIN_UI_SCALE_PERCENT, ThemeVariant,
@@ -1192,12 +1193,41 @@ impl KadrjApp {
         true
     }
 
+    fn update_settings_signatures(&mut self, message: &Message) -> bool {
+        match message {
+            Message::ToggleSigAutoSave => {
+                self.config.signatures.auto_save_on_place =
+                    !self.config.signatures.auto_save_on_place;
+                self.persist();
+            }
+            Message::ToggleSigRememberPosition => {
+                self.config.signatures.remember_last_position =
+                    !self.config.signatures.remember_last_position;
+                self.persist();
+            }
+            Message::SetSigDefaultWidthPercent(pct) => {
+                let clamped = (*pct).clamp(10, 60);
+                self.config.signatures.default_width_ratio = f32::from(clamped) / 100.0;
+                self.persist();
+            }
+            Message::OpenSignaturesFolder => {
+                let dir = SignatureStore::default_dir();
+                if let Err(err) = open_local_path(&dir) {
+                    self.show_toast(ToastTone::Warning, err.to_string(), None);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn update_settings_message(&mut self, message: &Message) -> bool {
         if self.update_settings_general(message)
             || self.update_settings_zoom_and_nav(message)
             || self.update_settings_appearance_and_viewer(message)
             || self.update_settings_sidebar(message)
             || self.update_settings_resizer(message)
+            || self.update_settings_signatures(message)
             || self.update_settings_notifications(message)
             || self.update_settings_input_and_about(message)
         {

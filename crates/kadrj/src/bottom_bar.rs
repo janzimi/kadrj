@@ -654,7 +654,8 @@ fn build_right_actions<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
         let active = (tool == ToolActionId::Properties
             && app.config.ui_layout.show_properties_panel)
             || (tool == ToolActionId::PdfTextOcr && app.pdf_tools.text_tool_active)
-            || (tool == ToolActionId::PdfSearch && app.pdf_tools.search.open);
+            || (tool == ToolActionId::PdfSearch && app.pdf_tools.search.open)
+            || (tool == ToolActionId::PdfStampSign && app.is_pdf_sign_open());
         let danger = tool == ToolActionId::DeleteToTrash;
         let enabled = is_tool_supported_for_media(tool, media);
         let btn = bar_btn(
@@ -768,7 +769,9 @@ pub fn view_bottom_bar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
     let strong_border = ui.palette.border_strong.to_iced();
 
     let force_docked = app.edit_ui_mode
-        || ((app.is_editing_tool_active() || app.is_compress_panel_open())
+        || ((app.is_editing_tool_active()
+            || app.is_compress_panel_open()
+            || app.is_pdf_sign_open())
             && app.config.ui_layout.edit_panel_position == EditPanelPosition::Bottom);
     if app.config.ui_layout.bottom_bar_style == BottomBarStyle::Capsule && !force_docked {
         let capsule_bg = ui.palette.overlay_surface.to_iced();

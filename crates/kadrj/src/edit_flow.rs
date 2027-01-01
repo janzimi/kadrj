@@ -55,6 +55,7 @@ pub(crate) enum ActiveEditModeKind {
     CropHorizon,
     Compress(Option<CompressReopenSpec>),
     DocExport,
+    PdfSign,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,7 @@ pub(crate) enum ResolvedReopenAction {
     CompressPdf,
     ExportPdfImages,
     ExportTiffImages,
+    PdfSign,
 }
 
 pub(crate) const fn filter_edit_mode_for_file_switch(
@@ -79,7 +81,8 @@ pub(crate) const fn filter_edit_mode_for_file_switch(
     target_is_pdf: bool,
 ) -> Option<ActiveEditModeKind> {
     match (mode, target_is_pdf) {
-        (Some(ActiveEditModeKind::CropHorizon), true) => None,
+        (Some(ActiveEditModeKind::CropHorizon), true)
+        | (Some(ActiveEditModeKind::PdfSign), false) => None,
         (Some(ActiveEditModeKind::Compress(_)), true) => Some(ActiveEditModeKind::Compress(None)),
         (other, _) => other,
     }
@@ -90,7 +93,11 @@ pub(crate) const fn resolve_reopen_action(
     target: SwitchMediaTarget,
 ) -> ResolvedReopenAction {
     match (mode, target) {
-        (None, _) | (Some(ActiveEditModeKind::CropHorizon), SwitchMediaTarget::Pdf) => {
+        (Some(ActiveEditModeKind::PdfSign), SwitchMediaTarget::Pdf) => {
+            ResolvedReopenAction::PdfSign
+        }
+        (None | Some(ActiveEditModeKind::PdfSign), _)
+        | (Some(ActiveEditModeKind::CropHorizon), SwitchMediaTarget::Pdf) => {
             ResolvedReopenAction::None
         }
         (
@@ -186,6 +193,7 @@ impl KadrjApp {
         self.edit.pending_unsaved = None;
         self.edit.after_save_action = None;
         self.edit.pending_reopen_mode = preserve;
+        self.pdf_sign.close_panel();
         match preserve {
             Some(ActiveEditModeKind::CropHorizon) => {
                 self.compress.close_panel();
@@ -202,7 +210,12 @@ impl KadrjApp {
                 self.edit.active_tool = None;
                 self.compress.suspend_panel_for_switch();
             }
-            Some(ActiveEditModeKind::Compress(_) | ActiveEditModeKind::DocExport) | None => {
+            Some(
+                ActiveEditModeKind::Compress(_)
+                | ActiveEditModeKind::DocExport
+                | ActiveEditModeKind::PdfSign,
+            )
+            | None => {
                 self.edit.active_tool = None;
                 self.compress.close_panel();
             }
@@ -214,6 +227,7 @@ impl KadrjApp {
             || self.rotate.is_saving()
             || self.compress.undo_restoring
             || self.delete_page.active
+            || self.pdf_sign.is_busy()
     }
 
     pub(crate) fn is_non_rotate_save_busy(&self) -> bool {
@@ -221,6 +235,7 @@ impl KadrjApp {
             || self.edit.save_dialog_generation.is_some()
             || self.compress.is_busy()
             || self.delete_page.active
+            || self.pdf_sign.is_busy()
     }
 
     pub(super) fn is_save_busy(&self) -> bool {
@@ -245,6 +260,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn active_edit_mode_kind(&self) -> Option<ActiveEditModeKind> {
+        if self.is_pdf_sign_open() {
+            return Some(ActiveEditModeKind::PdfSign);
+        }
         if self.compress.pdf_export.is_some() {
             return Some(ActiveEditModeKind::DocExport);
         }
@@ -300,6 +318,7 @@ impl KadrjApp {
             ResolvedReopenAction::CompressPdf => self.open_pdf_compress_panel(),
             ResolvedReopenAction::ExportPdfImages => self.open_pdf_export_panel(),
             ResolvedReopenAction::ExportTiffImages => self.open_tiff_export_panel(),
+            ResolvedReopenAction::PdfSign => self.open_pdf_sign_panel(),
         }
     }
 
@@ -326,6 +345,7 @@ impl KadrjApp {
             || self.rotate.is_saving()
             || self.compress.undo_restoring
             || self.delete_page.active
+            || self.pdf_sign.committing
             || self
                 .edit
                 .last_self_saved
@@ -567,6 +587,7 @@ impl KadrjApp {
         if self.edit.save_dialog_generation.is_some()
             || self.compress.is_busy()
             || self.delete_page.active
+            || self.pdf_sign.is_busy()
         {
             return Task::none();
         }
@@ -744,6 +765,14 @@ mod tests {
                 SwitchMediaTarget::SingleImage
             ),
             ResolvedReopenAction::CompressImageOrTiff(None)
+        );
+        assert_eq!(
+            filter_edit_mode_for_file_switch(Some(ActiveEditModeKind::PdfSign), false),
+            None
+        );
+        assert_eq!(
+            resolve_reopen_action(Some(ActiveEditModeKind::PdfSign), SwitchMediaTarget::Pdf),
+            ResolvedReopenAction::PdfSign
         );
     }
 }

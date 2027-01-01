@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 rust-version = "1.100.0"
 license = "AGPL-3.0-only"
@@ -31,6 +31,7 @@ iced = { version = "0.14", features = ["wgpu", "tiny-skia", "svg", "image", "can
 # Base utilities
 arboard = "3"
 bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 directories = "6"
 notify = "8"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }

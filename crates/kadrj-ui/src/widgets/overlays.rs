@@ -2,13 +2,13 @@
 
 use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{
-    Column, Row, Space, button, column, container, mouse_area, opaque, row, text, tooltip,
+    Column, Row, Space, button, container, mouse_area, opaque, scrollable, text, tooltip,
 };
 use iced::{Background, Border, Color, Element, Font, Length, Padding, Shadow, Vector};
 
 use crate::icons::{IconName, icon};
 use crate::widgets::UiTheme;
-use crate::widgets::surface::divider;
+use crate::widgets::surface::hairline_h;
 
 pub use iced::widget::tooltip::Position as TooltipPosition;
 
@@ -535,43 +535,115 @@ fn dialog_close_button<'a, Message: Clone + 'a>(
     }
 }
 
-#[must_use]
-pub fn modal_dialog<'a, Message: Clone + 'a>(
+pub struct ModalDialogSpec<'a, Message> {
+    pub title: String,
+    pub title_icon: Option<IconName>,
+    pub header_actions: Option<Element<'a, Message>>,
+    pub body: Element<'a, Message>,
+    pub footer: Option<Element<'a, Message>>,
+    pub on_close: Option<(Message, String)>,
+    pub max_width: Option<f32>,
+    pub max_height: Option<f32>,
+}
+
+fn build_modal_header<'a, Message: Clone + 'a>(
     ui: &UiTheme,
-    title: impl Into<String>,
-    body: impl Into<Element<'a, Message>>,
-    footer: impl Into<Element<'a, Message>>,
+    title: String,
+    title_icon: Option<IconName>,
+    header_actions: Option<Element<'a, Message>>,
     on_close: Option<(Message, String)>,
 ) -> Element<'a, Message> {
     let pal = ui.palette;
-    let elev = ui.tokens.elevation;
-
-    let mut header = row![
-        container(
-            text(title.into())
+    let mut header = Row::new()
+        .spacing(ui.tokens.spacing.sm)
+        .align_y(Vertical::Center);
+    if let Some(icon_name) = title_icon {
+        header = header.push(icon(
+            icon_name,
+            ui.tokens.scaled(15.0),
+            pal.accent_fg.to_iced(),
+        ));
+    }
+    header = header
+        .push(
+            text(title)
                 .size(ui.tokens.text.body)
                 .font(ui.tokens.fonts.semibold)
                 .color(pal.text_primary.to_iced()),
         )
-        .width(Length::Fill),
-    ]
-    .align_y(Vertical::Center);
-
+        .push(Space::new().width(Length::Fill));
+    if let Some(actions) = header_actions {
+        header = header.push(actions);
+    }
     if let Some((close_msg, close_tip)) = on_close {
         header = header.push(dialog_close_button(ui, close_msg, close_tip));
     }
+    container(header)
+        .width(Length::Fill)
+        .padding(Padding::from([
+            ui.tokens.scaled(6.0),
+            ui.tokens.scaled(14.0),
+        ]))
+        .align_y(Vertical::Center)
+        .into()
+}
 
-    let panel_content = column![
-        header,
-        divider(ui),
-        body.into(),
-        Space::new().height(Length::Fixed(ui.tokens.spacing.xs)),
-        container(footer)
-            .width(Length::Fill)
-            .align_x(Horizontal::Right),
-    ]
-    .spacing(ui.tokens.spacing.sm)
-    .width(Length::Fill);
+#[must_use]
+pub fn modal_dialog_custom<'a, Message: Clone + 'a>(
+    ui: &UiTheme,
+    spec: ModalDialogSpec<'a, Message>,
+) -> Element<'a, Message> {
+    let pal = ui.palette;
+    let elev = ui.tokens.elevation;
+    let header = build_modal_header(
+        ui,
+        spec.title,
+        spec.title_icon,
+        spec.header_actions,
+        spec.on_close,
+    );
+    let bounded_height = spec.max_height;
+    let body_pad = if bounded_height.is_some() {
+        Padding::from([ui.tokens.scaled(10.0), ui.tokens.scaled(14.0)])
+    } else {
+        Padding::from([ui.tokens.scaled(12.0), ui.tokens.scaled(14.0)])
+    };
+    let body_inner = container(spec.body).width(Length::Fill).padding(body_pad);
+    let body_el: Element<'a, Message> = if bounded_height.is_some() {
+        scrollable(body_inner).height(Length::Fill).into()
+    } else {
+        body_inner.into()
+    };
+
+    let mut panel_content = Column::new()
+        .width(Length::Fill)
+        .push(header)
+        .push(hairline_h(ui))
+        .push(body_el);
+    if bounded_height.is_some() {
+        panel_content = panel_content.height(Length::Fill);
+    }
+    if let Some(footer) = spec.footer {
+        if bounded_height.is_some() {
+            panel_content = panel_content.push(hairline_h(ui));
+        }
+        let footer_pad = if bounded_height.is_some() {
+            Padding::from([ui.tokens.scaled(8.0), ui.tokens.scaled(14.0)])
+        } else {
+            Padding {
+                top: 0.0,
+                right: ui.tokens.scaled(14.0),
+                bottom: ui.tokens.scaled(12.0),
+                left: ui.tokens.scaled(14.0),
+            }
+        };
+        panel_content = panel_content.push(
+            container(footer)
+                .width(Length::Fill)
+                .padding(footer_pad)
+                .align_x(Horizontal::Right),
+        );
+    }
 
     let bg = pal.surface.to_iced();
     let border_color = pal.border_strong.to_iced();
@@ -579,16 +651,11 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
     let radius = ui.tokens.radius.lg;
     let shadow_color = pal.shadow_color.to_iced_alpha(pal.dialog_shadow_alpha);
     let scrim_color = pal.shadow_color.to_iced_alpha(pal.scrim_alpha);
+    let max_width = spec.max_width.unwrap_or(ui.tokens.control.dialog_max_width);
 
-    let dialog_box = container(panel_content)
-        .max_width(ui.tokens.control.dialog_max_width)
+    let mut dialog_box = container(panel_content)
+        .max_width(max_width)
         .width(Length::Fill)
-        .padding(Padding {
-            top: ui.tokens.scaled(12.0),
-            right: ui.tokens.scaled(16.0),
-            bottom: ui.tokens.scaled(14.0),
-            left: ui.tokens.scaled(16.0),
-        })
         .style(move |_| container::Style {
             background: Some(Background::Color(bg)),
             border: Border {
@@ -603,19 +670,45 @@ pub fn modal_dialog<'a, Message: Clone + 'a>(
             },
             ..container::Style::default()
         });
+    if let Some(max_height) = bounded_height {
+        dialog_box = dialog_box.max_height(max_height);
+    }
 
     let backdrop = container(dialog_box)
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Horizontal::Center)
         .align_y(Vertical::Center)
-        .padding(ui.tokens.spacing.xl)
+        .padding(ui.tokens.scaled(16.0))
         .style(move |_| container::Style {
             background: Some(Background::Color(scrim_color)),
             ..container::Style::default()
         });
 
     opaque(backdrop)
+}
+
+#[must_use]
+pub fn modal_dialog<'a, Message: Clone + 'a>(
+    ui: &UiTheme,
+    title: impl Into<String>,
+    body: impl Into<Element<'a, Message>>,
+    footer: impl Into<Element<'a, Message>>,
+    on_close: Option<(Message, String)>,
+) -> Element<'a, Message> {
+    modal_dialog_custom(
+        ui,
+        ModalDialogSpec {
+            title: title.into(),
+            title_icon: None,
+            header_actions: None,
+            body: body.into(),
+            footer: Some(footer.into()),
+            on_close,
+            max_width: None,
+            max_height: None,
+        },
+    )
 }
 
 #[must_use]

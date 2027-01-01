@@ -36,6 +36,7 @@ use crate::pdf_compress_flow::{
     PdfCompressCommitResult, PdfCompressEstimateResult, TiffPdfExportResult, TiffPdfPreviewResult,
 };
 use crate::pdf_export_flow::PdfExportCompletedResult;
+use crate::pdf_sign::PdfSignMessage;
 use crate::progress::ProgressOverlayTracker;
 use crate::rotate_flow::{PdfRotateSaveResult, RotateSaveResult};
 use crate::settings_view::SettingsTab;
@@ -211,6 +212,10 @@ pub enum Message {
     SetNotifPreviewCategory(NotificationCategory),
     TestInAppToast,
     TestNativeToast,
+    ToggleSigAutoSave,
+    ToggleSigRememberPosition,
+    SetSigDefaultWidthPercent(u8),
+    OpenSignaturesFolder,
     OpenResetAllConfirm,
     CancelResetAllConfirm,
     ConfirmResetAllSettings,
@@ -413,6 +418,7 @@ pub enum Message {
     PdfSearchPrev,
     PdfSearchToggleCase,
     PdfSearchClose,
+    PdfSign(PdfSignMessage),
 }
 
 pub(super) struct BgScanResult {

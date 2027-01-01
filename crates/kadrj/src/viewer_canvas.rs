@@ -14,12 +14,18 @@ use kadrj_pdf::{PdfDocumentLayout, PdfLayoutPage, PdfPageTextLayer, PdfSearchMat
 use kadrj_platform::viewer_config::PdfHighlightColor;
 use kadrj_platform::{BackdropMode, PdfReadingMode};
 use kadrj_ui::UiTheme;
-use kadrj_viewer::{CropHandle, FitResult, MouseButton, MouseInput};
+use kadrj_viewer::{
+    CropHandle, FitResult, MouseButton, MouseInput, NormalizedStampRect, SignDragHandle,
+};
 
 use crate::edit_canvas::{
     EditOverlay, crop_handle_cursor, crop_rect_in_screen, hit_test_crop_handle,
 };
 use crate::input::map_mouse_button;
+use crate::pdf_sign::{
+    PdfPlacedStampOverlay, PdfStampDrag, StampPressOutcome, draw_pdf_placed_stamp,
+    hover_stamp_cursor, stamp_drag_move_event, stamp_handle_cursor, try_start_stamp_interaction,
+};
 
 const DOUBLE_CLICK_MS: u64 = 360;
 const CHECKER_TILE_PX: f32 = 16.0;
@@ -79,6 +85,21 @@ pub enum CanvasEvent {
         char_index: usize,
     },
     PdfTextSelectEnd,
+    PdfStampPlaceAt {
+        page_index: usize,
+        center_u: f32,
+        center_v: f32,
+    },
+    PdfStampDragUpdate {
+        page_index: usize,
+        handle: SignDragHandle,
+        start_u: f32,
+        start_v: f32,
+        current_u: f32,
+        current_v: f32,
+        orig_rect: NormalizedStampRect,
+    },
+    PdfStampDragEnd,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +118,7 @@ pub struct CanvasInteraction {
     horizon_line_start: Option<Point>,
     pdf_text_drag_page: Option<usize>,
     pdf_text_drag_origin: Option<Point>,
+    pdf_stamp_drag: Option<PdfStampDrag>,
 }
 
 pub struct PdfDrawData<'a> {
@@ -112,6 +134,8 @@ pub struct PdfDrawData<'a> {
     pub text_layers: &'a HashMap<usize, Arc<PdfPageTextLayer>>,
     pub text_select_enabled: bool,
     pub text_select_strict_only: bool,
+    pub sign_place_enabled: bool,
+    pub placed_stamp: Option<(usize, NormalizedStampRect)>,
 }
 
 pub struct PdfOverlayData<'a> {
@@ -128,6 +152,7 @@ pub struct PdfOverlayData<'a> {
     pub text_layers: &'a HashMap<usize, Arc<PdfPageTextLayer>>,
     pub search_matches: &'a [PdfSearchMatch],
     pub active_search_match: Option<usize>,
+    pub placed_stamp: Option<PdfPlacedStampOverlay<'a>>,
 }
 
 impl PdfOverlayData<'_> {
@@ -137,6 +162,7 @@ impl PdfOverlayData<'_> {
         (self.highlight_current_page && total_pages > 1)
             || self.selection.is_some()
             || !self.search_matches.is_empty()
+            || self.placed_stamp.is_some()
     }
 }
 
@@ -386,21 +412,55 @@ fn pdf_search_colors(mode: PdfReadingMode) -> (Color, Color, Color) {
     }
 }
 
-fn pdf_page_uv_at(pdf: &PdfDrawData<'_>, bounds: Size, local: Point) -> Option<(usize, f32, f32)> {
-    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
+pub(crate) fn pdf_page_screen_rect(
+    pdf: &PdfDrawData<'_>,
+    bounds: Rectangle,
+    page_index: usize,
+) -> Option<Rectangle> {
+    let (origin_x, origin_y) =
+        pdf_layout_origin(pdf.layout, bounds.size(), (pdf.scroll_x, pdf.scroll_y));
+    for row in &pdf.layout.rows {
+        for page in &row.pages {
+            if page.page_index == page_index {
+                let (rect, _, _) = snap_pdf_page_rect(
+                    bounds.position(),
+                    (origin_x, origin_y),
+                    page,
+                    pdf.scale_factor,
+                );
+                return Some(rect);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn pdf_page_uv_at(
+    pdf: &PdfDrawData<'_>,
+    bounds: Rectangle,
+    local: Point,
+) -> Option<(usize, f32, f32)> {
+    let size = bounds.size();
+    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, size, (pdf.scroll_x, pdf.scroll_y));
     for row in &pdf.layout.rows {
         let row_y = origin_y + row.top;
-        if row_y + row.height < -40.0 || row_y > bounds.height + 40.0 {
+        if row_y + row.height < -40.0 || row_y > size.height + 40.0 {
             continue;
         }
         for page in &row.pages {
-            let px = (origin_x + page.left).round();
-            let py = (origin_y + page.top).round();
-            let pw = page.width.round().max(1.0);
-            let ph = page.height.round().max(1.0);
-            if local.x >= px && local.x <= px + pw && local.y >= py && local.y <= py + ph {
-                let norm_x = ((local.x - px) / pw).clamp(0.0, 1.0);
-                let norm_y = ((local.y - py) / ph).clamp(0.0, 1.0);
+            let (rect, _, _) = snap_pdf_page_rect(
+                bounds.position(),
+                (origin_x, origin_y),
+                page,
+                pdf.scale_factor,
+            );
+            if local.x >= rect.x
+                && local.x <= rect.x + rect.width
+                && local.y >= rect.y
+                && local.y <= rect.y + rect.height
+            {
+                let norm_x = ((local.x - rect.x) / rect.width.max(1.0)).clamp(0.0, 1.0);
+                let norm_y = ((local.y - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
                 return Some((page.page_index, norm_x, norm_y));
             }
         }
@@ -408,32 +468,21 @@ fn pdf_page_uv_at(pdf: &PdfDrawData<'_>, bounds: Size, local: Point) -> Option<(
     None
 }
 
-fn pdf_page_uv_for(
+pub(crate) fn pdf_page_uv_for(
     pdf: &PdfDrawData<'_>,
-    bounds: Size,
+    bounds: Rectangle,
     page_index: usize,
     local: Point,
 ) -> Option<(f32, f32)> {
-    let (origin_x, origin_y) = pdf_layout_origin(pdf.layout, bounds, (pdf.scroll_x, pdf.scroll_y));
-    for row in &pdf.layout.rows {
-        for page in &row.pages {
-            if page.page_index == page_index {
-                let px = (origin_x + page.left).round();
-                let py = (origin_y + page.top).round();
-                let pw = page.width.round().max(1.0);
-                let ph = page.height.round().max(1.0);
-                let norm_x = ((local.x - px) / pw).clamp(0.0, 1.0);
-                let norm_y = ((local.y - py) / ph).clamp(0.0, 1.0);
-                return Some((norm_x, norm_y));
-            }
-        }
-    }
-    None
+    let rect = pdf_page_screen_rect(pdf, bounds, page_index)?;
+    let norm_x = ((local.x - rect.x) / rect.width.max(1.0)).clamp(0.0, 1.0);
+    let norm_y = ((local.y - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
+    Some((norm_x, norm_y))
 }
 
 fn pdf_hit_text_char(
     pdf: &PdfDrawData<'_>,
-    bounds: Size,
+    bounds: Rectangle,
     local: Point,
     strict_only: bool,
 ) -> Option<(usize, usize)> {
@@ -611,6 +660,9 @@ fn draw_pdf_overlay(frame: &mut Frame, bounds: Rectangle, ui: &UiTheme, pdf: &Pd
 
             draw_pdf_search_highlights(frame, pdf, page.page_index, rect);
             draw_pdf_text_selection(frame, ui, pdf, page.page_index, rect);
+            if let Some(stamp) = pdf.placed_stamp {
+                draw_pdf_placed_stamp(frame, ui, stamp, page.page_index, rect);
+            }
 
             if pdf.highlight_current_page
                 && page.page_index == pdf.current_page
@@ -652,7 +704,7 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
     fn try_start_pdf_text_select(
         &self,
         state: &mut CanvasInteraction,
-        bounds_size: Size,
+        bounds: Rectangle,
         local: Point,
         clicks: u8,
     ) -> Option<Action<Message>> {
@@ -663,7 +715,7 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             return None;
         };
         let (page_index, char_index) =
-            pdf_hit_text_char(pdf, bounds_size, local, pdf.text_select_strict_only)?;
+            pdf_hit_text_char(pdf, bounds, local, pdf.text_select_strict_only)?;
         if clicks == 1 {
             state.pdf_text_drag_page = Some(page_index);
             state.pdf_text_drag_origin = Some(local);
@@ -684,7 +736,7 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
     fn handle_pdf_text_drag_move(
         &self,
         state: &mut CanvasInteraction,
-        bounds_size: Size,
+        bounds: Rectangle,
         page_index: usize,
         local: Point,
     ) -> Action<Message> {
@@ -697,7 +749,7 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         }
         if let CanvasContent::Pdf(pdf) = &self.content
             && let Some(layer) = pdf.text_layers.get(&page_index)
-            && let Some((norm_x, norm_y)) = pdf_page_uv_for(pdf, bounds_size, page_index, local)
+            && let Some((norm_x, norm_y)) = pdf_page_uv_for(pdf, bounds, page_index, local)
             && let Some(char_index) = layer.hit_test_nearest(norm_x, norm_y)
         {
             return Action::publish((self.on_event)(CanvasEvent::PdfTextSelectUpdate {
@@ -713,7 +765,7 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         &self,
         state: &mut CanvasInteraction,
         button: MouseButton,
-        bounds_size: Size,
+        bounds: Rectangle,
         local: Point,
         window_cursor: Point,
     ) -> Action<Message> {
@@ -723,7 +775,7 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             && let Some(EditOverlay::Crop { rect, frame_size }) = self.edit_overlay
             && let CanvasContent::Image { fit, .. } = self.content
         {
-            let screen_rect = crop_rect_in_screen(bounds_size, fit, frame_size, rect);
+            let screen_rect = crop_rect_in_screen(bounds.size(), fit, frame_size, rect);
             if let Some(handle) = hit_test_crop_handle(local, screen_rect) {
                 state.crop_drag_start = Some(local);
                 return Action::publish((self.on_event)(CanvasEvent::CropDragStart(handle)))
@@ -741,6 +793,18 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
                 end: local,
             }))
             .and_capture();
+        }
+        if button == MouseButton::Left
+            && !self.space_held
+            && let CanvasContent::Pdf(pdf) = &self.content
+        {
+            match try_start_stamp_interaction(pdf, bounds, local, &mut state.pdf_stamp_drag) {
+                StampPressOutcome::NotHandled => {}
+                StampPressOutcome::StartedDrag => return Action::capture(),
+                StampPressOutcome::PlaceAt(ev) => {
+                    return Action::publish((self.on_event)(ev)).and_capture();
+                }
+            }
         }
         if button == MouseButton::Right {
             state.right_pressed = true;
@@ -760,8 +824,7 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
                 _ => 1,
             };
             state.last_click = Some((MouseButton::Left, now, local, click_count));
-            if let Some(action) =
-                self.try_start_pdf_text_select(state, bounds_size, local, click_count)
+            if let Some(action) = self.try_start_pdf_text_select(state, bounds, local, click_count)
             {
                 return action;
             }
@@ -811,16 +874,31 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
             state.pdf_text_drag_page = None;
             state.pdf_text_drag_origin = None;
         }
+        if state.pdf_stamp_drag.is_some()
+            && !matches!(&self.content, CanvasContent::Pdf(pdf) if pdf.placed_stamp.is_some())
+        {
+            state.pdf_stamp_drag = None;
+        }
         if state.crop_drag_start.is_none()
             && state.horizon_line_start.is_none()
             && state.pdf_text_drag_page.is_none()
+            && state.pdf_stamp_drag.is_none()
             && state.dragging_button.is_none()
         {
             return None;
         }
         let local = local_cursor_from_window(cursor, bounds)?;
+        if let Some(drag) = state.pdf_stamp_drag {
+            state.last_cursor = Some(local);
+            if let CanvasContent::Pdf(pdf) = &self.content
+                && let Some(ev) = stamp_drag_move_event(pdf, bounds, drag, local)
+            {
+                return Some(Action::publish((self.on_event)(ev)).and_capture());
+            }
+            return Some(Action::capture());
+        }
         if let Some(page_index) = state.pdf_text_drag_page {
-            return Some(self.handle_pdf_text_drag_move(state, bounds.size(), page_index, local));
+            return Some(self.handle_pdf_text_drag_move(state, bounds, page_index, local));
         }
         if let Some(start) = state.crop_drag_start {
             state.last_cursor = Some(local);
@@ -963,6 +1041,11 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
                 Action::publish((self.on_event)(CanvasEvent::PdfTextSelectEnd)).and_capture(),
             );
         }
+        if button == MouseButton::Left && state.pdf_stamp_drag.take().is_some() {
+            return Some(
+                Action::publish((self.on_event)(CanvasEvent::PdfStampDragEnd)).and_capture(),
+            );
+        }
         if state.dragging_button == Some(button) {
             state.dragging_button = None;
             let was_dragged = state.left_dragged;
@@ -1031,6 +1114,7 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             state.horizon_line_start = None;
             state.pdf_text_drag_page = None;
             state.pdf_text_drag_origin = None;
+            state.pdf_stamp_drag = None;
             return None;
         }
 
@@ -1044,7 +1128,7 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
                 let local = cursor.position_in(bounds)?;
                 let button = map_mouse_button(*raw_btn)?;
                 let win_pos = Point::new(bounds.x + local.x, bounds.y + local.y);
-                Some(self.handle_button_press(state, button, bounds.size(), local, win_pos))
+                Some(self.handle_button_press(state, button, bounds, local, win_pos))
             }
             mouse::Event::ButtonReleased(raw_btn) => {
                 let button = map_mouse_button(*raw_btn)?;
@@ -1128,7 +1212,9 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
         if !cursor.is_over(bounds) {
             return mouse::Interaction::default();
         }
-        if state.pdf_text_drag_page.is_some() {
+        if let Some(drag) = state.pdf_stamp_drag {
+            stamp_handle_cursor(drag.handle)
+        } else if state.pdf_text_drag_page.is_some() {
             mouse::Interaction::Text
         } else if state.dragging_button.is_some() || state.crop_drag_start.is_some() {
             mouse::Interaction::Grabbing
@@ -1151,7 +1237,13 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
         } else if !self.space_held
             && let CanvasContent::Pdf(pdf) = &self.content
             && let Some(local) = cursor.position_in(bounds)
-            && pdf_hit_text_char(pdf, bounds.size(), local, pdf.text_select_strict_only).is_some()
+            && let Some(interaction) = hover_stamp_cursor(pdf, bounds, local)
+        {
+            interaction
+        } else if !self.space_held
+            && let CanvasContent::Pdf(pdf) = &self.content
+            && let Some(local) = cursor.position_in(bounds)
+            && pdf_hit_text_char(pdf, bounds, local, pdf.text_select_strict_only).is_some()
         {
             mouse::Interaction::Text
         } else if self.can_pan || self.space_held {

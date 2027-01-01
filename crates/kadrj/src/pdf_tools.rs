@@ -162,7 +162,10 @@ impl KadrjApp {
     }
 
     pub(crate) fn is_pdf_text_select_interactive(&self) -> bool {
-        if self.is_compress_panel_open() || self.frame_state.stale_visual.is_some() {
+        if self.is_compress_panel_open()
+            || self.is_pdf_sign_open()
+            || self.frame_state.stale_visual.is_some()
+        {
             return false;
         }
         match self.config.viewer.pdf_text_select_mode {

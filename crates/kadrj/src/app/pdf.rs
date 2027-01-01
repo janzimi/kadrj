@@ -185,6 +185,7 @@ impl KadrjApp {
         self.load_error = None;
         self.edit.active_tool = None;
         self.compress.close_panel();
+        self.pdf_sign.close_panel();
         self.edit.pending_reopen_mode = None;
         self.maybe_restore_sidebar_after_edit();
         self.pdf_auth.password_needed = true;
@@ -224,6 +225,7 @@ impl KadrjApp {
         self.frame_state.stale_visual = None;
         self.edit.active_tool = None;
         self.compress.close_panel();
+        self.pdf_sign.close_panel();
         self.edit.pending_reopen_mode = None;
         self.maybe_restore_sidebar_after_edit();
         self.sync_win32_chrome();

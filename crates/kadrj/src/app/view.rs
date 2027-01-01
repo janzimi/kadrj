@@ -19,6 +19,7 @@ use crate::overlays::{
     view_active_popover, view_boundary_nav_confirm_dialog, view_edge_nav_buttons,
     view_floating_toolbar, view_pdf_password_dialog, view_unsaved_edits_dialog,
 };
+use crate::pdf_sign::{view_pdf_sign_creator_dialog, view_pdf_sign_panel};
 use crate::pdf_tools::view_pdf_search_bar;
 use crate::progress::view_progress_overlay;
 use crate::settings_view::{view_reset_all_confirm_dialog, view_settings_overlay};
@@ -135,6 +136,8 @@ impl KadrjApp {
                     text_layers: &self.pdf_tools.text_layers,
                     text_select_enabled: false,
                     text_select_strict_only: true,
+                    sign_place_enabled: false,
+                    placed_stamp: None,
                 }),
                 backdrop: BackdropMode::Auto,
                 pdf_overlay: Some(PdfOverlayData {
@@ -151,9 +154,39 @@ impl KadrjApp {
                     text_layers: &self.pdf_tools.text_layers,
                     search_matches: &[],
                     active_search_match: None,
+                    placed_stamp: None,
                 }),
             },
         }
+    }
+
+    fn resolve_compress_preview_canvas(
+        &self,
+        fit: FitResult,
+        nearest_filter: bool,
+    ) -> Option<ResolvedCanvas<'_>> {
+        let panel = self.compress.panel.as_ref()?;
+        if panel.compare_original || self.active_handle.is_none() {
+            return None;
+        }
+        let (handle, preview_fit) = if panel.is_tiff_pdf() {
+            (panel.tiff_preview_handle.as_ref()?, fit)
+        } else {
+            (
+                panel.preview_handle.as_ref()?,
+                self.fit_for_compress_preview(fit, panel.preview_dims),
+            )
+        };
+        Some(ResolvedCanvas {
+            content: CanvasContent::Image {
+                handle,
+                overlay: None,
+                fit: preview_fit,
+                nearest_filter,
+            },
+            backdrop: self.config.viewer.backdrop,
+            pdf_overlay: None,
+        })
     }
 
     fn resolve_canvas_content(&self, fit: FitResult) -> ResolvedCanvas<'_> {
@@ -181,6 +214,18 @@ impl KadrjApp {
                     text_layers: &self.pdf_tools.text_layers,
                     text_select_enabled: self.is_pdf_text_select_interactive(),
                     text_select_strict_only: self.is_pdf_text_select_strict_only(),
+                    sign_place_enabled: self.is_pdf_sign_open()
+                        && self.pdf_sign.active_profile_id.is_some(),
+                    placed_stamp: self
+                        .pdf_sign
+                        .open
+                        .then(|| {
+                            self.pdf_sign
+                                .placed
+                                .as_ref()
+                                .map(|p| (p.page_index, p.rect))
+                        })
+                        .flatten(),
                 }),
                 backdrop: BackdropMode::Auto,
                 pdf_overlay: Some(PdfOverlayData {
@@ -197,6 +242,7 @@ impl KadrjApp {
                     text_layers: &self.pdf_tools.text_layers,
                     search_matches: &self.pdf_tools.search.matches,
                     active_search_match: self.pdf_tools.search.current_match,
+                    placed_stamp: self.active_pdf_stamp_overlay(),
                 }),
             };
         }
@@ -204,35 +250,8 @@ impl KadrjApp {
             .fitter
             .effective_scale(self.viewport_size, self.active_image_reserved_space())
             > 1.001;
-        if let Some(panel) = &self.compress.panel
-            && !panel.compare_original
-            && self.active_handle.is_some()
-        {
-            if panel.is_tiff_pdf() {
-                if let Some(preview_handle) = &panel.tiff_preview_handle {
-                    return ResolvedCanvas {
-                        content: CanvasContent::Image {
-                            handle: preview_handle,
-                            overlay: None,
-                            fit,
-                            nearest_filter,
-                        },
-                        backdrop: self.config.viewer.backdrop,
-                        pdf_overlay: None,
-                    };
-                }
-            } else if let Some(preview_handle) = &panel.preview_handle {
-                return ResolvedCanvas {
-                    content: CanvasContent::Image {
-                        handle: preview_handle,
-                        overlay: None,
-                        fit: self.fit_for_compress_preview(fit, panel.preview_dims),
-                        nearest_filter,
-                    },
-                    backdrop: self.config.viewer.backdrop,
-                    pdf_overlay: None,
-                };
-            }
+        if let Some(preview) = self.resolve_compress_preview_canvas(fit, nearest_filter) {
+            return preview;
         }
         if let Some(handle) = &self.active_handle {
             let display_handle = if self.tiff.active_is_tiff && !nearest_filter {
@@ -361,7 +380,8 @@ impl KadrjApp {
                 track_pointer_activity: self.fullscreen,
                 track_edge_hover: self.config.viewer.edge_nav_mode == EdgeNavMode::Hover
                     && !self.is_editing_tool_active()
-                    && !self.is_compress_panel_open(),
+                    && !self.is_compress_panel_open()
+                    && !self.is_pdf_sign_open(),
                 on_event: Message::Canvas,
             })
             .width(Length::Fill)
@@ -398,7 +418,10 @@ impl KadrjApp {
             layers = layers.push(self.view_empty_state(ui));
         }
 
-        if !self.is_editing_tool_active() && !self.is_compress_panel_open() {
+        if !self.is_editing_tool_active()
+            && !self.is_compress_panel_open()
+            && !self.is_pdf_sign_open()
+        {
             for edge_btn in view_edge_nav_buttons(self, ui) {
                 layers = layers.push(edge_btn);
             }
@@ -544,6 +567,9 @@ impl KadrjApp {
         if let Some(panel) = view_active_edit_panel(self, ui, overlay) {
             return Some(panel);
         }
+        if let Some(panel) = view_pdf_sign_panel(self, ui, overlay) {
+            return Some(panel);
+        }
         view_compress_panel(self, ui, overlay)
     }
 
@@ -573,7 +599,9 @@ impl KadrjApp {
     }
 
     fn view_windowed_shell(&self, ui: &UiTheme) -> Element<'_, Message> {
-        let editing = self.is_editing_tool_active() || self.is_compress_panel_open();
+        let editing = self.is_editing_tool_active()
+            || self.is_compress_panel_open()
+            || self.is_pdf_sign_open();
         let edit_pos = self.config.ui_layout.edit_panel_position;
         let side_overlay = self.window_size.width < 900.0;
         let show_right_edit = editing && edit_pos == EditPanelPosition::Right;
@@ -680,6 +708,14 @@ impl KadrjApp {
         }
         if let Some(prompt) = &self.pdf_auth.prompt {
             layers = layers.push(view_pdf_password_dialog(prompt, &ui));
+        }
+        if let Some(creator) = &self.pdf_sign.creator {
+            layers = layers.push(view_pdf_sign_creator_dialog(
+                creator,
+                &ui,
+                self.window_size,
+                self.pdf_sign.is_busy(),
+            ));
         }
         if self.edit.pending_unsaved.is_some() {
             layers = layers.push(view_unsaved_edits_dialog(self, &ui));

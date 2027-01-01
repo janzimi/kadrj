@@ -20,9 +20,9 @@ pub use button::{ButtonTone, action_button, icon_button};
 pub use dropdown::{DropdownOption, dropdown};
 pub use hue_strip::{custom_accent_swatch, hue_strip};
 pub use overlays::{
-    ToastAction, ToastCardData, ToastDelta, ToastFontSize, ToastFontStyle, ToastLayoutPreset,
-    ToastSizeMode, ToastStyle, ToastTone, ToastWrapMode, TooltipPosition, modal_dialog, toast_card,
-    toast_card_styled, ui_tooltip,
+    ModalDialogSpec, ToastAction, ToastCardData, ToastDelta, ToastFontSize, ToastFontStyle,
+    ToastLayoutPreset, ToastSizeMode, ToastStyle, ToastTone, ToastWrapMode, TooltipPosition,
+    modal_dialog, modal_dialog_custom, toast_card, toast_card_styled, ui_tooltip,
 };
 pub use segmented::{SegmentedOption, segmented_control};
 pub use slider::ui_slider;

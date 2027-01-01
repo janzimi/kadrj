@@ -1,0 +1,836 @@
+//! Local PDF signature profile library (`signatures/profiles.json` + PNG assets)
+//! and signature workflow settings.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use chrono::Local;
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{KadrjConfig, deserialize_lenient_enum};
+
+pub const DEFAULT_STAMP_WIDTH_RATIO: f32 = 0.28;
+pub const MIN_STAMP_WIDTH_RATIO: f32 = 0.05;
+pub const MAX_STAMP_WIDTH_RATIO: f32 = 0.80;
+pub const DEFAULT_STAMP_FONT_SCALE_PCT: u8 = 100;
+pub const MIN_STAMP_FONT_SCALE_PCT: u8 = 80;
+pub const MAX_STAMP_FONT_SCALE_PCT: u8 = 150;
+pub const SIGNATURE_BUNDLE_VERSION: u32 = 1;
+
+const MAX_SIGNATURE_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static SIG_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+#[must_use]
+pub fn current_signing_timestamp() -> String {
+    Local::now().format("%d.%m.%Y %H:%M:%S").to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SignatureKind {
+    Drawn,
+    Image,
+    #[default]
+    Stamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StampTemplate {
+    #[default]
+    Classic,
+    Gost,
+    WithBadge,
+    Combined,
+    Compact,
+}
+
+impl StampTemplate {
+    pub const ALL: &'static [Self] = &[
+        Self::Classic,
+        Self::Gost,
+        Self::WithBadge,
+        Self::Combined,
+        Self::Compact,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StampFields {
+    pub header: String,
+    pub owner: String,
+    pub position: String,
+    pub organization: String,
+    pub signed_date: String,
+    pub note: String,
+    pub certificate: String,
+    pub issuer: String,
+    pub validity: String,
+    pub color_hex: String,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub template: StampTemplate,
+    pub include_signed_date: bool,
+    pub font_scale_pct: u8,
+    pub show_owner: bool,
+    pub show_position: bool,
+    pub show_organization: bool,
+    pub show_certificate: bool,
+    pub show_issuer: bool,
+    pub show_validity: bool,
+    pub show_note: bool,
+}
+
+impl Default for StampFields {
+    fn default() -> Self {
+        Self {
+            header: "КОПИЯ ВЕРНА".to_string(),
+            owner: String::new(),
+            position: String::new(),
+            organization: String::new(),
+            signed_date: String::new(),
+            note: String::new(),
+            certificate: String::new(),
+            issuer: String::new(),
+            validity: String::new(),
+            color_hex: "#0078D4".to_string(),
+            template: StampTemplate::Classic,
+            include_signed_date: false,
+            font_scale_pct: DEFAULT_STAMP_FONT_SCALE_PCT,
+            show_owner: true,
+            show_position: true,
+            show_organization: true,
+            show_certificate: true,
+            show_issuer: true,
+            show_validity: true,
+            show_note: true,
+        }
+    }
+}
+
+impl StampFields {
+    #[must_use]
+    pub fn clamped_font_scale(&self) -> f32 {
+        let pct = if self.font_scale_pct == 0 {
+            DEFAULT_STAMP_FONT_SCALE_PCT
+        } else {
+            self.font_scale_pct
+                .clamp(MIN_STAMP_FONT_SCALE_PCT, MAX_STAMP_FONT_SCALE_PCT)
+        };
+        f32::from(pct) / 100.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignatureProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub kind: SignatureKind,
+    pub image_file: String,
+    pub facsimile_file: Option<String>,
+    pub default_width_ratio: f32,
+    pub stamp: Option<StampFields>,
+    pub pfx_path: Option<PathBuf>,
+}
+
+impl Default for SignatureProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            kind: SignatureKind::Stamp,
+            image_file: String::new(),
+            facsimile_file: None,
+            default_width_ratio: DEFAULT_STAMP_WIDTH_RATIO,
+            stamp: None,
+            pfx_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignatureProfileBundle {
+    pub version: u32,
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub kind: SignatureKind,
+    pub default_width_ratio: f32,
+    pub stamp: Option<StampFields>,
+    pub image_png_base64: String,
+    pub facsimile_png_base64: Option<String>,
+}
+
+impl Default for SignatureProfileBundle {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            name: String::new(),
+            kind: SignatureKind::Stamp,
+            default_width_ratio: DEFAULT_STAMP_WIDTH_RATIO,
+            stamp: None,
+            image_png_base64: String::new(),
+            facsimile_png_base64: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SignatureConfig {
+    pub auto_save_on_place: bool,
+    pub last_profile_id: Option<String>,
+    pub remember_last_position: bool,
+    pub default_width_ratio: f32,
+}
+
+impl Default for SignatureConfig {
+    fn default() -> Self {
+        Self {
+            auto_save_on_place: true,
+            last_profile_id: None,
+            remember_last_position: true,
+            default_width_ratio: DEFAULT_STAMP_WIDTH_RATIO,
+        }
+    }
+}
+
+impl SignatureConfig {
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        if !self.default_width_ratio.is_finite() {
+            self.default_width_ratio = DEFAULT_STAMP_WIDTH_RATIO;
+        }
+        self.default_width_ratio = self
+            .default_width_ratio
+            .clamp(MIN_STAMP_WIDTH_RATIO, MAX_STAMP_WIDTH_RATIO);
+        self.last_profile_id = self
+            .last_profile_id
+            .take()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        self
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SignatureLibraryFile {
+    profiles: Vec<SignatureProfile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SignatureStore {
+    dir: PathBuf,
+    profiles: Vec<SignatureProfile>,
+}
+
+fn replace_atomic(tmp_path: &Path, target: &Path) -> io::Result<()> {
+    for _ in 0..2 {
+        match fs::rename(tmp_path, target) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    fs::rename(tmp_path, target)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &chunk in chunks {
+        let triple = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(BASE64_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64_TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(BASE64_TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        out.push(BASE64_TABLE[(triple & 0x3F) as usize] as char);
+    }
+    match rem {
+        [first] => {
+            let bits = u32::from(*first) << 16;
+            out.push(BASE64_TABLE[((bits >> 18) & 0x3F) as usize] as char);
+            out.push(BASE64_TABLE[((bits >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [first, second] => {
+            let bits = (u32::from(*first) << 16) | (u32::from(*second) << 8);
+            out.push(BASE64_TABLE[((bits >> 18) & 0x3F) as usize] as char);
+            out.push(BASE64_TABLE[((bits >> 12) & 0x3F) as usize] as char);
+            out.push(BASE64_TABLE[((bits >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+const fn base64_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_quad(quad: [u8; 4], is_last: bool, out: &mut Vec<u8>) -> io::Result<()> {
+    let pad = if quad[3] == b'=' {
+        if quad[2] == b'=' { 2 } else { 1 }
+    } else {
+        0
+    };
+    if pad > 0 && !is_last {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected base64 padding",
+        ));
+    }
+    let inv = || io::Error::new(io::ErrorKind::InvalidData, "invalid base64 character");
+    let c0 = base64_val(quad[0]).ok_or_else(inv)?;
+    let c1 = base64_val(quad[1]).ok_or_else(inv)?;
+    let c2 = if pad == 2 {
+        0
+    } else {
+        base64_val(quad[2]).ok_or_else(inv)?
+    };
+    let c3 = if pad > 0 {
+        0
+    } else {
+        base64_val(quad[3]).ok_or_else(inv)?
+    };
+    out.push((c0 << 2) | (c1 >> 4));
+    if pad < 2 {
+        out.push((c1 << 4) | (c2 >> 2));
+    }
+    if pad == 0 {
+        out.push((c2 << 6) | c3);
+    }
+    Ok(())
+}
+
+fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
+    let clean: Vec<u8> = input
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if !clean.len().is_multiple_of(4) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid base64 length",
+        ));
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    let (quads, _) = clean.as_chunks::<4>();
+    for (idx, &quad) in quads.iter().enumerate() {
+        decode_base64_quad(quad, idx + 1 == quads.len(), &mut out)?;
+    }
+    Ok(out)
+}
+
+fn fallback_bundle_name(src_path: &Path, fallback_id: &str) -> String {
+    let raw = src_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let trimmed = raw
+        .strip_suffix(".kadrj-sig.json")
+        .or_else(|| raw.strip_suffix(".json"))
+        .unwrap_or(raw)
+        .trim();
+    if trimmed.is_empty() {
+        fallback_id.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl SignatureStore {
+    #[must_use]
+    pub fn default_dir_path() -> PathBuf {
+        let base = if let Some(dirs) = ProjectDirs::from("", "", "KadrJ") {
+            dirs.data_local_dir().to_path_buf()
+        } else {
+            std::env::temp_dir().join("KadrJ")
+        };
+        base.join("signatures")
+    }
+
+    #[must_use]
+    pub fn default_dir() -> PathBuf {
+        KadrjConfig::data_local_dir("signatures")
+    }
+
+    #[must_use]
+    pub fn empty_default() -> Self {
+        Self {
+            dir: Self::default_dir_path(),
+            profiles: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn load_default() -> Self {
+        Self::load_from_dir(Self::default_dir())
+    }
+
+    #[must_use]
+    pub fn load_from_dir(dir: PathBuf) -> Self {
+        let index_path = dir.join("profiles.json");
+        let profiles = fs::read_to_string(&index_path)
+            .ok()
+            .and_then(|raw| {
+                let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+                serde_json::from_str::<SignatureLibraryFile>(clean).ok()
+            })
+            .map_or_else(Vec::new, |file| file.profiles);
+        Self { dir, profiles }
+    }
+
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    #[must_use]
+    pub fn profiles(&self) -> &[SignatureProfile] {
+        &self.profiles
+    }
+
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&SignatureProfile> {
+        self.profiles.iter().find(|p| p.id == id)
+    }
+
+    #[must_use]
+    pub fn profile_image_path(&self, profile: &SignatureProfile) -> PathBuf {
+        self.dir.join(&profile.image_file)
+    }
+
+    #[must_use]
+    pub fn profile_facsimile_path(&self, profile: &SignatureProfile) -> Option<PathBuf> {
+        profile
+            .facsimile_file
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map(|name| self.dir.join(name))
+    }
+
+    pub fn upsert(&mut self, profile: SignatureProfile) -> io::Result<()> {
+        if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+            *existing = profile;
+        } else {
+            self.profiles.push(profile);
+        }
+        self.save()
+    }
+
+    pub fn remove(&mut self, id: &str) -> io::Result<bool> {
+        let Some(pos) = self.profiles.iter().position(|p| p.id == id) else {
+            return Ok(false);
+        };
+        let removed = self.profiles.remove(pos);
+        if !removed.image_file.is_empty() {
+            let _ = fs::remove_file(self.dir.join(&removed.image_file));
+        }
+        if let Some(facsimile_path) = self.profile_facsimile_path(&removed) {
+            let _ = fs::remove_file(facsimile_path);
+        }
+        self.save()?;
+        Ok(true)
+    }
+
+    pub fn save(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let payload = SignatureLibraryFile {
+            profiles: self.profiles.clone(),
+        };
+        let json = serde_json::to_string_pretty(&payload)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let seq = SIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .dir
+            .join(format!(".profiles.json.tmp.{}.{seq}", std::process::id()));
+        let target = self.dir.join("profiles.json");
+        if let Err(err) = fs::write(&tmp_path, json) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = replace_atomic(&tmp_path, &target) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn export_profile_bundle(&self, id: &str, dest_path: &Path) -> io::Result<()> {
+        let profile = self.get(id).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "signature profile not found")
+        })?;
+        let image_bytes = fs::read(self.profile_image_path(profile))?;
+        let facsimile_png_base64 = match self.profile_facsimile_path(profile) {
+            Some(path) if path.exists() => Some(encode_base64(&fs::read(path)?)),
+            _ => None,
+        };
+        let bundle = SignatureProfileBundle {
+            version: SIGNATURE_BUNDLE_VERSION,
+            name: profile.name.clone(),
+            kind: profile.kind,
+            default_width_ratio: profile.default_width_ratio,
+            stamp: profile.stamp.clone(),
+            image_png_base64: encode_base64(&image_bytes),
+            facsimile_png_base64,
+        };
+        let json = serde_json::to_string_pretty(&bundle)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let parent = dest_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let seq = SIG_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".kadrj-sig.tmp.{}.{seq}", std::process::id()));
+        if let Err(err) = fs::write(&tmp_path, json) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = replace_atomic(&tmp_path, dest_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn import_profile_bundle(
+        &mut self,
+        src_path: &Path,
+        new_id: String,
+    ) -> io::Result<SignatureProfile> {
+        if fs::metadata(src_path)?.len() > MAX_SIGNATURE_BUNDLE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "signature bundle exceeds maximum size",
+            ));
+        }
+        let raw = fs::read_to_string(src_path)?;
+        let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        let bundle: SignatureProfileBundle = serde_json::from_str(clean)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if bundle.version == 0 || bundle.version > SIGNATURE_BUNDLE_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported signature bundle version",
+            ));
+        }
+        let image_bytes = decode_base64(&bundle.image_png_base64)?;
+        if !image_bytes.starts_with(PNG_MAGIC) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "signature bundle image is not a valid PNG",
+            ));
+        }
+        let facsimile_bytes = match bundle.facsimile_png_base64.as_deref() {
+            Some(raw_b64) if !raw_b64.trim().is_empty() => {
+                let bytes = decode_base64(raw_b64)?;
+                if !bytes.starts_with(PNG_MAGIC) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "signature bundle facsimile is not a valid PNG",
+                    ));
+                }
+                Some(bytes)
+            }
+            _ => None,
+        };
+        let width_ratio = if bundle.default_width_ratio.is_finite() {
+            bundle
+                .default_width_ratio
+                .clamp(MIN_STAMP_WIDTH_RATIO, MAX_STAMP_WIDTH_RATIO)
+        } else {
+            DEFAULT_STAMP_WIDTH_RATIO
+        };
+        let name = if bundle.name.trim().is_empty() {
+            fallback_bundle_name(src_path, &new_id)
+        } else {
+            bundle.name.trim().to_string()
+        };
+        fs::create_dir_all(&self.dir)?;
+        let image_file = format!("{new_id}.png");
+        let image_path = self.dir.join(&image_file);
+        fs::write(&image_path, &image_bytes)?;
+        let facsimile_file = if let Some(fac_bytes) = facsimile_bytes {
+            let fac_name = format!("{new_id}_facsimile.png");
+            if let Err(err) = fs::write(self.dir.join(&fac_name), &fac_bytes) {
+                let _ = fs::remove_file(&image_path);
+                return Err(err);
+            }
+            Some(fac_name)
+        } else {
+            None
+        };
+        let profile = SignatureProfile {
+            id: new_id,
+            name,
+            kind: bundle.kind,
+            image_file,
+            facsimile_file: facsimile_file.clone(),
+            default_width_ratio: width_ratio,
+            stamp: bundle.stamp,
+            pfx_path: None,
+        };
+        if let Err(err) = self.upsert(profile.clone()) {
+            let _ = fs::remove_file(&image_path);
+            if let Some(fac_name) = facsimile_file {
+                let _ = fs::remove_file(self.dir.join(fac_name));
+            }
+            return Err(err);
+        }
+        Ok(profile)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{
+        DEFAULT_STAMP_FONT_SCALE_PCT, DEFAULT_STAMP_WIDTH_RATIO, MAX_STAMP_WIDTH_RATIO,
+        MIN_STAMP_WIDTH_RATIO, PNG_MAGIC, SignatureConfig, SignatureKind, SignatureProfile,
+        SignatureStore, StampFields, StampTemplate, current_signing_timestamp, decode_base64,
+        encode_base64,
+    };
+
+    static STORE_TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn signature_store_roundtrips_and_deletes_png_asset() {
+        let seq = STORE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("kadrj_sig_store_{}_{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut store = SignatureStore::load_from_dir(dir.clone());
+        assert_eq!(store.profiles(), []);
+
+        let profile = SignatureProfile {
+            id: "org_1".to_string(),
+            name: "Иванов И.И.".to_string(),
+            kind: SignatureKind::Stamp,
+            image_file: "org_1.png".to_string(),
+            facsimile_file: Some("org_1_facsimile.png".to_string()),
+            default_width_ratio: 0.30,
+            stamp: Some(StampFields {
+                owner: "Иванов Иван Иванович".to_string(),
+                position: "Руководитель".to_string(),
+                organization: "Организация № 1".to_string(),
+                signed_date: "01.02.2026".to_string(),
+                template: StampTemplate::Classic,
+                ..StampFields::default()
+            }),
+            pfx_path: None,
+        };
+        fs::create_dir_all(&dir).unwrap();
+        let png_path = store.profile_image_path(&profile);
+        fs::write(&png_path, b"fake_png").unwrap();
+        let facsimile_path = store.profile_facsimile_path(&profile).unwrap();
+        fs::write(&facsimile_path, b"fake_facsimile").unwrap();
+        store.upsert(profile).unwrap();
+
+        let mut reloaded = SignatureStore::load_from_dir(dir.clone());
+        assert_eq!(reloaded.profiles().len(), 1);
+        let loaded_profile = reloaded.get("org_1").unwrap();
+        assert_eq!(loaded_profile.name, "Иванов И.И.");
+        assert_eq!(
+            loaded_profile.stamp.as_ref().unwrap().position,
+            "Руководитель"
+        );
+
+        assert!(reloaded.remove("org_1").unwrap());
+        assert_eq!(reloaded.profiles(), []);
+        assert!(!png_path.exists());
+        assert!(!facsimile_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signature_config_normalizes_width_ratio_and_empty_id() {
+        let cfg = SignatureConfig {
+            auto_save_on_place: true,
+            last_profile_id: Some("   ".to_string()),
+            remember_last_position: true,
+            default_width_ratio: 5.0,
+        }
+        .normalized();
+        assert_eq!(cfg.last_profile_id, None);
+        assert!((cfg.default_width_ratio - MAX_STAMP_WIDTH_RATIO).abs() < 1e-6);
+
+        let nan_cfg = SignatureConfig {
+            default_width_ratio: f32::NAN,
+            ..SignatureConfig::default()
+        }
+        .normalized();
+        assert!((nan_cfg.default_width_ratio - DEFAULT_STAMP_WIDTH_RATIO).abs() < 1e-6);
+
+        let tiny_cfg = SignatureConfig {
+            default_width_ratio: 0.001,
+            ..SignatureConfig::default()
+        }
+        .normalized();
+        assert!((tiny_cfg.default_width_ratio - MIN_STAMP_WIDTH_RATIO).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_stamp_fields_deserialize_with_empty_optional_fields() {
+        let raw = r#"{"header":"КОПИЯ ВЕРНА","owner":"Петров П.П.","template":"classic"}"#;
+        let parsed: StampFields = serde_json::from_str(raw).unwrap();
+        assert_eq!(parsed.header, "КОПИЯ ВЕРНА");
+        assert_eq!(parsed.owner, "Петров П.П.");
+        assert_eq!(parsed.position, "");
+        assert_eq!(parsed.signed_date, "");
+        assert_eq!(parsed.note, "");
+        assert_eq!(parsed.issuer, "");
+        assert_eq!(parsed.template, StampTemplate::Classic);
+        assert!(!parsed.include_signed_date);
+        assert_eq!(parsed.font_scale_pct, DEFAULT_STAMP_FONT_SCALE_PCT);
+        assert!(parsed.show_owner);
+        assert!(parsed.show_position);
+        assert!(parsed.show_organization);
+        assert!(parsed.show_certificate);
+        assert!(parsed.show_issuer);
+        assert!(parsed.show_validity);
+        assert!(parsed.show_note);
+        assert!((parsed.clamped_font_scale() - 1.0).abs() < 1e-6);
+
+        let clamped = StampFields {
+            font_scale_pct: 250,
+            ..StampFields::default()
+        };
+        assert!((clamped.clamped_font_scale() - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn signing_timestamp_matches_gost_date_time_format() {
+        let ts = current_signing_timestamp();
+        let bytes = ts.as_bytes();
+        assert_eq!(bytes.len(), 19);
+        assert_eq!(bytes[2], b'.');
+        assert_eq!(bytes[5], b'.');
+        assert_eq!(bytes[10], b' ');
+        assert_eq!(bytes[13], b':');
+        assert_eq!(bytes[16], b':');
+        assert!(
+            bytes
+                .iter()
+                .enumerate()
+                .all(|(idx, b)| { matches!(idx, 2 | 5 | 10 | 13 | 16) || b.is_ascii_digit() })
+        );
+    }
+
+    #[test]
+    fn base64_roundtrips_all_padding_remainders() {
+        for len in [0usize, 1, 2, 3, 4, 5, 17, 256] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 37 % 251) as u8).collect();
+            let encoded = encode_base64(&payload);
+            let decoded = decode_base64(&encoded).unwrap();
+            assert_eq!(decoded, payload);
+        }
+        assert!(decode_base64("abc").is_err());
+        assert!(decode_base64("ab==cd==").is_err());
+        assert!(decode_base64("@@@@").is_err());
+    }
+
+    #[test]
+    fn export_and_import_profile_bundle_roundtrips_visual_assets() {
+        let seq = STORE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("kadrj_sig_bundle_{}_{seq}", std::process::id()));
+        let source_dir = root.join("src");
+        let target_dir = root.join("dst");
+        let bundle_path = root.join("director.kadrj-sig.json");
+        let _ = fs::remove_dir_all(&root);
+
+        let mut source_store = SignatureStore::load_from_dir(source_dir.clone());
+        let exported_profile = SignatureProfile {
+            id: "sig_orig".to_string(),
+            name: "Организация № 1".to_string(),
+            kind: SignatureKind::Stamp,
+            image_file: "sig_orig.png".to_string(),
+            facsimile_file: Some("sig_orig_facsimile.png".to_string()),
+            default_width_ratio: 0.34,
+            stamp: Some(StampFields {
+                header: "ДОКУМЕНТ ПОДПИСАН\nЭЛЕКТРОННОЙ ПОДПИСЬЮ".to_string(),
+                owner: "Иванов Иван Иванович".to_string(),
+                position: "Директор".to_string(),
+                color_hex: "#1B3A70".to_string(),
+                template: StampTemplate::Combined,
+                include_signed_date: true,
+                font_scale_pct: 120,
+                ..StampFields::default()
+            }),
+            pfx_path: None,
+        };
+        let mut main_png = PNG_MAGIC.to_vec();
+        main_png.extend_from_slice(b"main_payload");
+        let mut fac_png = PNG_MAGIC.to_vec();
+        fac_png.extend_from_slice(b"facsimile_payload");
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(
+            source_store.profile_image_path(&exported_profile),
+            &main_png,
+        )
+        .unwrap();
+        fs::write(
+            source_store
+                .profile_facsimile_path(&exported_profile)
+                .unwrap(),
+            &fac_png,
+        )
+        .unwrap();
+        source_store.upsert(exported_profile).unwrap();
+        source_store
+            .export_profile_bundle("sig_orig", &bundle_path)
+            .unwrap();
+
+        let mut target_store = SignatureStore::load_from_dir(target_dir);
+        let imported = target_store
+            .import_profile_bundle(&bundle_path, "sig_imported".to_string())
+            .unwrap();
+        assert_eq!(imported.name, "Организация № 1");
+        assert_eq!(imported.stamp.as_ref().unwrap().font_scale_pct, 120);
+        assert!(imported.stamp.as_ref().unwrap().include_signed_date);
+        assert_eq!(
+            fs::read(target_store.profile_image_path(&imported)).unwrap(),
+            main_png
+        );
+        assert_eq!(
+            fs::read(target_store.profile_facsimile_path(&imported).unwrap()).unwrap(),
+            fac_png
+        );
+
+        let bad_bundle = root.join("bad.kadrj-sig.json");
+        fs::write(&bad_bundle, r#"{"version":1,"image_png_base64":"AAAA"}"#).unwrap();
+        assert!(
+            target_store
+                .import_profile_bundle(&bad_bundle, "sig_bad".to_string())
+                .is_err()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

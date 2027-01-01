@@ -61,6 +61,7 @@ use crate::edit_flow::EditState;
 use crate::notifications::{
     ToastNotice, ToastSample, dispatch_notice_native_toast, is_alert_notification,
 };
+use crate::pdf_sign::PdfSignState;
 use crate::pdf_tools::PdfToolsState;
 use crate::rotate_flow::RotateState;
 use crate::settings_view::SettingsTab;
@@ -142,6 +143,7 @@ pub struct KadrjApp {
     pub(crate) pdf_scroll_y: f32,
     pub(crate) pdf_auth: PdfAuthState,
     pub(crate) pdf_tools: PdfToolsState,
+    pub(crate) pdf_sign: PdfSignState,
 
     pub(crate) fitter: ImageFitter,
     pub(crate) viewport_size: ViewportSize,
@@ -397,6 +399,7 @@ impl KadrjApp {
             pdf_scroll_y: 0.0,
             pdf_auth: PdfAuthState::default(),
             pdf_tools: PdfToolsState::default(),
+            pdf_sign: PdfSignState::default(),
             fitter: ImageFitter::default(),
             viewport_size: init.viewport_size,
             window_pos: (0, 0),
@@ -545,6 +548,7 @@ impl KadrjApp {
                 || self.tiff.cache.has_pending_work()
                 || self.file_thumb_worker.has_pending_work()
                 || self.compress.has_pending_work()
+                || self.pdf_sign.committing
                 || self.rotate.is_pending();
         if has_fast_work {
             return Some(ACTIVE_POLL_MS);
@@ -1125,6 +1129,7 @@ impl KadrjApp {
                 Task::none()
             }
             Message::DocScrollbarSetRatio(ratio) => self.handle_doc_scrollbar_ratio(ratio),
+            Message::PdfSign(sign_msg) => self.handle_pdf_sign_message(sign_msg),
             other => {
                 let mut slot = Some(other);
                 if let Some(task) = self.try_update_compress_message(&mut slot) {

@@ -336,6 +336,8 @@ impl KadrjApp {
             self.edit_ui_mode = false;
         } else if self.is_editing_tool_active() || self.is_compress_panel_open() {
             return self.request_exit_edit_mode();
+        } else if self.is_pdf_sign_open() {
+            self.handle_pdf_sign_escape();
         } else if self.pdf_tools.search.open {
             self.close_pdf_search();
         } else if self.pdf_tools.selection.is_some() || self.pdf_tools.text_tool_active {
@@ -474,6 +476,7 @@ impl KadrjApp {
             }
             ToolActionId::PdfSearch => self.toggle_pdf_search(),
             ToolActionId::PdfReadingMode => self.cycle_pdf_reading_mode(),
+            ToolActionId::PdfStampSign => self.toggle_pdf_sign_panel(),
             _ => {
                 self.show_toast(ToastTone::Info, t!("msg.future_feature"), None);
                 Task::none()
@@ -727,6 +730,12 @@ impl KadrjApp {
         if self.pdf_auth.prompt.is_some() {
             return self.handle_pdf_password_dialog_key(physical_key);
         }
+        if self.pdf_sign.creator.is_some() {
+            if physical_key == keyboard::key::Physical::Code(keyboard::key::Code::Escape) {
+                self.pdf_sign.creator = None;
+            }
+            return Task::none();
+        }
         if self.pending_delete_confirm.is_some() {
             return self.handle_delete_dialog_key(physical_key);
         }
@@ -766,6 +775,14 @@ impl KadrjApp {
                 && key == PhysicalKey::Enter
             {
                 return self.apply_active_edit_tool();
+            }
+            if self.is_pdf_sign_open()
+                && self.active_popover.is_none()
+                && self.held_modifiers == Modifiers::NONE
+                && key == PhysicalKey::Enter
+                && self.pdf_sign.placed.is_some()
+            {
+                return self.commit_pdf_sign_default();
             }
             let binding = Binding::key_with(self.held_modifiers, key);
             if let Some(action) = self.keymap.resolve(self.active_input_mode(), binding) {
@@ -1072,6 +1089,36 @@ impl KadrjApp {
                 self.handle_pdf_text_select_end();
                 Task::none()
             }
+            CanvasEvent::PdfStampPlaceAt {
+                page_index,
+                center_u,
+                center_v,
+            } => {
+                self.handle_pdf_stamp_place_at(page_index, center_u, center_v);
+                Task::none()
+            }
+            CanvasEvent::PdfStampDragUpdate {
+                page_index,
+                handle,
+                start_u,
+                start_v,
+                current_u,
+                current_v,
+                orig_rect,
+            } => {
+                self.handle_pdf_stamp_drag_update(
+                    page_index,
+                    handle,
+                    (start_u, start_v),
+                    (current_u, current_v),
+                    orig_rect,
+                );
+                Task::none()
+            }
+            CanvasEvent::PdfStampDragEnd => {
+                self.handle_pdf_stamp_drag_end();
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -1154,6 +1201,7 @@ impl KadrjApp {
                 if self.fullscreen
                     && !self.is_editing_tool_active()
                     && !self.is_compress_panel_open()
+                    && !self.is_pdf_sign_open()
                     && self.held_modifiers == Modifiers::NONE
                     && let Some(delta) = self.fullscreen_click_delta(input, cursor)
                 {

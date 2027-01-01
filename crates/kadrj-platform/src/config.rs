@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use crate::locale::{LanguageMode, ResolvedLanguage};
 use crate::migrate_legacy::{import_legacy_file, legacy_imageresizerj_config_path};
 use crate::notification_config::NotificationConfig;
+use crate::signature_store::SignatureConfig;
 use crate::system_prefs::{DarkVariant, ThemePreference};
 use crate::viewer_config::{KeymapConfig, UiLayoutConfig, ViewerConfig};
 use crate::window_place::SavedWindowPlacement;
@@ -169,6 +170,7 @@ pub struct KadrjConfig {
     pub keymap: KeymapConfig,
     pub resizer: ResizerConfig,
     pub notifications: NotificationConfig,
+    pub signatures: SignatureConfig,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -192,6 +194,7 @@ impl Default for KadrjConfig {
             keymap: KeymapConfig::default(),
             resizer: ResizerConfig::default(),
             notifications: NotificationConfig::default(),
+            signatures: SignatureConfig::default(),
             other: BTreeMap::new(),
         }
     }
@@ -359,6 +362,7 @@ impl KadrjConfig {
         self.keymap = self.keymap.normalized();
         self.resizer = self.resizer.normalized();
         self.notifications = self.notifications.normalized();
+        self.signatures = self.signatures.normalized();
         self.show_notifications = self.notifications.any_enabled();
         self
     }
