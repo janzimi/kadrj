@@ -439,6 +439,15 @@ impl KadrjApp {
         {
             return task;
         }
+        if index < self.catalog.len()
+            && let Some(task) =
+                self.intercept_unsaved_annotations(PendingUnsavedAction::SelectCatalog {
+                    index,
+                    target_page,
+                })
+        {
+            return task;
+        }
         if self.has_uncommitted_changes() {
             if index < self.catalog.len() {
                 self.edit.pending_unsaved =
@@ -562,6 +571,11 @@ impl KadrjApp {
             return task;
         }
         if !self.is_pdf_active() && page_changed {
+            if let Some(task) =
+                self.intercept_unsaved_annotations(PendingUnsavedAction::SelectPage(page_index))
+            {
+                return task;
+            }
             if self.has_uncommitted_changes() {
                 self.edit.pending_unsaved = Some(PendingUnsavedAction::SelectPage(page_index));
                 return Task::none();
@@ -587,6 +601,7 @@ impl KadrjApp {
                     self.maybe_restore_sidebar_after_edit();
                 }
             }
+            self.reset_annotations();
         }
         self.current_page = page_index;
         self.pending_pdf_scroll_restore = None;

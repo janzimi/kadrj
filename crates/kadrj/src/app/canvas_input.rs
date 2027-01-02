@@ -91,6 +91,7 @@ impl KadrjApp {
         if !self.is_pdf_active()
             && self.is_multipage_active()
             && !self.is_editing_tool_active()
+            && !self.is_annotate_active()
             && chord_button.is_none()
             && !self.held_modifiers.alt
             && !self.held_modifiers.shift
@@ -258,6 +259,18 @@ impl KadrjApp {
                 }
                 Task::none()
             }
+            CanvasEvent::AnnotateStart { page_index, u, v } => {
+                self.handle_annotate_start(page_index, u, v);
+                Task::none()
+            }
+            CanvasEvent::AnnotateMove { page_index, u, v } => {
+                self.handle_annotate_move(page_index, u, v);
+                Task::none()
+            }
+            CanvasEvent::AnnotateEnd => {
+                self.handle_annotate_end();
+                Task::none()
+            }
             _ => Task::none(),
         }
     }
@@ -341,6 +354,7 @@ impl KadrjApp {
                     && !self.is_editing_tool_active()
                     && !self.is_compress_panel_open()
                     && !self.is_pdf_sign_open()
+                    && !self.is_annotate_active()
                     && self.held_modifiers == Modifiers::NONE
                     && let Some(delta) = self.fullscreen_click_delta(input, cursor)
                 {

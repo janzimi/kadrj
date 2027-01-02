@@ -25,6 +25,7 @@ pub const MIN_FIXED_WINDOW_HEIGHT: u32 = 240;
 pub const MAX_FIXED_WINDOW_HEIGHT: u32 = 4320;
 pub const DEFAULT_FIXED_WINDOW_HEIGHT: u32 = 680;
 pub const MAX_FLOATING_AUTOHIDE_SECS: u16 = 60;
+pub const DEFAULT_ANNOTATE_COLOR: &str = "#E11D48";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -302,6 +303,34 @@ pub enum FileNavBoundaryMode {
     Ask,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotateUnsavedBehavior {
+    #[default]
+    Ask,
+    Save,
+    SaveAs,
+    Discard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotateToolPref {
+    #[default]
+    Pen,
+    Highlighter,
+    Eraser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotateThicknessPref {
+    Thin,
+    #[default]
+    Medium,
+    Thick,
+}
+
 fn deserialize_lenient_block_list<'de, D>(
     deserializer: D,
 ) -> Result<Vec<BottomBarBlockId>, D::Error>
@@ -407,6 +436,13 @@ pub struct ViewerConfig {
     pub remember_file_state: bool,
     pub backup_original_to_trash: bool,
     pub confirm_delete_to_trash: bool,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub annotate_unsaved_behavior: AnnotateUnsavedBehavior,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub annotate_tool: AnnotateToolPref,
+    pub annotate_color_hex: String,
+    #[serde(deserialize_with = "deserialize_lenient_enum")]
+    pub annotate_thickness: AnnotateThicknessPref,
     pub reset_zoom_on_window_shrink: bool,
     #[serde(deserialize_with = "deserialize_lenient_enum")]
     pub nav_boundary_images: FileNavBoundaryMode,
@@ -474,6 +510,10 @@ impl Default for ViewerConfig {
             remember_file_state: true,
             backup_original_to_trash: false,
             confirm_delete_to_trash: true,
+            annotate_unsaved_behavior: AnnotateUnsavedBehavior::Ask,
+            annotate_tool: AnnotateToolPref::Pen,
+            annotate_color_hex: DEFAULT_ANNOTATE_COLOR.to_string(),
+            annotate_thickness: AnnotateThicknessPref::Medium,
             reset_zoom_on_window_shrink: true,
             nav_boundary_images: FileNavBoundaryMode::ImagesOnly,
             nav_boundary_tiff: FileNavBoundaryMode::Ask,
@@ -509,6 +549,15 @@ impl Default for ViewerConfig {
     }
 }
 
+fn normalize_hex_color(raw: &str, fallback: &str) -> String {
+    let clean = raw.trim().trim_start_matches('#');
+    if clean.len() == 6 && clean.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!("#{}", clean.to_ascii_uppercase())
+    } else {
+        fallback.to_string()
+    }
+}
+
 impl ViewerConfig {
     #[must_use]
     pub fn normalized(mut self) -> Self {
@@ -526,6 +575,8 @@ impl ViewerConfig {
             .fixed_window_height
             .clamp(MIN_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_HEIGHT);
         self.auto_fit_window = self.window_behavior == WindowBehaviorMode::AutoFitImage;
+        self.annotate_color_hex =
+            normalize_hex_color(&self.annotate_color_hex, DEFAULT_ANNOTATE_COLOR);
         self
     }
 }
@@ -696,7 +747,8 @@ impl KeymapConfig {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActionPlacement, BackdropMode, BottomBarBlockId, EdgeNavIconStyle, EdgeNavMode,
+        ActionPlacement, AnnotateThicknessPref, AnnotateToolPref, AnnotateUnsavedBehavior,
+        BackdropMode, BottomBarBlockId, DEFAULT_ANNOTATE_COLOR, EdgeNavIconStyle, EdgeNavMode,
         EditPanelPosition, FileNavBoundaryMode, FilmstripThumbSize, FullscreenClickNav,
         ImageDefaultZoom, KeymapConfig, KeymapPreset, MAX_EDGE_NAV_SIZE_PX,
         MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS,
@@ -788,6 +840,10 @@ mod tests {
         assert!(def.remember_file_state);
         assert!(!def.backup_original_to_trash);
         assert!(def.confirm_delete_to_trash);
+        assert_eq!(def.annotate_unsaved_behavior, AnnotateUnsavedBehavior::Ask);
+        assert_eq!(def.annotate_tool, AnnotateToolPref::Pen);
+        assert_eq!(def.annotate_color_hex, DEFAULT_ANNOTATE_COLOR);
+        assert_eq!(def.annotate_thickness, AnnotateThicknessPref::Medium);
         assert!(def.reset_zoom_on_window_shrink);
         assert_eq!(def.nav_boundary_images, FileNavBoundaryMode::ImagesOnly);
         assert_eq!(def.nav_boundary_tiff, FileNavBoundaryMode::Ask);
@@ -805,6 +861,20 @@ mod tests {
         assert!(!fixed_clamped.auto_fit_window);
         assert_eq!(MAX_FIXED_WINDOW_WIDTH, 7680);
         assert_eq!(MIN_FIXED_WINDOW_HEIGHT, 240);
+
+        let color_norm = ViewerConfig {
+            annotate_color_hex: " 2563eb ".to_string(),
+            ..ViewerConfig::default()
+        }
+        .normalized();
+        assert_eq!(color_norm.annotate_color_hex, "#2563EB");
+
+        let bad_color = ViewerConfig {
+            annotate_color_hex: "oops".to_string(),
+            ..ViewerConfig::default()
+        }
+        .normalized();
+        assert_eq!(bad_color.annotate_color_hex, DEFAULT_ANNOTATE_COLOR);
     }
 
     #[test]

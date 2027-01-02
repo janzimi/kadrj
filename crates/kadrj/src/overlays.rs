@@ -8,8 +8,8 @@ use iced::widget::{
 };
 use iced::{Background, Border, Color, Element, Length, Padding, Shadow, Vector, mouse};
 use kadrj_platform::{
-    ActionPlacement, EdgeNavIconStyle, EdgeNavMode, FloatingBarOrientation, UiLayoutConfig,
-    UiShadowLevel,
+    ActionPlacement, AnnotateUnsavedBehavior, EdgeNavIconStyle, EdgeNavMode,
+    FloatingBarOrientation, UiLayoutConfig, UiShadowLevel,
 };
 use kadrj_ui::{
     ButtonTone, IconName, TooltipPosition, UiTheme, action_button, icon, modal_dialog, ui_tooltip,
@@ -17,6 +17,7 @@ use kadrj_ui::{
 use kadrj_viewer::{ActionId, QatActionId, ToolActionId, actions_in_placement};
 use rust_i18n::t;
 
+use crate::annotate_flow::{AnnotateMessage, AnnotatePopoverAnchor};
 use crate::app::{KadrjApp, Message, PdfPasswordPrompt, PendingBoundaryNav, pdf_password_input_id};
 use crate::bottom_bar::tool_icon;
 use crate::settings_view::SettingsTab;
@@ -100,7 +101,10 @@ pub(crate) const fn is_tool_supported_for_media(
         ToolActionId::FlipHorizontal
         | ToolActionId::FlipVertical
         | ToolActionId::CropAndHorizon => matches!(media, ActiveMediaClass::Image { .. }),
-        ToolActionId::RotateLeft | ToolActionId::RotateRight | ToolActionId::CompressResize => {
+        ToolActionId::RotateLeft
+        | ToolActionId::RotateRight
+        | ToolActionId::Annotate
+        | ToolActionId::CompressResize => {
             matches!(
                 media,
                 ActiveMediaClass::Image { .. } | ActiveMediaClass::Pdf
@@ -140,6 +144,7 @@ pub(crate) fn tool_label(tool: ToolActionId) -> String {
         ToolActionId::FlipHorizontal => "action.flip_h",
         ToolActionId::FlipVertical => "action.flip_v",
         ToolActionId::CropAndHorizon => "action.crop",
+        ToolActionId::Annotate => "action.annotate",
         ToolActionId::CompressResize => "action.compress",
         ToolActionId::BatchMode => "action.batch",
         ToolActionId::ContactSheet => "action.contact_sheet",
@@ -395,6 +400,30 @@ fn compute_floating_top_avoiding_search(
     None
 }
 
+#[must_use]
+pub(crate) fn floating_toolbar_rect(app: &KadrjApp, ui: &UiTheme) -> (f32, f32, f32, f32) {
+    let vp = (
+        app.viewport_size.width as f32,
+        app.viewport_size.height as f32,
+    );
+    let bar_size = floating_toolbar_bounds_size(app, ui);
+    let rel = active_floating_rel(app);
+    let (left, mut top) = floating_rel_to_px(rel, vp, bar_size);
+    if app.is_pdf_active()
+        && app.pdf_tools.search.open
+        && app.floating_drag.is_none()
+        && let Some(shifted) = compute_floating_top_avoiding_search(
+            vp,
+            (left, top),
+            bar_size,
+            (ui.tokens.scaled(360.0), ui.tokens.scaled(40.0)),
+        )
+    {
+        top = shifted;
+    }
+    (left, top, bar_size.0, bar_size.1)
+}
+
 fn place_floating_toolbar<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
@@ -546,23 +575,49 @@ fn build_floating_toolbar_box<'a>(
     let media = active_media_class(app);
     for &tool in tools {
         let enabled = is_tool_supported_for_media(tool, media);
-        let active = (tool == ToolActionId::PdfTextOcr && app.pdf_tools.text_tool_active)
+        let active = (tool == ToolActionId::Annotate && app.is_annotate_active())
+            || (tool == ToolActionId::PdfTextOcr && app.pdf_tools.text_tool_active)
             || (tool == ToolActionId::PdfSearch && app.pdf_tools.search.open)
             || (tool == ToolActionId::PdfStampSign && app.is_pdf_sign_open());
+        let btn_icon = if tool == ToolActionId::Annotate {
+            app.annotate_button_icon()
+        } else {
+            tool_icon(tool)
+        };
         let btn = float_icon_btn(
             ui,
-            tool_icon(tool),
+            btn_icon,
             active,
             tool == ToolActionId::DeleteToTrash,
             enabled.then_some(Message::RunToolAction(tool)),
         );
-        items.push(maybe_float_tip(
-            ui,
-            btn,
-            tool_label(tool),
-            tip_pos,
-            dragging,
-        ));
+        if tool == ToolActionId::Annotate && enabled && !dragging {
+            let hovered_btn = mouse_area(btn)
+                .on_enter(Message::Annotate(AnnotateMessage::HoverButton(
+                    AnnotatePopoverAnchor::Floating,
+                    true,
+                )))
+                .on_exit(Message::Annotate(AnnotateMessage::HoverButton(
+                    AnnotatePopoverAnchor::Floating,
+                    false,
+                )))
+                .into();
+            items.push(maybe_float_tip(
+                ui,
+                hovered_btn,
+                tool_label(tool),
+                tip_pos,
+                app.annotate.popover_open(),
+            ));
+        } else {
+            items.push(maybe_float_tip(
+                ui,
+                btn,
+                tool_label(tool),
+                tip_pos,
+                dragging,
+            ));
+        }
     }
     let show_orient = app.config.ui_layout.floating_toolbar_show_orient;
     let show_settings = app.config.ui_layout.floating_toolbar_show_settings;
@@ -649,7 +704,8 @@ pub fn view_floating_toolbar<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Option<Elem
     let hidden_now = autohide_enabled
         && !app.floating_bar_visible
         && !app.floating_bar_hovered
-        && app.floating_drag.is_none();
+        && app.floating_drag.is_none()
+        && !app.annotate.popover_open();
     if hidden_now {
         let (hit_w, hit_h) = floating_toolbar_bounds_size(app, ui);
         let hit_zone = mouse_area(
@@ -953,6 +1009,117 @@ pub fn view_unsaved_edits_dialog<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element
 }
 
 #[must_use]
+pub fn view_unsaved_annotations_dialog<'a>(
+    app: &'a KadrjApp,
+    ui: &UiTheme,
+) -> Element<'a, Message> {
+    let file_name = app
+        .active_path
+        .as_deref()
+        .and_then(std::path::Path::file_name)
+        .map_or_else(
+            || t!("edit.unsaved_untitled").into_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+    let body_text = format!("{}: «{file_name}»?", t!("annotate.unsaved_body"));
+    let checked = app.annotate.remember_choice;
+    let accent = ui.palette.accent.to_iced();
+    let border_col = if checked {
+        accent
+    } else {
+        ui.palette.border_strong.to_iced()
+    };
+    let box_bg = if checked {
+        accent
+    } else {
+        ui.palette.surface_sunken.to_iced()
+    };
+    let box_inner: Element<'a, Message> = if checked {
+        icon(IconName::Check, ui.tokens.scaled(11.0), Color::WHITE).into()
+    } else {
+        Space::new().into()
+    };
+    let check_box = container(box_inner)
+        .width(Length::Fixed(ui.tokens.scaled(16.0)))
+        .height(Length::Fixed(ui.tokens.scaled(16.0)))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(box_bg)),
+            border: Border {
+                color: border_col,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..container::Style::default()
+        });
+    let remember_btn = button(
+        row![
+            check_box,
+            text(t!("annotate.unsaved_remember").into_owned())
+                .size(ui.tokens.text.caption)
+                .color(ui.palette.text_primary.to_iced()),
+        ]
+        .spacing(8)
+        .align_y(Vertical::Center),
+    )
+    .padding(Padding::from([2.0, 0.0]))
+    .on_press(Message::Annotate(AnnotateMessage::ToggleRememberChoice))
+    .style(|_, _| button::Style {
+        background: None,
+        ..button::Style::default()
+    });
+    let body = Column::new()
+        .spacing(ui.tokens.spacing.sm)
+        .push(
+            text(body_text)
+                .size(ui.tokens.text.body)
+                .color(ui.palette.text_secondary.to_iced()),
+        )
+        .push(remember_btn);
+    let footer = row![
+        action_button(
+            ui,
+            t!("edit.unsaved_discard"),
+            None,
+            ButtonTone::Danger,
+            Some(Message::Annotate(AnnotateMessage::UnsavedChoose(
+                AnnotateUnsavedBehavior::Discard
+            ))),
+        ),
+        action_button(
+            ui,
+            t!("file.save_as"),
+            None,
+            ButtonTone::Secondary,
+            Some(Message::Annotate(AnnotateMessage::UnsavedChoose(
+                AnnotateUnsavedBehavior::SaveAs
+            ))),
+        ),
+        action_button(
+            ui,
+            t!("edit.unsaved_save"),
+            Some(IconName::Save),
+            ButtonTone::Primary,
+            Some(Message::Annotate(AnnotateMessage::UnsavedChoose(
+                AnnotateUnsavedBehavior::Save
+            ))),
+        ),
+    ]
+    .spacing(ui.tokens.spacing.sm);
+    modal_dialog(
+        ui,
+        t!("annotate.unsaved_title"),
+        body,
+        footer,
+        Some((
+            Message::Annotate(AnnotateMessage::UnsavedCancel),
+            t!("edit.unsaved_cancel").into_owned(),
+        )),
+    )
+}
+
+#[must_use]
 pub fn view_pdf_password_dialog<'a>(
     prompt: &PdfPasswordPrompt,
     ui: &UiTheme,
@@ -1134,6 +1301,22 @@ mod tests {
         assert!(!is_tool_supported_for_media(
             ToolActionId::FlipHorizontal,
             ActiveMediaClass::Pdf
+        ));
+        assert!(is_tool_supported_for_media(
+            ToolActionId::Annotate,
+            img_file
+        ));
+        assert!(is_tool_supported_for_media(
+            ToolActionId::Annotate,
+            img_clip
+        ));
+        assert!(is_tool_supported_for_media(
+            ToolActionId::Annotate,
+            ActiveMediaClass::Pdf
+        ));
+        assert!(!is_tool_supported_for_media(
+            ToolActionId::Annotate,
+            ActiveMediaClass::Empty
         ));
         assert!(!is_tool_supported_for_media(
             ToolActionId::CompressResize,

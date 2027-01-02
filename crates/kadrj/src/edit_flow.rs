@@ -228,6 +228,7 @@ impl KadrjApp {
             || self.compress.undo_restoring
             || self.delete_page.active
             || self.pdf_sign.is_busy()
+            || self.annotate.saving
     }
 
     pub(crate) fn is_non_rotate_save_busy(&self) -> bool {
@@ -236,6 +237,7 @@ impl KadrjApp {
             || self.compress.is_busy()
             || self.delete_page.active
             || self.pdf_sign.is_busy()
+            || self.annotate.is_busy()
     }
 
     pub(super) fn is_save_busy(&self) -> bool {
@@ -248,7 +250,8 @@ impl KadrjApp {
 
     pub(crate) fn can_undo_active(&self) -> bool {
         !self.is_save_busy()
-            && (self.rotate.is_pending()
+            && (self.annotate.session.can_undo()
+                || self.rotate.is_pending()
                 || self.has_pending_tool_changes()
                 || self.has_pending_compress_changes()
                 || self.edit.history.can_undo()
@@ -256,7 +259,9 @@ impl KadrjApp {
     }
 
     pub(crate) fn can_redo_active(&self) -> bool {
-        !self.is_save_busy() && self.rotate.is_idle() && self.edit.history.can_redo()
+        !self.is_save_busy()
+            && (self.annotate.session.can_redo()
+                || (self.rotate.is_idle() && self.edit.history.can_redo()))
     }
 
     pub(crate) fn active_edit_mode_kind(&self) -> Option<ActiveEditModeKind> {
@@ -346,6 +351,7 @@ impl KadrjApp {
             || self.compress.undo_restoring
             || self.delete_page.active
             || self.pdf_sign.committing
+            || self.annotate.saving
             || self
                 .edit
                 .last_self_saved
@@ -468,6 +474,9 @@ impl KadrjApp {
         if self.is_save_busy() {
             return Task::none();
         }
+        if self.try_annotate_undo() {
+            return Task::none();
+        }
         if let Some(task) = self.cancel_pending_rotation() {
             return task;
         }
@@ -528,7 +537,13 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_redo(&mut self) -> Task<Message> {
-        if self.is_save_busy() || !self.rotate.is_idle() {
+        if self.is_save_busy() {
+            return Task::none();
+        }
+        if self.try_annotate_redo() {
+            return Task::none();
+        }
+        if !self.rotate.is_idle() {
             return Task::none();
         }
         let reopen_spec = self.active_reopen_spec();
@@ -580,7 +595,10 @@ impl KadrjApp {
             return task;
         }
         let compress_committing = self.compress.panel.as_ref().is_some_and(|p| p.committing);
-        if self.edit.active_save.is_some_and(|active| active.in_place) || compress_committing {
+        if self.edit.active_save.is_some_and(|active| active.in_place)
+            || compress_committing
+            || self.annotate.saving
+        {
             self.edit.after_save_action = Some(PendingUnsavedAction::CloseWindow);
             return Task::none();
         }
@@ -588,8 +606,12 @@ impl KadrjApp {
             || self.compress.is_busy()
             || self.delete_page.active
             || self.pdf_sign.is_busy()
+            || self.annotate.is_busy()
         {
             return Task::none();
+        }
+        if let Some(task) = self.intercept_unsaved_annotations(PendingUnsavedAction::CloseWindow) {
+            return task;
         }
         if self.has_uncommitted_changes() {
             self.edit.pending_unsaved = Some(PendingUnsavedAction::CloseWindow);

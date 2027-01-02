@@ -56,6 +56,7 @@ use kadrj_viewer::{
 };
 use rust_i18n::t;
 
+use crate::annotate_flow::AnnotateState;
 use crate::compress_flow::CompressState;
 use crate::delete_flow::{DeletePageState, PendingDeleteConfirm};
 use crate::edit_flow::EditState;
@@ -110,6 +111,7 @@ pub struct KadrjApp {
     pub(crate) edit: EditState,
     pub(crate) rotate: RotateState,
     pub(crate) compress: CompressState,
+    pub(crate) annotate: AnnotateState,
     pub(crate) delete_page: DeletePageState,
     pub(crate) active_properties: Option<MediaProperties>,
     pub(crate) media_generation: u64,
@@ -374,6 +376,7 @@ impl KadrjApp {
             edit: EditState::default(),
             rotate: RotateState::default(),
             compress: CompressState::default(),
+            annotate: AnnotateState::default(),
             delete_page: DeletePageState::default(),
             active_properties: None,
             media_generation: 0,
@@ -470,7 +473,11 @@ impl KadrjApp {
     }
 
     pub fn app_title(&self) -> String {
-        let marker = if self.has_unsaved_edits() { "• " } else { "" };
+        let marker = if self.has_unsaved_edits() || self.has_unsaved_annotations() {
+            "• "
+        } else {
+            ""
+        };
         if let Some(path) = &self.active_path
             && let Some(name) = path.file_name()
         {
@@ -524,6 +531,8 @@ impl KadrjApp {
             && self.is_image_unedited()
             && !self.is_editing_tool_active()
             && !self.is_compress_panel_open()
+            && !self.is_annotate_active()
+            && !self.has_unsaved_annotations()
             && self.active_media.as_ref().is_some_and(|media| {
                 matches!(
                     media.as_ref(),
@@ -551,11 +560,13 @@ impl KadrjApp {
                 })
                 || (self.fullscreen && self.fullscreen_bar_visible)
                 || self.hover_menus.has_pending_timer()
+                || self.annotate.has_pending_timer()
                 || self.pdf_cache.has_pending_work()
                 || self.tiff.cache.has_pending_work()
                 || self.file_thumb_worker.has_pending_work()
                 || self.compress.has_pending_work()
                 || self.pdf_sign.committing
+                || self.annotate.saving
                 || self.rotate.is_pending();
         if has_fast_work {
             return Some(ACTIVE_POLL_MS);
@@ -657,6 +668,9 @@ impl KadrjApp {
             } else {
                 InputMode::Crop
             };
+        }
+        if self.is_annotate_active() {
+            return InputMode::Annotate;
         }
         if self.is_pdf_active() && self.pdf_tools.text_tool_active {
             return InputMode::PdfTextSelect;
@@ -878,6 +892,8 @@ impl KadrjApp {
             && self.is_image_unedited()
             && !self.is_editing_tool_active()
             && !self.is_compress_panel_open()
+            && !self.is_annotate_active()
+            && !self.has_unsaved_annotations()
             && let Some(media) = &self.active_media
             && let DecodedMedia::Animated(anim) = media.as_ref()
             && !anim.frames.is_empty()
@@ -910,6 +926,7 @@ impl KadrjApp {
 
         if self.fullscreen
             && self.fullscreen_bar_visible
+            && !self.annotate.popover_open()
             && now.duration_since(self.last_pointer_move)
                 >= Duration::from_secs(FULLSCREEN_HIDE_SECS)
         {
@@ -982,12 +999,14 @@ impl KadrjApp {
             if self.config.ui_layout.floating_toolbar_autohide_secs > 0
                 && !self.floating_bar_hovered
                 && self.floating_drag.is_none()
+                && !self.annotate.popover_open()
             {
                 self.floating_bar_visible = false;
             }
         }
 
         self.advance_hover_menu_timers(now);
+        self.advance_annotate_popover_timer(now);
         self.advance_toast_timer(now);
     }
 
@@ -1136,6 +1155,7 @@ impl KadrjApp {
                 Task::none()
             }
             Message::DocScrollbarSetRatio(ratio) => self.handle_doc_scrollbar_ratio(ratio),
+            Message::Annotate(ann_msg) => self.handle_annotate_message(ann_msg),
             Message::PdfSign(sign_msg) => self.handle_pdf_sign_message(sign_msg),
             other => {
                 let mut slot = Some(other);

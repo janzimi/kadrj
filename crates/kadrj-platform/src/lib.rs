@@ -81,13 +81,14 @@ pub use taskbar::{
 };
 pub use trash_ops::{TrashError, move_to_trash};
 pub use viewer_config::{
-    ActionPlacement, BackdropMode, BottomBarBlockId, BottomBarStyle, DEFAULT_EDGE_NAV_SIZE_PX,
-    DEFAULT_FIXED_WINDOW_HEIGHT, DEFAULT_FIXED_WINDOW_WIDTH, DEFAULT_SIDEBAR_WIDTH_PX,
-    DEFAULT_SLIDESHOW_INTERVAL_SECS, DEFAULT_TITLE_TEMPLATE, EdgeNavIconStyle, EdgeNavMode,
-    EditPanelPosition, FallbackSortField, FileNavBoundaryMode, FilmstripThumbSize,
-    FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KeymapConfig, KeymapPreset,
-    MAX_BINDINGS_PER_ACTION, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT, MAX_FIXED_WINDOW_WIDTH,
-    MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
+    ActionPlacement, AnnotateThicknessPref, AnnotateToolPref, AnnotateUnsavedBehavior,
+    BackdropMode, BottomBarBlockId, BottomBarStyle, DEFAULT_ANNOTATE_COLOR,
+    DEFAULT_EDGE_NAV_SIZE_PX, DEFAULT_FIXED_WINDOW_HEIGHT, DEFAULT_FIXED_WINDOW_WIDTH,
+    DEFAULT_SIDEBAR_WIDTH_PX, DEFAULT_SLIDESHOW_INTERVAL_SECS, DEFAULT_TITLE_TEMPLATE,
+    EdgeNavIconStyle, EdgeNavMode, EditPanelPosition, FallbackSortField, FileNavBoundaryMode,
+    FilmstripThumbSize, FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KeymapConfig,
+    KeymapPreset, MAX_BINDINGS_PER_ACTION, MAX_EDGE_NAV_SIZE_PX, MAX_FIXED_WINDOW_HEIGHT,
+    MAX_FIXED_WINDOW_WIDTH, MAX_FLOATING_AUTOHIDE_SECS, MAX_SIDEBAR_WIDTH_PX, MIN_EDGE_NAV_SIZE_PX,
     MIN_FIXED_WINDOW_HEIGHT, MIN_FIXED_WINDOW_WIDTH, MIN_SIDEBAR_WIDTH_PX, PdfDefaultZoom,
     PdfModeSwitcherStyle, PdfReadingMode, PdfTextSelectMode, PdfViewMode, SidebarDefaultTab,
     SidebarDocAutoOpen, UiLayoutConfig, UiShadowLevel, ViewerConfig, WheelAction,

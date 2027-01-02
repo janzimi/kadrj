@@ -8,6 +8,7 @@ pub mod horizon;
 pub mod image_io;
 pub mod jpeg_opt;
 pub mod live;
+pub mod pdf_annotate;
 pub mod pdf_compress;
 pub mod pdf_crypto;
 pub mod pdf_edit;
@@ -34,6 +35,10 @@ pub use live::{
     LiveCommitOutcome, LiveEncoded, QuickCompressOutcome, commit_live_encoded,
     commit_live_encoded_with_backup, commit_live_to_path, decode_live_preview_rgba,
     encode_live_image, prepare_resized_exact, prepare_resized_image, quick_compress_file,
+};
+pub use pdf_annotate::{
+    PdfAnnotateOutcome, PdfAnnotationStroke, annotate_pdf_bytes_with_progress,
+    annotate_pdf_file_with_progress, map_page_uv_to_pdf_pt,
 };
 pub use pdf_compress::{
     PdfCompressOptions, PdfCompressOutcome, compress_pdf_bytes, compress_pdf_bytes_with_progress,

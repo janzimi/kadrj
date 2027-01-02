@@ -18,7 +18,7 @@ use kadrj_viewer::{
 };
 use rust_i18n::t;
 
-use crate::app::{KadrjApp, Message, TiffEditUpdate, reindex_tiff_after_edit_bg};
+use crate::app::{KadrjApp, Message, PendingImageZoom, TiffEditUpdate, reindex_tiff_after_edit_bg};
 use crate::compress_flow::CompressPanelState;
 use crate::notifications::ToastNotice;
 use crate::progress::{ActiveProgress, ProgressKind};
@@ -57,12 +57,14 @@ pub struct EditSaveResult {
     pub generation: u64,
     pub saved_revision: u64,
     pub in_place: bool,
+    pub baked_annotations: bool,
     pub auto_persist: AutoPersistKind,
     pub outcome: Result<SaveOutcome, SaveError>,
     pub thumb: Option<RgbaFrame>,
     pub undo_snapshot: Option<UndoSnapshot>,
     pub restore_fallback: Option<(PathBuf, UndoSnapshot)>,
     pub tiff_update: Option<TiffEditUpdate>,
+    pub saved_frame: Option<RgbaFrame>,
 }
 
 pub(super) struct EditSaveBgJob {
@@ -75,6 +77,7 @@ pub(super) struct EditSaveBgJob {
     pub(super) tiff_doc: Option<LazyTiffDocument>,
     pub(super) frame: RgbaFrame,
     pub(super) mode: SaveTaskMode,
+    pub(super) baked_annotations: bool,
     pub(super) restore_snapshot: Option<UndoSnapshot>,
     pub(super) options: SaveImageOptions,
     pub(super) pause_guard: Option<WatchPauseGuard>,
@@ -86,9 +89,11 @@ struct SaveOkFinish {
     outcome: SaveOutcome,
     saved_revision: u64,
     in_place: bool,
+    baked_annotations: bool,
     auto_persist: AutoPersistKind,
     generation: u64,
     tiff_update: Option<TiffEditUpdate>,
+    saved_frame: Option<RgbaFrame>,
 }
 
 pub(super) fn execute_edit_save_bg(job: EditSaveBgJob) -> EditSaveResult {
@@ -165,17 +170,21 @@ pub(super) fn execute_edit_save_bg(job: EditSaveBgJob) -> EditSaveResult {
     let thumb = (outcome.is_ok() && job.page_index == 0)
         .then(|| downscale_rgba(&job.frame, MAX_FILE_THUMB_SIDE));
     drop(job.pause_guard);
+    let saved_frame =
+        (outcome.is_ok() && job.mode.in_place && job.baked_annotations).then_some(job.frame);
     EditSaveResult {
         save_id: job.save_id,
         generation: job.generation,
         saved_revision: job.saved_revision,
         in_place: job.mode.in_place,
+        baked_annotations: job.baked_annotations,
         auto_persist: job.mode.auto_persist,
         outcome,
         thumb,
         undo_snapshot,
         restore_fallback,
         tiff_update,
+        saved_frame,
     }
 }
 
@@ -299,6 +308,8 @@ impl KadrjApp {
         } else {
             0
         };
+        let baked_annotations =
+            self.has_unsaved_annotations() && mode.auto_persist == AutoPersistKind::None;
         self.edit.active_save = Some(ActiveSave {
             id: save_id,
             in_place: mode.in_place,
@@ -314,6 +325,7 @@ impl KadrjApp {
             tiff_doc,
             frame,
             mode,
+            baked_annotations,
             restore_snapshot,
             options,
             pause_guard,
@@ -358,6 +370,9 @@ impl KadrjApp {
             return self.commit_active_compress_or_export();
         }
         if self.is_pdf_active() {
+            if self.has_unsaved_annotations() {
+                return self.spawn_pdf_annotate_save(None);
+            }
             return Task::none();
         }
         let keep_open = self.config.ui_layout.keep_edit_mode_on_file_switch
@@ -375,13 +390,13 @@ impl KadrjApp {
             self.edit.active_tool = None;
             self.maybe_restore_sidebar_after_edit();
         }
-        let Some(frame) = self.current_committed_rgba() else {
+        let Some(frame) = self.current_annotated_rgba() else {
             return apply_task;
         };
         let Some(path) = self.active_path.clone() else {
             return Task::batch([apply_task, self.handle_save_as_dialog()]);
         };
-        if !self.has_unsaved_edits() {
+        if !self.has_unsaved_edits() && !self.has_unsaved_annotations() {
             return apply_task;
         }
         let save_task = match self.active_overwrite_policy() {
@@ -411,7 +426,13 @@ impl KadrjApp {
     }
 
     pub(crate) fn handle_save_as_dialog(&mut self) -> Task<Message> {
-        if self.is_pdf_active() || self.is_non_rotate_save_busy() {
+        if self.is_non_rotate_save_busy() {
+            return Task::none();
+        }
+        if self.is_pdf_active() {
+            if self.has_unsaved_annotations() {
+                return self.start_pdf_annotate_save_as_dialog();
+            }
             return Task::none();
         }
         if let Some(task) = self.flush_rotation_before(AfterRotateFlush::SaveAsDialog) {
@@ -469,7 +490,7 @@ impl KadrjApp {
         if SaveFormat::from_path(&target).is_none() && target.extension().is_none() {
             target.set_extension("png");
         }
-        let Some(frame) = self.current_committed_rgba() else {
+        let Some(frame) = self.current_annotated_rgba() else {
             return Task::none();
         };
         let in_place = self
@@ -535,13 +556,42 @@ impl KadrjApp {
             self.can_overwrite_in_place(),
             has_pending_action,
         );
+        let leaves_file_after = self.edit.after_save_action.as_ref().is_some_and(|act| {
+            matches!(
+                act,
+                PendingUnsavedAction::OpenTarget { .. }
+                    | PendingUnsavedAction::SelectCatalog { .. }
+                    | PendingUnsavedAction::SelectPage(_)
+                    | PendingUnsavedAction::PasteClipboard
+                    | PendingUnsavedAction::CloseWindow
+            )
+        });
         let marked = if marks_clean {
             self.edit.history.mark_saved_at(done.saved_revision)
         } else {
             false
         };
+        let mut baked_task = Task::none();
+        if marks_clean && done.baked_annotations {
+            if done.in_place {
+                self.annotate.session.reset();
+                self.annotate.close_popover();
+                self.edit.history.clear();
+                if !leaves_file_after && let Some(baked) = done.saved_frame {
+                    baked_task = self.schedule_frame_commit(
+                        baked.clone(),
+                        baked,
+                        PendingImageZoom::KeepIfSameDims,
+                        false,
+                        false,
+                    );
+                }
+            } else {
+                self.annotate.session.mark_saved();
+            }
+        }
         if let Some(pending) = self.edit.after_save_action.take() {
-            if marked || !self.has_unsaved_edits() {
+            if marked || (!self.has_unsaved_edits() && !self.has_unsaved_annotations()) {
                 let leaves_file = matches!(
                     pending,
                     PendingUnsavedAction::OpenTarget { .. }
@@ -557,7 +607,7 @@ impl KadrjApp {
                     return self
                         .begin_load_file(done.outcome.path, TargetPage::Exact(fallback_page));
                 }
-                return self.execute_pending_unsaved(pending);
+                return Task::batch([baked_task, self.execute_pending_unsaved(pending)]);
             }
             self.edit.pending_unsaved = Some(pending);
             if tiff_reindex_failed {
@@ -588,12 +638,13 @@ impl KadrjApp {
         if done.in_place {
             let props_path = done.outcome.path;
             let generation = done.generation;
-            return Task::perform(
+            let props_task = Task::perform(
                 async move { read_properties(&props_path).ok() },
                 move |props| Message::PropertiesLoaded { generation, props },
             );
+            return Task::batch([baked_task, props_task]);
         }
-        Task::none()
+        baked_task
     }
 
     pub(crate) fn handle_save_completed(&mut self, result: EditSaveResult) -> Task<Message> {
@@ -630,9 +681,11 @@ impl KadrjApp {
                         outcome,
                         saved_revision: result.saved_revision,
                         in_place: result.in_place,
+                        baked_annotations: result.baked_annotations,
                         auto_persist: result.auto_persist,
                         generation: result.generation,
                         tiff_update: result.tiff_update,
+                        saved_frame: result.saved_frame,
                     });
                 }
                 Task::none()

@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod annotate_flow;
 mod app;
 mod bottom_bar;
 mod compress_flow;

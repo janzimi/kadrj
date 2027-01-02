@@ -16,12 +16,16 @@ pub enum InputMode {
     Crop,
     Horizon,
     PdfTextSelect,
+    Annotate,
 }
 
 impl InputMode {
     #[must_use]
     pub const fn is_exclusive_tool(self) -> bool {
-        matches!(self, Self::Crop | Self::Horizon | Self::PdfTextSelect)
+        matches!(
+            self,
+            Self::Crop | Self::Horizon | Self::PdfTextSelect | Self::Annotate
+        )
     }
 
     #[must_use]
@@ -33,6 +37,7 @@ impl InputMode {
             Self::Crop => "crop",
             Self::Horizon => "horizon",
             Self::PdfTextSelect => "pdf_text_select",
+            Self::Annotate => "annotate",
         }
     }
 
@@ -45,6 +50,7 @@ impl InputMode {
             "crop" => Some(Self::Crop),
             "horizon" => Some(Self::Horizon),
             "pdf_text_select" => Some(Self::PdfTextSelect),
+            "annotate" => Some(Self::Annotate),
             _ => None,
         }
     }
@@ -94,6 +100,7 @@ pub enum ActionId {
     FlipHorizontal,
     FlipVertical,
     OpenCropHorizon,
+    ToggleAnnotate,
     OpenCompressResize,
     Print,
     ToggleBatchMode,
@@ -140,6 +147,7 @@ const ACTION_NAMES: &[(ActionId, &str)] = &[
     (ActionId::FlipHorizontal, "flip_h"),
     (ActionId::FlipVertical, "flip_v"),
     (ActionId::OpenCropHorizon, "open_crop_horizon"),
+    (ActionId::ToggleAnnotate, "toggle_annotate"),
     (ActionId::OpenCompressResize, "open_compress_resize"),
     (ActionId::Print, "print"),
     (ActionId::ToggleBatchMode, "toggle_batch_mode"),
@@ -610,6 +618,10 @@ fn edit_ordinary_entries() -> Vec<(ActionId, Vec<Binding>)> {
             vec![Binding::key(PhysicalKey::KeyC)],
         ),
         (
+            ActionId::ToggleAnnotate,
+            vec![Binding::key(PhysicalKey::KeyP)],
+        ),
+        (
             ActionId::OpenCompressResize,
             vec![Binding::key(PhysicalKey::KeyE)],
         ),
@@ -810,11 +822,17 @@ fn add_edit_mode_bindings(
 ) {
     ctx.insert(
         (edit_mode, ActionId::ZoomIn),
-        vec![Binding::mouse(MouseInput::WheelUp)],
+        vec![
+            Binding::mouse(MouseInput::WheelUp),
+            Binding::mouse_with(Modifiers::CTRL, MouseInput::WheelUp),
+        ],
     );
     ctx.insert(
         (edit_mode, ActionId::ZoomOut),
-        vec![Binding::mouse(MouseInput::WheelDown)],
+        vec![
+            Binding::mouse(MouseInput::WheelDown),
+            Binding::mouse_with(Modifiers::CTRL, MouseInput::WheelDown),
+        ],
     );
 }
 
@@ -881,6 +899,7 @@ fn build_contextual_defaults(
         InputMode::Crop,
         InputMode::Horizon,
         InputMode::PdfTextSelect,
+        InputMode::Annotate,
     ] {
         ctx.insert(
             (tool_mode, ActionId::PanDrag),
@@ -892,7 +911,7 @@ fn build_contextual_defaults(
         );
     }
 
-    for edit_mode in [InputMode::Crop, InputMode::Horizon] {
+    for edit_mode in [InputMode::Crop, InputMode::Horizon, InputMode::Annotate] {
         add_edit_mode_bindings(&mut ctx, edit_mode);
     }
 
@@ -1066,6 +1085,39 @@ impl Keymap {
         )
     }
 
+    const fn is_annotate_safe_action(action: ActionId) -> bool {
+        matches!(
+            action,
+            ActionId::NextItem
+                | ActionId::PrevItem
+                | ActionId::NextFile
+                | ActionId::PrevFile
+                | ActionId::FirstItem
+                | ActionId::LastItem
+                | ActionId::ZoomIn
+                | ActionId::ZoomOut
+                | ActionId::ZoomResetFit
+                | ActionId::ZoomActual100
+                | ActionId::ZoomFitWidth
+                | ActionId::ScrollUp
+                | ActionId::ScrollDown
+                | ActionId::ScrollLeft
+                | ActionId::ScrollRight
+                | ActionId::CycleBackdrop
+                | ActionId::ToggleFilmstrip
+                | ActionId::ToggleProperties
+                | ActionId::ToggleFullscreen
+                | ActionId::ToggleAlwaysOnTop
+                | ActionId::CopyImage
+                | ActionId::Undo
+                | ActionId::Redo
+                | ActionId::Save
+                | ActionId::SaveAs
+                | ActionId::ToggleAnnotate
+                | ActionId::OpenSettings
+        )
+    }
+
     #[must_use]
     pub fn resolve(&self, mode: InputMode, binding: Binding) -> Option<ActionId> {
         if let Some((&(_, action), _)) = self
@@ -1105,6 +1157,20 @@ impl Keymap {
                         .then_some(action)
                 });
             }
+            if mode == InputMode::Annotate
+                && matches!(
+                    binding.trigger,
+                    InputTrigger::Key(_)
+                        | InputTrigger::Mouse(MouseInput::Click(
+                            MouseButton::Middle | MouseButton::Back | MouseButton::Forward
+                        ))
+                )
+            {
+                return self.ordinary.iter().find_map(|(&action, list)| {
+                    (Self::is_annotate_safe_action(action) && list.contains(&binding))
+                        .then_some(action)
+                });
+            }
             return None;
         }
 
@@ -1129,6 +1195,7 @@ impl Keymap {
             InputMode::Crop,
             InputMode::Horizon,
             InputMode::PdfTextSelect,
+            InputMode::Annotate,
         ];
         for mode in all_modes {
             let entries = self
@@ -1361,6 +1428,10 @@ mod tests {
                 Some(ActionId::OpenCropHorizon)
             );
             assert_eq!(
+                keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyP)),
+                Some(ActionId::ToggleAnnotate)
+            );
+            assert_eq!(
                 keymap.resolve(InputMode::Viewer, Binding::key(PhysicalKey::KeyE)),
                 Some(ActionId::OpenCompressResize)
             );
@@ -1419,6 +1490,58 @@ mod tests {
         assert_eq!(
             keymap.resolve(
                 InputMode::PdfTextSelect,
+                Binding::mouse(MouseInput::SpaceLeftDrag)
+            ),
+            Some(ActionId::PanDrag)
+        );
+    }
+
+    #[test]
+    fn annotate_mode_allows_shortcuts_zoom_navigation_and_blocks_left_drag() {
+        let keymap = Keymap::from_preset(KeymapPreset::Kadrj, &ViewerConfig::default());
+        assert_eq!(
+            keymap.resolve(InputMode::Annotate, Binding::key(PhysicalKey::KeyP)),
+            Some(ActionId::ToggleAnnotate)
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::Annotate,
+                Binding::key_with(Modifiers::CTRL, PhysicalKey::KeyZ)
+            ),
+            Some(ActionId::Undo)
+        );
+        assert_eq!(
+            keymap.resolve(InputMode::Annotate, Binding::key(PhysicalKey::ArrowRight)),
+            Some(ActionId::NextItem)
+        );
+        assert_eq!(
+            keymap.resolve(InputMode::Annotate, Binding::mouse(MouseInput::WheelUp)),
+            Some(ActionId::ZoomIn)
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::Annotate,
+                Binding::mouse_with(Modifiers::CTRL, MouseInput::WheelDown)
+            ),
+            Some(ActionId::ZoomOut)
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::Annotate,
+                Binding::mouse(MouseInput::Drag(MouseButton::Left))
+            ),
+            None
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::Annotate,
+                Binding::mouse(MouseInput::Click(MouseButton::Right))
+            ),
+            None
+        );
+        assert_eq!(
+            keymap.resolve(
+                InputMode::Annotate,
                 Binding::mouse(MouseInput::SpaceLeftDrag)
             ),
             Some(ActionId::PanDrag)

@@ -11,8 +11,9 @@ use iced::alignment::{Horizontal, Vertical};
 use iced::widget::{Row, Space, button, column, container, row, stack, text};
 use iced::{Background, Border, Element, Length, Padding};
 use kadrj_platform::{
-    BackdropMode, BottomBarStyle, DarkVariant, FallbackSortField, FileNavBoundaryMode, KadrjConfig,
-    LanguageMode, ThemePreference, UiShadowLevel, WindowBehaviorMode,
+    AnnotateUnsavedBehavior, BackdropMode, BottomBarStyle, DarkVariant, FallbackSortField,
+    FileNavBoundaryMode, KadrjConfig, LanguageMode, ThemePreference, UiShadowLevel,
+    WindowBehaviorMode,
 };
 use kadrj_ui::{
     ACCENT_PRESETS, ButtonTone, DEFAULT_ACCENT, DropdownOption, IconName, SegmentedOption, Srgb,
@@ -336,6 +337,24 @@ fn view_general_editing_group<'a>(
     ui: &UiTheme,
 ) -> Element<'a, Message> {
     let viewer = &app.config.viewer;
+    let unsaved_opts = vec![
+        DropdownOption::new(
+            AnnotateUnsavedBehavior::Ask,
+            t!("settings.annotate_unsaved_ask"),
+        ),
+        DropdownOption::new(
+            AnnotateUnsavedBehavior::Save,
+            t!("settings.annotate_unsaved_save"),
+        ),
+        DropdownOption::new(
+            AnnotateUnsavedBehavior::SaveAs,
+            t!("settings.annotate_unsaved_save_as"),
+        ),
+        DropdownOption::new(
+            AnnotateUnsavedBehavior::Discard,
+            t!("settings.annotate_unsaved_discard"),
+        ),
+    ];
     settings_group(
         ui,
         Some(t!("settings.group_editing").into_owned()),
@@ -350,6 +369,20 @@ fn view_general_editing_group<'a>(
                     ui,
                     viewer.backup_original_to_trash,
                     Some(Message::ToggleBackupOriginalToTrash),
+                ),
+            ),
+            setting_row_item(
+                ui,
+                Some(IconName::Pen),
+                t!("settings.annotate_unsaved"),
+                Some(t!("settings.annotate_unsaved_desc").into_owned()),
+                viewer.annotate_unsaved_behavior != def.viewer.annotate_unsaved_behavior,
+                dropdown(
+                    ui,
+                    unsaved_opts,
+                    Some(&viewer.annotate_unsaved_behavior),
+                    Length::Fixed(ui.tokens.scaled(220.0)),
+                    Message::SetAnnotateUnsavedBehavior,
                 ),
             ),
             setting_row_item(

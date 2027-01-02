@@ -15,6 +15,7 @@ pub enum ToolActionId {
     FlipHorizontal,
     FlipVertical,
     CropAndHorizon,
+    Annotate,
     PdfStampSign,
     CompressResize,
     PdfTextOcr,
@@ -34,6 +35,7 @@ impl ToolActionId {
         Self::FlipHorizontal,
         Self::FlipVertical,
         Self::CropAndHorizon,
+        Self::Annotate,
         Self::PdfStampSign,
         Self::CompressResize,
         Self::PdfTextOcr,
@@ -53,6 +55,7 @@ impl ToolActionId {
             Self::FlipHorizontal => "flip_h",
             Self::FlipVertical => "flip_v",
             Self::CropAndHorizon => "crop",
+            Self::Annotate => "annotate",
             Self::CompressResize => "compress",
             Self::BatchMode => "batch",
             Self::ContactSheet => "contact_sheet",
@@ -85,6 +88,7 @@ impl ToolActionId {
             | Self::FlipHorizontal
             | Self::FlipVertical
             | Self::CropAndHorizon
+            | Self::Annotate
             | Self::PdfStampSign
             | Self::CompressResize
             | Self::PdfTextOcr
@@ -453,6 +457,7 @@ mod tests {
                 ToolActionId::FlipHorizontal,
                 ToolActionId::FlipVertical,
                 ToolActionId::CropAndHorizon,
+                ToolActionId::Annotate,
                 ToolActionId::PdfStampSign,
                 ToolActionId::CompressResize,
                 ToolActionId::PdfTextOcr,
@@ -470,6 +475,7 @@ mod tests {
         assert!(ToolActionId::PdfPageOrganizer.is_planned());
         assert!(!ToolActionId::PdfReadingMode.is_planned());
         assert!(!ToolActionId::CompressResize.is_planned());
+        assert!(!ToolActionId::Annotate.is_planned());
 
         cfg.floating_toolbar_enabled = false;
         assert_eq!(
@@ -480,6 +486,7 @@ mod tests {
                 ToolActionId::FlipHorizontal,
                 ToolActionId::FlipVertical,
                 ToolActionId::CropAndHorizon,
+                ToolActionId::Annotate,
                 ToolActionId::PdfStampSign,
                 ToolActionId::CompressResize,
                 ToolActionId::PdfTextOcr,

@@ -126,6 +126,7 @@ impl KadrjApp {
     }
 
     fn start_floating_bar_drag(&mut self) {
+        self.annotate.close_popover();
         self.floating_bar_visible = true;
         self.rt.timers.floating_bar_hide = None;
         let ui = self.ui_theme();
@@ -232,6 +233,7 @@ impl KadrjApp {
 
     pub(crate) fn close_all_menus_and_popovers(&mut self) {
         self.active_popover = None;
+        self.annotate.close_popover();
         self.hover_menus.suppress_top_hover_reopen = false;
         self.hover_menus.pdf_switcher_pinned = false;
         self.hover_menus.pdf_popover_hovered = false;
@@ -665,6 +667,10 @@ impl KadrjApp {
             Message::ToggleBackupOriginalToTrash => {
                 self.config.viewer.backup_original_to_trash =
                     !self.config.viewer.backup_original_to_trash;
+                self.persist();
+            }
+            Message::SetAnnotateUnsavedBehavior(mode) => {
+                self.config.viewer.annotate_unsaved_behavior = *mode;
                 self.persist();
             }
             Message::ToggleConfirmDeleteToTrash => {

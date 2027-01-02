@@ -216,6 +216,7 @@ impl KadrjApp {
             .or(self.compress.undo_restore_progress.as_ref())
             .or(self.delete_page.progress.as_ref())
             .or(self.pdf_sign.save_progress.as_ref())
+            .or(self.annotate.save_progress.as_ref())
             .or_else(|| {
                 self.compress
                     .pdf_panel

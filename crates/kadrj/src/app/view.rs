@@ -5,9 +5,12 @@ use iced::widget::{Canvas, Row, Space, column, container, row, stack, text};
 use iced::{Background, Border, Element, Length, Padding};
 use kadrj_platform::{BackdropMode, BottomBarStyle, EdgeNavMode, EditPanelPosition};
 use kadrj_ui::{ButtonTone, IconName, UiTheme, action_button, icon};
-use kadrj_viewer::{FitResult, OrientedRect};
+use kadrj_viewer::{AnnotationStroke, FitResult, OrientedRect};
 use rust_i18n::t;
 
+use crate::annotate_flow::{
+    ImageAnnotateOverlayCanvas, view_floating_annotate_popover, view_global_annotate_popover,
+};
 use crate::bottom_bar::{view_bottom_bar, view_edit_ui_banner, view_fullscreen_capsule};
 use crate::compress_panel::view_compress_panel;
 use crate::delete_flow::view_delete_confirm_dialog;
@@ -17,7 +20,8 @@ use crate::edit_panels::view_active_edit_panel;
 use crate::notifications::view_in_app_toast;
 use crate::overlays::{
     view_active_popover, view_boundary_nav_confirm_dialog, view_edge_nav_buttons,
-    view_floating_toolbar, view_pdf_password_dialog, view_unsaved_edits_dialog,
+    view_floating_toolbar, view_pdf_password_dialog, view_unsaved_annotations_dialog,
+    view_unsaved_edits_dialog,
 };
 use crate::pdf_sign::{
     view_batch_sign_dialog, view_export_profile_dialog, view_import_profile_dialog,
@@ -162,6 +166,7 @@ impl KadrjApp {
                     active_search_match: None,
                     placed_stamp: None,
                     hovered_sig: None,
+                    annotations: None,
                 }),
             },
         }
@@ -219,7 +224,8 @@ impl KadrjApp {
                     rendered_sizes: &self.pdf_rendered_sizes,
                     preview_page,
                     text_layers: &self.pdf_tools.text_layers,
-                    text_select_enabled: self.is_pdf_text_select_interactive(),
+                    text_select_enabled: self.is_pdf_text_select_interactive()
+                        && !self.is_annotate_active(),
                     text_select_strict_only: self.is_pdf_text_select_strict_only(),
                     sign_place_enabled: self.is_pdf_sign_open()
                         && self.pdf_sign.active_profile_id.is_some(),
@@ -234,7 +240,8 @@ impl KadrjApp {
                         })
                         .flatten(),
                     inspected_sigs: &self.pdf_sign.inspect.records,
-                    sig_inspect_enabled: self.is_pdf_sig_inspect_interactive(),
+                    sig_inspect_enabled: self.is_pdf_sig_inspect_interactive()
+                        && !self.is_annotate_active(),
                 }),
                 backdrop: BackdropMode::Auto,
                 pdf_overlay: Some(PdfOverlayData {
@@ -253,6 +260,12 @@ impl KadrjApp {
                     active_search_match: self.pdf_tools.search.current_match,
                     placed_stamp: self.active_pdf_stamp_overlay(),
                     hovered_sig: self.active_hovered_sig_overlay(),
+                    annotations: self.annotate.session.has_strokes().then(|| {
+                        (
+                            self.annotate.session.strokes(),
+                            self.annotate.session.active_stroke(),
+                        )
+                    }),
                 }),
             };
         }
@@ -342,6 +355,91 @@ impl KadrjApp {
         .into()
     }
 
+    fn view_image_annotate_overlay_layer<'a>(
+        fit: FitResult,
+        strokes: &'a [AnnotationStroke],
+        active: Option<&'a AnnotationStroke>,
+    ) -> Element<'a, Message> {
+        container(
+            Canvas::new(ImageAnnotateOverlayCanvas {
+                fit,
+                strokes,
+                active,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .into()
+    }
+
+    fn resolve_viewport_edit_overlays(&self) -> (Option<EditOverlay>, Option<EditOverlay>) {
+        if self.frame_state.stale_visual.is_some() {
+            let keep_crop_scrim = self.is_editing_tool_active()
+                || self.edit.pending_reopen_mode == Some(ActiveEditModeKind::CropHorizon);
+            let visual = keep_crop_scrim.then_some(EditOverlay::Crop {
+                rect: OrientedRect::new(0, 0, 1, 1),
+                frame_size: (1, 1),
+            });
+            (None, visual)
+        } else {
+            let active = self.active_edit_overlay();
+            (active, active)
+        }
+    }
+
+    fn collect_viewport_hud_layers(&self, ui: &UiTheme) -> Vec<Element<'_, Message>> {
+        let mut hud = Vec::new();
+        if self.active_handle.is_none()
+            && self.pdf_layout.is_none()
+            && self.frame_state.stale_visual.is_none()
+            && self.frame_state.pending_image.is_none()
+            && !self.is_loading
+            && self.pdf_auth.prompt.is_none()
+        {
+            hud.push(self.view_empty_state(ui));
+        }
+
+        if !self.is_editing_tool_active()
+            && !self.is_compress_panel_open()
+            && !self.is_pdf_sign_open()
+        {
+            if !self.is_annotate_active() {
+                hud.extend(view_edge_nav_buttons(self, ui));
+            }
+            if let Some(floating) = view_floating_toolbar(self, ui) {
+                hud.push(floating);
+            }
+            if let Some(ann_pop) = view_floating_annotate_popover(self, ui) {
+                hud.push(ann_pop);
+            }
+        }
+        if let Some(search_bar) = view_pdf_search_bar(self, ui) {
+            hud.push(search_bar);
+        }
+
+        if let Some((osd_text, _)) = &self.feedback.osd_message {
+            hud.push(Self::view_osd_pill(ui, osd_text));
+        } else if self.is_compare_original_active() {
+            hud.push(Self::view_osd_pill(ui, &t!("compress.compare_badge")));
+        }
+
+        if let Some(progress) = self.active_progress_overlay() {
+            hud.push(view_progress_overlay(
+                ui,
+                self.config.ui_layout.panel_shadows,
+                progress,
+            ));
+        }
+
+        if self.drop_hovered {
+            hud.push(Self::view_drop_overlay(ui));
+        }
+        hud
+    }
+
     pub(crate) fn view_viewport(&self, ui: &UiTheme) -> Element<'_, Message> {
         let fit = self
             .fitter
@@ -359,24 +457,18 @@ impl KadrjApp {
             fit.can_pan
         };
 
-        let interactive_overlay = if self.frame_state.stale_visual.is_some() {
-            None
-        } else {
-            self.active_edit_overlay()
-        };
-        let visual_overlay = if self.frame_state.stale_visual.is_some() {
-            let keep_crop_scrim = self.is_editing_tool_active()
-                || self.edit.pending_reopen_mode == Some(ActiveEditModeKind::CropHorizon);
-            keep_crop_scrim.then_some(EditOverlay::Crop {
-                rect: OrientedRect::new(0, 0, 1, 1),
-                frame_size: (1, 1),
-            })
-        } else {
-            interactive_overlay
-        };
+        let (interactive_overlay, visual_overlay) = self.resolve_viewport_edit_overlays();
         let edit_overlay_layer = match (&resolved.content, visual_overlay) {
             (CanvasContent::Image { fit: img_fit, .. }, Some(overlay)) => Some((*img_fit, overlay)),
             _ => None,
+        };
+        let image_annotate_fit = if self.annotate.session.has_strokes()
+            && self.frame_state.stale_visual.is_none()
+            && let CanvasContent::Image { fit: img_fit, .. } = &resolved.content
+        {
+            Some(*img_fit)
+        } else {
+            None
         };
 
         let canvas_view: Element<'_, Message> = container(
@@ -385,13 +477,15 @@ impl KadrjApp {
                 backdrop: resolved.backdrop,
                 content: resolved.content,
                 edit_overlay: interactive_overlay,
+                annotate_tool: self.active_annotate_tool(),
                 can_pan,
                 space_held: self.space_held,
                 track_pointer_activity: self.fullscreen,
                 track_edge_hover: self.config.viewer.edge_nav_mode == EdgeNavMode::Hover
                     && !self.is_editing_tool_active()
                     && !self.is_compress_panel_open()
-                    && !self.is_pdf_sign_open(),
+                    && !self.is_pdf_sign_open()
+                    && !self.is_annotate_active(),
                 on_event: Message::Canvas,
             })
             .width(Length::Fill)
@@ -413,6 +507,14 @@ impl KadrjApp {
             layers = layers.push(sig_pill);
         }
 
+        if let Some(img_fit) = image_annotate_fit {
+            layers = layers.push(Self::view_image_annotate_overlay_layer(
+                img_fit,
+                self.annotate.session.strokes(),
+                self.annotate.session.active_stroke(),
+            ));
+        }
+
         if let Some((img_fit, overlay)) = edit_overlay_layer {
             layers = layers.push(Self::view_edit_overlay_layer(ui, img_fit, overlay));
         }
@@ -421,47 +523,8 @@ impl KadrjApp {
             layers = layers.push(scrollbar);
         }
 
-        if self.active_handle.is_none()
-            && self.pdf_layout.is_none()
-            && self.frame_state.stale_visual.is_none()
-            && self.frame_state.pending_image.is_none()
-            && !self.is_loading
-            && self.pdf_auth.prompt.is_none()
-        {
-            layers = layers.push(self.view_empty_state(ui));
-        }
-
-        if !self.is_editing_tool_active()
-            && !self.is_compress_panel_open()
-            && !self.is_pdf_sign_open()
-        {
-            for edge_btn in view_edge_nav_buttons(self, ui) {
-                layers = layers.push(edge_btn);
-            }
-            if let Some(floating) = view_floating_toolbar(self, ui) {
-                layers = layers.push(floating);
-            }
-        }
-        if let Some(search_bar) = view_pdf_search_bar(self, ui) {
-            layers = layers.push(search_bar);
-        }
-
-        if let Some((osd_text, _)) = &self.feedback.osd_message {
-            layers = layers.push(Self::view_osd_pill(ui, osd_text));
-        } else if self.is_compare_original_active() {
-            layers = layers.push(Self::view_osd_pill(ui, &t!("compress.compare_badge")));
-        }
-
-        if let Some(progress) = self.active_progress_overlay() {
-            layers = layers.push(view_progress_overlay(
-                ui,
-                self.config.ui_layout.panel_shadows,
-                progress,
-            ));
-        }
-
-        if self.drop_hovered {
-            layers = layers.push(Self::view_drop_overlay(ui));
+        for layer in self.collect_viewport_hud_layers(ui) {
+            layers = layers.push(layer);
         }
 
         layers.into()
@@ -704,6 +767,9 @@ impl KadrjApp {
 
         let mut layers = stack![main_shell];
 
+        if let Some(ann_pop) = view_global_annotate_popover(self, &ui) {
+            layers = layers.push(ann_pop);
+        }
         if let Some(kind) = self.active_popover {
             layers = layers.push(view_active_popover(self, &ui, kind));
         }
@@ -744,6 +810,9 @@ impl KadrjApp {
         }
         if self.pdf_sign.inspect.active_modal.is_some() {
             layers = layers.push(view_sig_inspect_dialog(self, &ui));
+        }
+        if self.annotate.pending_unsaved.is_some() {
+            layers = layers.push(view_unsaved_annotations_dialog(self, &ui));
         }
         if self.edit.pending_unsaved.is_some() {
             layers = layers.push(view_unsaved_edits_dialog(self, &ui));

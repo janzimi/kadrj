@@ -15,10 +15,11 @@ use kadrj_ui::{
 use kadrj_viewer::{ActionId, SEPARATOR_ITEM, ToolActionId, resolved_block_items};
 use rust_i18n::t;
 
+use crate::annotate_flow::{AnnotateMessage, AnnotatePopoverAnchor};
 use crate::app::{KadrjApp, Message, PopoverKind};
 use crate::overlays::{
-    PanelShadowKind, active_media_class, is_tool_supported_for_media, tool_label, ui_panel_shadow,
-    visible_tools_in_placement,
+    ActiveMediaClass, PanelShadowKind, active_media_class, is_tool_supported_for_media, tool_label,
+    ui_panel_shadow, visible_tools_in_placement,
 };
 use crate::viewer_canvas::backdrop_colors;
 
@@ -42,6 +43,7 @@ pub const fn tool_icon(tool: ToolActionId) -> IconName {
         ToolActionId::FlipHorizontal => IconName::FlipHorizontal,
         ToolActionId::FlipVertical => IconName::FlipVertical,
         ToolActionId::CropAndHorizon => IconName::Crop,
+        ToolActionId::Annotate => IconName::Pen,
         ToolActionId::CompressResize => IconName::Compress,
         ToolActionId::BatchMode => IconName::FolderOpen,
         ToolActionId::ContactSheet => IconName::Printer,
@@ -653,20 +655,49 @@ fn build_right_actions<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
     for tool in tools {
         let active = (tool == ToolActionId::Properties
             && app.config.ui_layout.show_properties_panel)
+            || (tool == ToolActionId::Annotate && app.is_annotate_active())
             || (tool == ToolActionId::PdfTextOcr && app.pdf_tools.text_tool_active)
             || (tool == ToolActionId::PdfSearch && app.pdf_tools.search.open)
             || (tool == ToolActionId::PdfStampSign && app.is_pdf_sign_open());
         let danger = tool == ToolActionId::DeleteToTrash;
         let enabled = is_tool_supported_for_media(tool, media);
+        let btn_icon = if tool == ToolActionId::Annotate {
+            app.annotate_button_icon()
+        } else {
+            tool_icon(tool)
+        };
         let btn = bar_btn(
             ui,
-            tool_icon(tool),
+            btn_icon,
             active,
             danger,
             false,
             enabled.then_some(Message::RunToolAction(tool)),
         );
-        row_el = row_el.push(ui_tooltip(ui, btn, tool_label(tool), TooltipPosition::Top));
+        if tool == ToolActionId::Annotate && enabled {
+            let hovered: Element<'a, Message> = mouse_area(btn)
+                .on_enter(Message::Annotate(AnnotateMessage::HoverButton(
+                    AnnotatePopoverAnchor::BottomBar,
+                    true,
+                )))
+                .on_exit(Message::Annotate(AnnotateMessage::HoverButton(
+                    AnnotatePopoverAnchor::BottomBar,
+                    false,
+                )))
+                .into();
+            if app.annotate.popover_open() {
+                row_el = row_el.push(hovered);
+            } else {
+                row_el = row_el.push(ui_tooltip(
+                    ui,
+                    hovered,
+                    tool_label(tool),
+                    TooltipPosition::Top,
+                ));
+            }
+        } else {
+            row_el = row_el.push(ui_tooltip(ui, btn, tool_label(tool), TooltipPosition::Top));
+        }
     }
     row_el.into()
 }
@@ -979,6 +1010,41 @@ fn fs_nav_btn<'a>(
     .into()
 }
 
+fn view_fs_annotate_btn<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
+    let enabled = active_media_class(app) != ActiveMediaClass::Empty;
+    let btn = bar_btn(
+        ui,
+        app.annotate_button_icon(),
+        app.is_annotate_active(),
+        false,
+        false,
+        enabled.then_some(Message::RunToolAction(ToolActionId::Annotate)),
+    );
+    if !enabled {
+        return btn;
+    }
+    let hovered = mouse_area(btn)
+        .on_enter(Message::Annotate(AnnotateMessage::HoverButton(
+            AnnotatePopoverAnchor::Fullscreen,
+            true,
+        )))
+        .on_exit(Message::Annotate(AnnotateMessage::HoverButton(
+            AnnotatePopoverAnchor::Fullscreen,
+            false,
+        )))
+        .into();
+    if app.annotate.popover_open() {
+        hovered
+    } else {
+        ui_tooltip(
+            ui,
+            hovered,
+            tool_label(ToolActionId::Annotate),
+            TooltipPosition::Top,
+        )
+    }
+}
+
 fn view_fs_controls<'a>(
     app: &'a KadrjApp,
     ui: &UiTheme,
@@ -1018,6 +1084,7 @@ fn view_fs_controls<'a>(
                 .font(ui.tokens.fonts.tabular)
                 .color(ui.palette.overlay_text_muted.to_iced()),
             toolbar_separator(ui, ui.tokens.scaled(18.0)),
+            view_fs_annotate_btn(app, ui),
             ui_tooltip(
                 ui,
                 bar_btn(

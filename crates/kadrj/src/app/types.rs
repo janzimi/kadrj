@@ -11,14 +11,15 @@ use iced::{Event, Point, Size, window};
 use kadrj_pdf::{PdfDocumentLayout, PdfRegionKey, PdfRenderKey};
 use kadrj_platform::viewer_config::PdfHighlightColor;
 use kadrj_platform::{
-    ActionPlacement, AppNotificationMode, BackdropMode, BottomBarStyle, ConfigStore, DarkVariant,
-    EdgeNavIconStyle, EdgeNavMode, EditPanelPosition, FallbackSortField, FileManagerSort,
-    FileNavBoundaryMode, FileStateStore, FileViewState, FilmstripThumbSize, FloatingBarOrientation,
-    FullscreenClickNav, ImageDefaultZoom, KadrjConfig, KeymapPreset, LanguageMode,
-    NotificationCategory, PdfDefaultZoom, PdfModeSwitcherStyle, PdfReadingMode, PdfTextSelectMode,
-    PdfViewMode, ResizerFormat, ResizerResizeMode, SidebarDefaultTab, SidebarDocAutoOpen,
-    StartupConfigLoader, ThemePreference, ToastCardPreset, ToastPosition, ToastSize, ToastTextSize,
-    ToastTextStyle, ToastTextWrap, UiShadowLevel, WheelAction, WindowBehaviorMode,
+    ActionPlacement, AnnotateUnsavedBehavior, AppNotificationMode, BackdropMode, BottomBarStyle,
+    ConfigStore, DarkVariant, EdgeNavIconStyle, EdgeNavMode, EditPanelPosition, FallbackSortField,
+    FileManagerSort, FileNavBoundaryMode, FileStateStore, FileViewState, FilmstripThumbSize,
+    FloatingBarOrientation, FullscreenClickNav, ImageDefaultZoom, KadrjConfig, KeymapPreset,
+    LanguageMode, NotificationCategory, PdfDefaultZoom, PdfModeSwitcherStyle, PdfReadingMode,
+    PdfTextSelectMode, PdfViewMode, ResizerFormat, ResizerResizeMode, SidebarDefaultTab,
+    SidebarDocAutoOpen, StartupConfigLoader, ThemePreference, ToastCardPreset, ToastPosition,
+    ToastSize, ToastTextSize, ToastTextStyle, ToastTextWrap, UiShadowLevel, WheelAction,
+    WindowBehaviorMode,
 };
 use kadrj_resizer::{OutputFormat, ResizeMode};
 use kadrj_ui::{IconName, ToastDelta, ToastTone, UiTheme};
@@ -29,6 +30,7 @@ use kadrj_viewer::{
     ToolActionId,
 };
 
+use crate::annotate_flow::AnnotateMessage;
 use crate::compress_flow::{CompressEstimateResult, DiskUndoResult, LiveCompressResult};
 use crate::delete_flow::TiffPageDeleteResult;
 use crate::edit_flow::EditSaveResult;
@@ -163,6 +165,7 @@ pub enum Message {
     ToggleRememberFileState,
     ClearFileStates,
     ToggleBackupOriginalToTrash,
+    SetAnnotateUnsavedBehavior(AnnotateUnsavedBehavior),
     ToggleShowHints,
     SetDefaultImageZoom(ImageDefaultZoom),
     SetDefaultPdfZoom(PdfDefaultZoom),
@@ -420,6 +423,7 @@ pub enum Message {
     PdfSearchPrev,
     PdfSearchToggleCase,
     PdfSearchClose,
+    Annotate(AnnotateMessage),
     PdfSign(PdfSignMessage),
 }
 

@@ -235,7 +235,7 @@ pub fn compute_stamp_cm_matrix(
     }
 }
 
-fn inherited_resources_dict(doc: &Document, page_id: ObjectId) -> Dictionary {
+pub(crate) fn inherited_resources_dict(doc: &Document, page_id: ObjectId) -> Dictionary {
     let mut current_id = Some(page_id);
     for _ in 0..16 {
         let Some(id) = current_id else {

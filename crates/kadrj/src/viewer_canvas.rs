@@ -20,11 +20,12 @@ use iced::{Color, Event, Point, Rectangle, Renderer, Size, Theme, mouse};
 use kadrj_platform::BackdropMode;
 use kadrj_ui::UiTheme;
 use kadrj_viewer::{
-    CropHandle, FitResult, MouseButton, MouseInput, NormalizedStampRect, SignDragHandle,
+    AnnotateTool, CropHandle, FitResult, MouseButton, MouseInput, NormalizedStampRect,
+    SignDragHandle,
 };
 
 use crate::edit_canvas::{
-    EditOverlay, crop_handle_cursor, crop_rect_in_screen, hit_test_crop_handle,
+    EditOverlay, crop_handle_cursor, crop_rect_in_screen, hit_test_crop_handle, image_dest_rect,
 };
 use crate::input::map_mouse_button;
 use crate::pdf_sign::{
@@ -106,6 +107,17 @@ pub enum CanvasEvent {
     PdfStampDragEnd,
     PdfSigHover(Option<usize>),
     PdfSigClicked(usize),
+    AnnotateStart {
+        page_index: usize,
+        u: f32,
+        v: f32,
+    },
+    AnnotateMove {
+        page_index: usize,
+        u: f32,
+        v: f32,
+    },
+    AnnotateEnd,
 }
 
 #[derive(Debug, Default)]
@@ -126,6 +138,7 @@ pub struct CanvasInteraction {
     pdf_text_drag_origin: Option<Point>,
     pdf_stamp_drag: Option<PdfStampDrag>,
     last_sig_hover: Option<usize>,
+    annotate_drag_page: Option<usize>,
 }
 
 pub enum CanvasContent<'a> {
@@ -144,6 +157,7 @@ pub struct ViewerCanvas<'a, Message> {
     pub backdrop: BackdropMode,
     pub content: CanvasContent<'a>,
     pub edit_overlay: Option<EditOverlay>,
+    pub annotate_tool: Option<AnnotateTool>,
     pub can_pan: bool,
     pub space_held: bool,
     pub track_pointer_activity: bool,
@@ -157,6 +171,26 @@ fn local_cursor_from_window(cursor: mouse::Cursor, bounds: Rectangle) -> Option<
             .position()
             .map(|pos| Point::new(pos.x - bounds.x, pos.y - bounds.y))
     })
+}
+
+fn image_uv_at(
+    bounds: Size,
+    fit: FitResult,
+    local: Point,
+    require_inside: bool,
+) -> Option<(f32, f32)> {
+    let rect = image_dest_rect(bounds, fit);
+    if require_inside
+        && (local.x < rect.x
+            || local.x > rect.x + rect.width
+            || local.y < rect.y
+            || local.y > rect.y + rect.height)
+    {
+        return None;
+    }
+    let norm_x = ((local.x - rect.x) / rect.width.max(1.0)).clamp(0.0, 1.0);
+    let norm_y = ((local.y - rect.y) / rect.height.max(1.0)).clamp(0.0, 1.0);
+    Some((norm_x, norm_y))
 }
 
 #[must_use]
@@ -267,6 +301,98 @@ fn draw_image_content(
 }
 
 impl<Message: Clone> ViewerCanvas<'_, Message> {
+    fn try_start_annotate(
+        &self,
+        state: &mut CanvasInteraction,
+        bounds: Rectangle,
+        local: Point,
+    ) -> Option<Action<Message>> {
+        self.annotate_tool?;
+        let hit = match &self.content {
+            CanvasContent::Empty => None,
+            CanvasContent::Image { fit, .. } => {
+                image_uv_at(bounds.size(), *fit, local, true).map(|(u, v)| (0, u, v))
+            }
+            CanvasContent::Pdf(pdf) => pdf_page_uv_at(pdf, bounds, local),
+        };
+        if let Some((page_index, u, v)) = hit {
+            state.annotate_drag_page = Some(page_index);
+            Some(
+                Action::publish((self.on_event)(CanvasEvent::AnnotateStart {
+                    page_index,
+                    u,
+                    v,
+                }))
+                .and_capture(),
+            )
+        } else {
+            Some(Action::capture())
+        }
+    }
+
+    fn handle_annotate_drag_move(
+        &self,
+        state: &mut CanvasInteraction,
+        bounds: Rectangle,
+        page_index: usize,
+        local: Point,
+    ) -> Action<Message> {
+        state.last_cursor = Some(local);
+        let is_eraser = self.annotate_tool == Some(AnnotateTool::Eraser);
+        let target = match &self.content {
+            CanvasContent::Empty => None,
+            CanvasContent::Image { fit, .. } => {
+                image_uv_at(bounds.size(), *fit, local, false).map(|(u, v)| (0, u, v))
+            }
+            CanvasContent::Pdf(pdf) => {
+                if is_eraser {
+                    pdf_page_uv_at(pdf, bounds, local).or_else(|| {
+                        pdf_page_uv_for(pdf, bounds, page_index, local)
+                            .map(|(u, v)| (page_index, u, v))
+                    })
+                } else {
+                    pdf_page_uv_for(pdf, bounds, page_index, local).map(|(u, v)| (page_index, u, v))
+                }
+            }
+        };
+        if let Some((target_page, u, v)) = target {
+            return Action::publish((self.on_event)(CanvasEvent::AnnotateMove {
+                page_index: target_page,
+                u,
+                v,
+            }))
+            .and_capture();
+        }
+        Action::capture()
+    }
+
+    fn clear_stale_drag_states(&self, state: &mut CanvasInteraction) {
+        if state.crop_drag_start.is_some()
+            && !matches!(self.edit_overlay, Some(EditOverlay::Crop { .. }))
+        {
+            state.crop_drag_start = None;
+        }
+        if state.horizon_line_start.is_some()
+            && !matches!(self.edit_overlay, Some(EditOverlay::Horizon { .. }))
+        {
+            state.horizon_line_start = None;
+        }
+        if state.pdf_text_drag_page.is_some()
+            && !matches!(&self.content, CanvasContent::Pdf(pdf) if pdf.text_select_enabled)
+        {
+            state.pdf_text_drag_page = None;
+            state.pdf_text_drag_origin = None;
+        }
+        if state.pdf_stamp_drag.is_some()
+            && !matches!(&self.content, CanvasContent::Pdf(pdf) if pdf.placed_stamp.is_some())
+        {
+            state.pdf_stamp_drag = None;
+        }
+        if state.annotate_drag_page.is_some() && self.annotate_tool.is_none() {
+            state.annotate_drag_page = None;
+        }
+    }
+
     fn try_start_pdf_text_select(
         &self,
         state: &mut CanvasInteraction,
@@ -362,6 +488,12 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         }
         if button == MouseButton::Left
             && !self.space_held
+            && let Some(action) = self.try_start_annotate(state, bounds, local)
+        {
+            return action;
+        }
+        if button == MouseButton::Left
+            && !self.space_held
             && let CanvasContent::Pdf(pdf) = &self.content
         {
             match try_start_stamp_interaction(pdf, bounds, local, &mut state.pdf_stamp_drag) {
@@ -429,36 +561,20 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<Message>> {
-        if state.crop_drag_start.is_some()
-            && !matches!(self.edit_overlay, Some(EditOverlay::Crop { .. }))
-        {
-            state.crop_drag_start = None;
-        }
-        if state.horizon_line_start.is_some()
-            && !matches!(self.edit_overlay, Some(EditOverlay::Horizon { .. }))
-        {
-            state.horizon_line_start = None;
-        }
-        if state.pdf_text_drag_page.is_some()
-            && !matches!(&self.content, CanvasContent::Pdf(pdf) if pdf.text_select_enabled)
-        {
-            state.pdf_text_drag_page = None;
-            state.pdf_text_drag_origin = None;
-        }
-        if state.pdf_stamp_drag.is_some()
-            && !matches!(&self.content, CanvasContent::Pdf(pdf) if pdf.placed_stamp.is_some())
-        {
-            state.pdf_stamp_drag = None;
-        }
+        self.clear_stale_drag_states(state);
         if state.crop_drag_start.is_none()
             && state.horizon_line_start.is_none()
             && state.pdf_text_drag_page.is_none()
             && state.pdf_stamp_drag.is_none()
+            && state.annotate_drag_page.is_none()
             && state.dragging_button.is_none()
         {
             return None;
         }
         let local = local_cursor_from_window(cursor, bounds)?;
+        if let Some(page_index) = state.annotate_drag_page {
+            return Some(self.handle_annotate_drag_move(state, bounds, page_index, local));
+        }
         if let Some(drag) = state.pdf_stamp_drag {
             state.last_cursor = Some(local);
             if let CanvasContent::Pdf(pdf) = &self.content
@@ -636,6 +752,9 @@ impl<Message: Clone> ViewerCanvas<'_, Message> {
                 Action::publish((self.on_event)(CanvasEvent::PdfStampDragEnd)).and_capture(),
             );
         }
+        if button == MouseButton::Left && state.annotate_drag_page.take().is_some() {
+            return Some(Action::publish((self.on_event)(CanvasEvent::AnnotateEnd)).and_capture());
+        }
         if state.dragging_button == Some(button) {
             state.dragging_button = None;
             let was_dragged = state.left_dragged;
@@ -706,6 +825,7 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             state.pdf_text_drag_origin = None;
             state.pdf_stamp_drag = None;
             state.last_sig_hover = None;
+            state.annotate_drag_page = None;
             return None;
         }
 
@@ -807,6 +927,8 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
             stamp_handle_cursor(drag.handle)
         } else if state.pdf_text_drag_page.is_some() {
             mouse::Interaction::Text
+        } else if state.annotate_drag_page.is_some() {
+            mouse::Interaction::Crosshair
         } else if state.dragging_button.is_some() || state.crop_drag_start.is_some() {
             mouse::Interaction::Grabbing
         } else if !self.space_held
@@ -825,6 +947,8 @@ impl<Message: Clone> canvas::Program<Message> for ViewerCanvas<'_, Message> {
                 }
                 EditOverlay::Horizon { .. } => mouse::Interaction::Crosshair,
             }
+        } else if !self.space_held && self.annotate_tool.is_some() {
+            mouse::Interaction::Crosshair
         } else if !self.space_held
             && let CanvasContent::Pdf(pdf) = &self.content
             && let Some(local) = cursor.position_in(bounds)

@@ -95,6 +95,12 @@ impl KadrjApp {
         }) {
             return task;
         }
+        if let Some(task) = self.intercept_unsaved_annotations(PendingUnsavedAction::OpenTarget {
+            path: path.clone(),
+            rescan_folder,
+        }) {
+            return task;
+        }
         if self.has_uncommitted_changes() {
             self.edit.pending_unsaved = Some(PendingUnsavedAction::OpenTarget {
                 path,
@@ -224,6 +230,7 @@ impl KadrjApp {
         self.active_rgba = None;
         self.active_properties = None;
         self.reset_edit_state_for_switch(preserve_edit_mode, is_pdf_target);
+        self.reset_annotations();
         if preserve_edit_mode.is_none() {
             self.maybe_restore_sidebar_after_edit();
         }
@@ -722,7 +729,9 @@ impl KadrjApp {
                                 || self.has_unsaved_edits()
                                 || self.is_editing_tool_active()
                                 || self.is_compress_panel_open()
-                                || self.pdf_sign.is_busy());
+                                || self.pdf_sign.is_busy()
+                                || self.is_annotate_active()
+                                || self.has_unsaved_annotations());
                         if self.is_recent_self_save(&modified_path) || active_busy {
                             continue;
                         }
@@ -793,7 +802,7 @@ impl KadrjApp {
     }
 
     pub(super) fn copy_active_image(&mut self) {
-        let Some(frame) = self.current_committed_rgba() else {
+        let Some(frame) = self.current_annotated_rgba() else {
             return;
         };
         if let Ok(clip) = ClipboardRgba::new(
@@ -815,6 +824,10 @@ impl KadrjApp {
             return Task::none();
         }
         if let Some(task) = self.flush_rotation_before(AfterRotateFlush::PasteClipboard) {
+            return task;
+        }
+        if let Some(task) = self.intercept_unsaved_annotations(PendingUnsavedAction::PasteClipboard)
+        {
             return task;
         }
         if self.has_uncommitted_changes() {
@@ -840,6 +853,7 @@ impl KadrjApp {
         self.active_path = None;
         self.svg_state.clear();
         self.reset_edit_state();
+        self.reset_annotations();
         self.pending_delete_confirm = None;
         self.maybe_restore_sidebar_after_edit();
         self.apply_filmstrip_auto_visibility(false);
@@ -866,6 +880,7 @@ impl KadrjApp {
         self.active_rgba = None;
         self.active_properties = None;
         self.reset_edit_state();
+        self.reset_annotations();
         self.tiff.cache.close_document();
         self.tiff.pending_state = None;
         self.tiff.active_is_tiff = false;

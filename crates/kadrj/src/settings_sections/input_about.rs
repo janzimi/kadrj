@@ -193,6 +193,7 @@ const fn action_label_key(action: ActionId) -> &'static str {
         ActionId::FlipHorizontal => "keyact.flip_h",
         ActionId::FlipVertical => "keyact.flip_v",
         ActionId::OpenCropHorizon => "keyact.crop",
+        ActionId::ToggleAnnotate => "keyact.annotate",
         ActionId::OpenCompressResize => "keyact.compress",
         ActionId::Print => "keyact.print",
         ActionId::ToggleBatchMode => "keyact.batch",

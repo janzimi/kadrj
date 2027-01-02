@@ -175,6 +175,12 @@ const SEARCH_INDEX: &[SearchEntry] = &[
     },
     SearchEntry {
         tab: SettingsTab::General,
+        title_key: "settings.annotate_unsaved",
+        desc_key: Some("settings.annotate_unsaved_desc"),
+        keywords: "annotate draw highlight unsaved save ask discard рисование пометки маркер несохранённые смена файла",
+    },
+    SearchEntry {
+        tab: SettingsTab::General,
         title_key: "settings.show_hints",
         desc_key: Some("settings.show_hints_desc"),
         keywords: "hints tips replace original toast ctrl z подсказки замена оригинал тост",
@@ -564,6 +570,7 @@ fn general_changed_count(cfg: &KadrjConfig, def: &KadrjConfig) -> usize {
         + usize::from(cfg.viewer.nav_boundary_pdf != def.viewer.nav_boundary_pdf)
         + usize::from(cfg.viewer.remember_file_state != def.viewer.remember_file_state)
         + usize::from(cfg.viewer.backup_original_to_trash != def.viewer.backup_original_to_trash)
+        + usize::from(cfg.viewer.annotate_unsaved_behavior != def.viewer.annotate_unsaved_behavior)
         + usize::from(cfg.show_hints != def.show_hints)
         + usize::from(cfg.viewer.slideshow_interval_secs != def.viewer.slideshow_interval_secs)
         + usize::from(cfg.viewer.slideshow_loop != def.viewer.slideshow_loop)
@@ -765,6 +772,7 @@ fn reset_general_tab(cfg: &mut KadrjConfig, def: &KadrjConfig) {
     cfg.viewer.reset_zoom_on_window_shrink = def.viewer.reset_zoom_on_window_shrink;
     cfg.viewer.remember_file_state = def.viewer.remember_file_state;
     cfg.viewer.backup_original_to_trash = def.viewer.backup_original_to_trash;
+    cfg.viewer.annotate_unsaved_behavior = def.viewer.annotate_unsaved_behavior;
     cfg.show_hints = def.show_hints;
     cfg.viewer.nav_boundary_images = def.viewer.nav_boundary_images;
     cfg.viewer.nav_boundary_tiff = def.viewer.nav_boundary_tiff;

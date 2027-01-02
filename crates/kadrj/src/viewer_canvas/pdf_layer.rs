@@ -12,8 +12,9 @@ use kadrj_platform::PdfReadingMode;
 use kadrj_platform::viewer_config::PdfHighlightColor;
 use kadrj_resizer::PdfSignatureRecord;
 use kadrj_ui::UiTheme;
-use kadrj_viewer::NormalizedStampRect;
+use kadrj_viewer::{AnnotationStroke, NormalizedStampRect};
 
+use crate::annotate_flow::draw_annotation_strokes_for_page;
 use crate::pdf_sign::{
     PdfHoveredSigOverlay, PdfPlacedStampOverlay, draw_pdf_hovered_sig, draw_pdf_placed_stamp,
 };
@@ -55,6 +56,7 @@ pub struct PdfOverlayData<'a> {
     pub active_search_match: Option<usize>,
     pub placed_stamp: Option<PdfPlacedStampOverlay<'a>>,
     pub hovered_sig: Option<PdfHoveredSigOverlay<'a>>,
+    pub annotations: Option<(&'a [AnnotationStroke], Option<&'a AnnotationStroke>)>,
 }
 
 impl PdfOverlayData<'_> {
@@ -66,6 +68,7 @@ impl PdfOverlayData<'_> {
             || !self.search_matches.is_empty()
             || self.placed_stamp.is_some()
             || self.hovered_sig.is_some()
+            || self.annotations.is_some()
     }
 }
 
@@ -459,6 +462,17 @@ fn draw_pdf_overlay(frame: &mut Frame, bounds: Rectangle, ui: &UiTheme, pdf: &Pd
             }
             if let Some(hovered) = pdf.hovered_sig {
                 draw_pdf_hovered_sig(frame, ui, hovered, page.page_index, rect);
+            }
+            if let Some((strokes, active)) = pdf.annotations {
+                frame.with_clip(rect, |clipped| {
+                    draw_annotation_strokes_for_page(
+                        clipped,
+                        rect,
+                        page.page_index,
+                        strokes,
+                        active,
+                    );
+                });
             }
 
             if pdf.highlight_current_page

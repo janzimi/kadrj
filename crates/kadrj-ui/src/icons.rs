@@ -71,6 +71,9 @@ const SVG_BELL: &[u8] = include_bytes!("../assets/icons/bell.svg");
 const SVG_TYPE: &[u8] = include_bytes!("../assets/icons/type.svg");
 const SVG_OUTLINE: &[u8] = include_bytes!("../assets/icons/outline.svg");
 const SVG_USER_ROUND_PLUS: &[u8] = include_bytes!("../assets/icons/user-round-plus.svg");
+const SVG_PEN: &[u8] = include_bytes!("../assets/icons/pen.svg");
+const SVG_HIGHLIGHTER: &[u8] = include_bytes!("../assets/icons/highlighter.svg");
+const SVG_ERASER: &[u8] = include_bytes!("../assets/icons/eraser.svg");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(usize)]
@@ -140,6 +143,9 @@ pub enum IconName {
     Type,
     Outline,
     UserRoundPlus,
+    Pen,
+    Highlighter,
+    Eraser,
 }
 
 impl IconName {
@@ -209,6 +215,9 @@ impl IconName {
         Self::Type,
         Self::Outline,
         Self::UserRoundPlus,
+        Self::Pen,
+        Self::Highlighter,
+        Self::Eraser,
     ];
 
     #[must_use]
@@ -279,6 +288,9 @@ impl IconName {
             Self::Type => SVG_TYPE,
             Self::Outline => SVG_OUTLINE,
             Self::UserRoundPlus => SVG_USER_ROUND_PLUS,
+            Self::Pen => SVG_PEN,
+            Self::Highlighter => SVG_HIGHLIGHTER,
+            Self::Eraser => SVG_ERASER,
         }
     }
 

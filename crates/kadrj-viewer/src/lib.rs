@@ -1,5 +1,6 @@
 //! Headless, unit-testable viewer state: folder catalog, watcher, title formatter, preloader, fitting, keymap, and decoders.
 
+pub mod annotate;
 pub mod catalog;
 pub mod decode;
 pub mod edit;
@@ -12,6 +13,11 @@ pub mod title;
 pub mod ui_layout;
 pub mod watcher;
 
+pub use annotate::{
+    ANNOTATE_COLOR_PRESETS, ANNOTATE_MIN_POINT_DIST, AnnotateThickness, AnnotateTool,
+    AnnotationSession, AnnotationStroke, DEFAULT_ANNOTATE_COLOR_HEX, HIGHLIGHTER_ALPHA,
+    StrokeStyle, composite_annotations_on_rgba, normalize_annotate_color, snap_straight_endpoint,
+};
 pub use catalog::{
     CatalogSort, CatalogSortField, FolderCatalog, FolderEntry, NavigationStep, TargetPage,
     natural_cmp, spread_pairs,

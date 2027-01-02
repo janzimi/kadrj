@@ -519,6 +519,9 @@ fn copy_action_item<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message>
 fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Message>> {
     let has_file = app.active_path.is_some();
     let can_save_img = !app.is_pdf_active() && app.active_rgba.is_some();
+    let can_save_pdf = app.is_pdf_active() && has_file && app.has_unsaved_annotations();
+    let can_save_now = (can_save_img && (app.has_unsaved_edits() || app.has_unsaved_annotations()))
+        || can_save_pdf;
     let mut items = vec![
         pop_item(
             ui,
@@ -534,8 +537,7 @@ fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Me
             t!("file.save"),
             Some("Ctrl+S"),
             false,
-            (can_save_img && app.has_unsaved_edits())
-                .then_some(Message::TriggerAction(ActionId::Save)),
+            can_save_now.then_some(Message::TriggerAction(ActionId::Save)),
         ),
         pop_item(
             ui,
@@ -543,7 +545,7 @@ fn file_popover_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Me
             t!("file.save_as"),
             Some("Ctrl+Shift+S"),
             false,
-            can_save_img.then_some(Message::TriggerAction(ActionId::SaveAs)),
+            (can_save_img || can_save_pdf).then_some(Message::TriggerAction(ActionId::SaveAs)),
         ),
     ];
     push_file_export_items(app, ui, &mut items);
@@ -715,6 +717,14 @@ fn edit_image_items<'a>(
         ),
         pop_item(
             ui,
+            Some(IconName::Pen),
+            t!("action.annotate"),
+            Some("P"),
+            app.is_annotate_active(),
+            Some(Message::RunToolAction(ToolActionId::Annotate)),
+        ),
+        pop_item(
+            ui,
             Some(IconName::Compress),
             t!("action.compress"),
             Some("E"),
@@ -752,6 +762,26 @@ fn edit_image_items<'a>(
         ));
     }
     items
+}
+
+fn pdf_reading_mode_item<'a>(
+    ui: &UiTheme,
+    icon_name: IconName,
+    mode: PdfReadingMode,
+    active: PdfReadingMode,
+) -> Element<'a, Message> {
+    pop_item(
+        ui,
+        Some(icon_name),
+        format!(
+            "{}: {}",
+            t!("action.pdf_reading_mode"),
+            t!(pdf_reading_mode_label_key(mode))
+        ),
+        None,
+        active == mode,
+        Some(Message::SetPdfReadingMode(mode)),
+    )
 }
 
 fn edit_pdf_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Message>> {
@@ -819,6 +849,14 @@ fn edit_pdf_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Messag
         ),
         pop_item(
             ui,
+            Some(IconName::Pen),
+            tool_label(ToolActionId::Annotate),
+            Some("P"),
+            app.is_annotate_active(),
+            Some(Message::RunToolAction(ToolActionId::Annotate)),
+        ),
+        pop_item(
+            ui,
             Some(IconName::Check),
             tool_label(ToolActionId::PdfStampSign),
             None,
@@ -834,42 +872,9 @@ fn edit_pdf_items<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Vec<Element<'a, Messag
             Some(Message::RunToolAction(ToolActionId::PdfPageOrganizer)),
         ),
         divider(ui),
-        pop_item(
-            ui,
-            Some(IconName::Sun),
-            format!(
-                "{}: {}",
-                t!("action.pdf_reading_mode"),
-                t!("pdf.reading_paper")
-            ),
-            None,
-            reading == PdfReadingMode::Paper,
-            Some(Message::SetPdfReadingMode(PdfReadingMode::Paper)),
-        ),
-        pop_item(
-            ui,
-            Some(IconName::FilePdf),
-            format!(
-                "{}: {}",
-                t!("action.pdf_reading_mode"),
-                t!("pdf.reading_sepia")
-            ),
-            None,
-            reading == PdfReadingMode::Sepia,
-            Some(Message::SetPdfReadingMode(PdfReadingMode::Sepia)),
-        ),
-        pop_item(
-            ui,
-            Some(IconName::Moon),
-            format!(
-                "{}: {}",
-                t!("action.pdf_reading_mode"),
-                t!("pdf.reading_night")
-            ),
-            None,
-            reading == PdfReadingMode::Night,
-            Some(Message::SetPdfReadingMode(PdfReadingMode::Night)),
-        ),
+        pdf_reading_mode_item(ui, IconName::Sun, PdfReadingMode::Paper, reading),
+        pdf_reading_mode_item(ui, IconName::FilePdf, PdfReadingMode::Sepia, reading),
+        pdf_reading_mode_item(ui, IconName::Moon, PdfReadingMode::Night, reading),
     ]
 }
 

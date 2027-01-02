@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use iced::{Event, Size, Task, keyboard, window};
 use kadrj_platform::{
-    BackdropMode, BottomBarStyle, PhysicalRect, WindowBehaviorMode, always_on_top_supported,
-    capture_window_placement, query_monitors,
+    AnnotateUnsavedBehavior, BackdropMode, BottomBarStyle, PhysicalRect, WindowBehaviorMode,
+    always_on_top_supported, capture_window_placement, query_monitors,
 };
 use kadrj_ui::ToastTone;
 use kadrj_viewer::{
@@ -304,6 +304,7 @@ impl KadrjApp {
             ActionId::FlipHorizontal => ToolActionId::FlipHorizontal,
             ActionId::FlipVertical => ToolActionId::FlipVertical,
             ActionId::OpenCropHorizon => ToolActionId::CropAndHorizon,
+            ActionId::ToggleAnnotate => ToolActionId::Annotate,
             ActionId::OpenCompressResize => ToolActionId::CompressResize,
             ActionId::Print => ToolActionId::ContactSheet,
             ActionId::ToggleBatchMode => ToolActionId::BatchMode,
@@ -321,6 +322,8 @@ impl KadrjApp {
             return Task::none();
         } else if self.pending_delete_confirm.is_some() {
             self.pending_delete_confirm = None;
+        } else if self.annotate.pending_unsaved.is_some() {
+            self.cancel_annotate_unsaved_prompt();
         } else if self.edit.pending_unsaved.is_some() {
             self.cancel_unsaved_prompt();
         } else if self.pending_boundary_nav.is_some() {
@@ -337,6 +340,8 @@ impl KadrjApp {
             return self.request_exit_edit_mode();
         } else if self.is_pdf_sign_open() {
             self.handle_pdf_sign_escape();
+        } else if self.is_annotate_active() {
+            self.deactivate_annotate_mode();
         } else if self.pdf_tools.search.open {
             self.close_pdf_search();
         } else if self.pdf_tools.selection.is_some() || self.pdf_tools.text_tool_active {
@@ -448,6 +453,19 @@ impl KadrjApp {
 
     pub(super) fn run_tool_action(&mut self, tool: ToolActionId) -> Task<Message> {
         self.close_all_menus_and_popovers();
+        if matches!(
+            tool,
+            ToolActionId::RotateLeft
+                | ToolActionId::RotateRight
+                | ToolActionId::FlipHorizontal
+                | ToolActionId::FlipVertical
+                | ToolActionId::CropAndHorizon
+                | ToolActionId::CompressResize
+                | ToolActionId::PdfTextOcr
+                | ToolActionId::PdfStampSign
+        ) {
+            self.deactivate_annotate_mode();
+        }
         match tool {
             ToolActionId::Properties => self.handle_action(ActionId::ToggleProperties),
             ToolActionId::DeleteToTrash => self.handle_action(ActionId::DeleteToTrash),
@@ -462,6 +480,7 @@ impl KadrjApp {
                     self.open_crop_horizon_tool()
                 }
             }
+            ToolActionId::Annotate => self.toggle_annotate_mode(),
             ToolActionId::CompressResize => {
                 if self.is_compress_panel_open() {
                     self.request_exit_edit_mode()
@@ -489,6 +508,7 @@ impl KadrjApp {
         self.fullscreen_bar_visible = true;
         self.last_pointer_move = Instant::now();
         self.floating_drag = None;
+        self.annotate.close_popover();
         self.edge_nav_hover = EdgeHoverZone::None;
         self.edge_nav_btn_hover = EdgeHoverZone::None;
         self.sync_win32_chrome();
@@ -689,6 +709,7 @@ impl KadrjApp {
         self.edge_nav_hover = EdgeHoverZone::None;
         self.edge_nav_btn_hover = EdgeHoverZone::None;
         self.pdf_sign.inspect.hovered_index = None;
+        self.annotate.close_popover();
         if self.floating_bar_hovered {
             self.floating_bar_hovered = false;
             self.schedule_floating_bar_hide();
@@ -769,6 +790,20 @@ impl KadrjApp {
         }
         if self.pending_delete_confirm.is_some() {
             return self.handle_delete_dialog_key(physical_key);
+        }
+        if self.annotate.pending_unsaved.is_some() {
+            return match physical_key {
+                keyboard::key::Physical::Code(keyboard::key::Code::Escape) => {
+                    self.cancel_annotate_unsaved_prompt();
+                    Task::none()
+                }
+                keyboard::key::Physical::Code(
+                    keyboard::key::Code::Enter | keyboard::key::Code::NumpadEnter,
+                ) if self.held_modifiers == Modifiers::NONE => {
+                    self.confirm_annotate_unsaved(AnnotateUnsavedBehavior::Save)
+                }
+                _ => Task::none(),
+            };
         }
         if self.edit.pending_unsaved.is_some() {
             return self.handle_unsaved_dialog_key(physical_key);
