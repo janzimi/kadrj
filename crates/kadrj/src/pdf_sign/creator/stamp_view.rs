@@ -38,7 +38,7 @@ pub(super) fn labeled_field<'a>(
             on_input,
         ),
     ]
-    .spacing(3)
+    .spacing(2)
     .into()
 }
 
@@ -137,12 +137,12 @@ fn view_template_selector<'a>(
         build_row(&row_one),
         build_row(&row_two),
     ]
-    .spacing(5)
+    .spacing(4)
     .into()
 }
 
 fn view_stamp_presets<'a>(creator: &'a PdfSignCreatorState, ui: &UiTheme) -> Element<'a, Message> {
-    let mut grid = Column::new().spacing(5);
+    let mut grid = Column::new().spacing(4);
     for pair in StampPreset::ALL.chunks(2) {
         let mut line = Row::new().spacing(6).align_y(Vertical::Center);
         for &preset in pair {
@@ -161,7 +161,7 @@ fn view_stamp_presets<'a>(creator: &'a PdfSignCreatorState, ui: &UiTheme) -> Ele
             .color(ui.palette.text_muted.to_iced()),
         grid,
     ]
-    .spacing(5)
+    .spacing(4)
     .into()
 }
 
@@ -266,7 +266,7 @@ fn view_visible_fields_chips<'a>(
         build_row(StampFieldToggle::ROW_MAIN),
         build_row(StampFieldToggle::ROW_META),
     ]
-    .spacing(5);
+    .spacing(4);
     if has_dimmed {
         col = col.push(
             text(t!("sign.empty_fields_hint").into_owned())
@@ -378,7 +378,7 @@ fn view_stamp_tab<'a>(
         ),
         view_visible_fields_chips(creator, ui),
     ]
-    .spacing(10);
+    .spacing(6);
 
     if creator.template == StampTemplate::Combined {
         body = body.push(view_combined_facsimile_row(creator, ui, busy));
@@ -566,7 +566,7 @@ pub(super) fn view_appearance_screen<'a>(
         SegmentedOption::new(CreatorTab::Draw, t!("sign.tab_draw")),
         SegmentedOption::new(CreatorTab::Image, t!("sign.tab_image")),
     ];
-    let mut root = Column::new().spacing(10).height(Length::Fill);
+    let mut root = Column::new().spacing(8).height(Length::Fill);
     if creator.editing_id.is_some() {
         let editor_opts = [
             SegmentedOption::new(EditorTab::DataAndCert, t!("sign.editor_tab_data")),
@@ -597,7 +597,7 @@ pub(super) fn view_appearance_screen<'a>(
                 row![
                     scrollable(container(controls).padding(Padding {
                         top: 0.0,
-                        right: 6.0,
+                        right: 12.0,
                         bottom: 0.0,
                         left: 0.0,
                     }))

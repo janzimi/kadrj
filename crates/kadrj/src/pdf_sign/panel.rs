@@ -290,7 +290,7 @@ fn view_empty_library_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, M
             view_empty_card_button(
                 ui,
                 t!("sign.create_first_btn").into_owned(),
-                IconName::UserPlus,
+                IconName::UserRoundPlus,
                 true,
                 (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
             ),
@@ -596,7 +596,7 @@ fn view_profiles_header_actions<'a>(
             ui,
             header_icon_btn(
                 ui,
-                IconName::UserPlus,
+                IconName::UserRoundPlus,
                 (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
             ),
             t!("sign.create_btn"),
@@ -764,6 +764,75 @@ fn view_signing_date_section<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a,
         .into()
 }
 
+fn view_compact_secondary_button<'a>(
+    ui: &UiTheme,
+    label: String,
+    leading_icon: Option<IconName>,
+    fill_width: bool,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let enabled = on_press.is_some();
+    let pal = ui.palette;
+    let base_bg = pal.surface_raised.to_iced();
+    let hover_bg = pal.surface_hover.to_iced();
+    let pressed_bg = pal.surface_pressed.to_iced();
+    let active_fg = pal.text_primary.to_iced();
+    let active_border = pal.border_strong.to_iced();
+    let disabled_surface = pal.surface_sunken.to_iced();
+    let disabled_text = pal.text_muted.to_iced();
+    let disabled_border = pal.border.to_iced();
+    let fg = if enabled { active_fg } else { disabled_text };
+    let radius = ui.tokens.radius.md;
+    let border_w = ui.tokens.control.border_width;
+    let width = if fill_width {
+        Length::Fill
+    } else {
+        Length::Shrink
+    };
+    let mut inner = Row::new()
+        .spacing(ui.tokens.spacing.xs)
+        .align_y(Vertical::Center);
+    if let Some(icon_name) = leading_icon {
+        inner = inner.push(icon(icon_name, ui.tokens.scaled(13.0), fg));
+    }
+    inner = inner.push(
+        text(label)
+            .size(ui.tokens.text.caption)
+            .font(ui.tokens.fonts.medium)
+            .color(fg)
+            .wrapping(text::Wrapping::None),
+    );
+    button(
+        container(inner)
+            .width(width)
+            .height(Length::Fixed(ui.tokens.control.height_md))
+            .align_x(Horizontal::Center)
+            .align_y(Vertical::Center),
+    )
+    .width(width)
+    .padding(Padding::from([0.0, 8.0]))
+    .on_press_maybe(on_press)
+    .style(move |_, status| {
+        let (bg, txt_col, border_col) = match status {
+            button::Status::Active => (base_bg, active_fg, active_border),
+            button::Status::Hovered => (hover_bg, active_fg, active_border),
+            button::Status::Pressed => (pressed_bg, active_fg, active_border),
+            button::Status::Disabled => (disabled_surface, disabled_text, disabled_border),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: txt_col,
+            border: Border {
+                color: border_col,
+                width: border_w,
+                radius: radius.into(),
+            },
+            ..button::Style::default()
+        }
+    })
+    .into()
+}
+
 fn view_placement_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Message> {
     let has_profile = app.pdf_sign.active_profile_id.is_some();
     let width_pct = app.pdf_sign.placed.as_ref().map_or_else(
@@ -771,24 +840,25 @@ fn view_placement_card<'a>(app: &'a KadrjApp, ui: &UiTheme) -> Element<'a, Messa
         |p| ((p.rect.width * 100.0).round() as u8).clamp(6, 85),
     );
     let place_actions = row![
-        action_button(
+        view_compact_secondary_button(
             ui,
-            t!("sign.place_btn"),
+            t!("sign.place_btn").into_owned(),
             Some(IconName::Plus),
-            ButtonTone::Secondary,
+            true,
             has_profile.then_some(Message::PdfSign(PdfSignMessage::PlaceOnCurrentPage)),
         ),
-        action_button(
+        view_compact_secondary_button(
             ui,
-            t!("sign.clear_btn"),
+            t!("sign.clear_btn").into_owned(),
             None,
-            ButtonTone::Secondary,
+            false,
             app.pdf_sign
                 .placed
                 .is_some()
                 .then_some(Message::PdfSign(PdfSignMessage::ClearPlacement)),
         ),
     ]
+    .width(Length::Fill)
     .spacing(6);
 
     let mut body = column![place_actions].spacing(8);
@@ -957,7 +1027,7 @@ fn view_sign_bar_tools<'a>(
         action_button(
             ui,
             t!("sign.create_btn"),
-            Some(IconName::UserPlus),
+            Some(IconName::UserRoundPlus),
             ButtonTone::Secondary,
             (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
         ),
@@ -1013,7 +1083,7 @@ fn view_sign_bar_empty<'a>(
         action_button(
             ui,
             t!("sign.create_first_btn"),
-            Some(IconName::UserPlus),
+            Some(IconName::UserRoundPlus),
             ButtonTone::Primary,
             (!busy).then_some(Message::PdfSign(PdfSignMessage::OpenCreator)),
         ),

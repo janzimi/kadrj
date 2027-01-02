@@ -863,7 +863,7 @@ pub fn view_pdf_sign_creator_dialog<'a>(
         .min((window_size.width - 32.0).max(320.0));
     let modal_height = ui
         .tokens
-        .scaled(640.0)
+        .scaled(700.0)
         .min((window_size.height - 32.0).max(260.0));
     let content = if is_appearance {
         view_appearance_screen(creator, ui, modal_height, wide_split, busy)
