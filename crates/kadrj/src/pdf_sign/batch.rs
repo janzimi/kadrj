@@ -550,8 +550,13 @@ fn view_batch_files_section<'a>(
     }
 
     let list_box = container(
-        scrollable(container(list_col).padding(Padding::from([6.0, 8.0])))
-            .height(Length::Fixed(ui.tokens.scaled(168.0))),
+        scrollable(container(list_col).padding(Padding {
+            top: 6.0,
+            right: 12.0,
+            bottom: 6.0,
+            left: 8.0,
+        }))
+        .height(Length::Fixed(ui.tokens.scaled(168.0))),
     )
     .width(Length::Fill)
     .style(move |_| container::Style {

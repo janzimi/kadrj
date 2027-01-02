@@ -572,15 +572,7 @@ impl PdfSignCreatorState {
         self.cert_error = None;
     }
 
-    pub(crate) fn apply_cert_info(&mut self, info: &CertInfo, lang: ResolvedLanguage) {
-        if self.active_preset.is_some()
-            || (self.title_top.trim().is_empty() && self.title_sub.trim().is_empty())
-        {
-            let (top, sub) = StampPreset::SimpleSign.header_lines(lang);
-            self.title_top = top.to_string();
-            self.title_sub = sub.to_string();
-            self.active_preset = Some(StampPreset::SimpleSign);
-        }
+    fn apply_cert_fields(&mut self, info: &CertInfo, lang: ResolvedLanguage) {
         if !info.serial_hex.is_empty() {
             self.certificate.clone_from(&info.serial_hex);
         }
@@ -600,8 +592,28 @@ impl PdfSignCreatorState {
         if !localized_validity.is_empty() {
             self.validity = localized_validity;
         }
+    }
+
+    pub(crate) fn apply_cert_info(&mut self, info: &CertInfo, lang: ResolvedLanguage) {
+        if self.active_preset.is_some()
+            || (self.title_top.trim().is_empty() && self.title_sub.trim().is_empty())
+        {
+            let (top, sub) = StampPreset::SimpleSign.header_lines(lang);
+            self.title_top = top.to_string();
+            self.title_sub = sub.to_string();
+            self.active_preset = Some(StampPreset::SimpleSign);
+        }
+        self.apply_cert_fields(info, lang);
         self.include_signed_date = true;
         self.preview_signed_date = current_signing_timestamp();
+        self.sync_auto_profile_name();
+    }
+
+    pub(crate) fn apply_generated_cert_info(&mut self, info: &CertInfo, lang: ResolvedLanguage) {
+        self.apply_cert_fields(info, lang);
+        if self.include_signed_date {
+            self.preview_signed_date = current_signing_timestamp();
+        }
         self.sync_auto_profile_name();
     }
 
@@ -891,10 +903,12 @@ pub fn view_pdf_sign_creator_dialog<'a>(
         header_actions: None,
         body: content,
         footer: Some(view_creator_footer(creator, ui, busy)),
-        on_close: Some((
-            wrap_msg(PdfSignCreatorMessage::Close),
-            t!("btn.close").into_owned(),
-        )),
+        on_close: (!creator.generating_pfx).then(|| {
+            (
+                wrap_msg(PdfSignCreatorMessage::Close),
+                t!("btn.close").into_owned(),
+            )
+        }),
         max_width: Some(modal_width),
         max_height: Some(modal_height),
     };
@@ -1200,6 +1214,37 @@ mod tests {
         assert_eq!(state.validity, "01.01.2026 – 01.01.2029");
         assert!(state.include_signed_date);
         assert_eq!(state.profile_name, "Jane Doe — Existing Org");
+    }
+
+    #[test]
+    fn generated_cert_info_preserves_selected_preset_and_date_toggle() {
+        let mut state = PdfSignCreatorState::new_for_language(ResolvedLanguage::Ru);
+        let (top, sub) = StampPreset::CopyTrue.header_lines(ResolvedLanguage::Ru);
+        state.title_top = top.to_string();
+        state.title_sub = sub.to_string();
+        state.active_preset = Some(StampPreset::CopyTrue);
+        state.include_signed_date = false;
+        let info = kadrj_resizer::CertInfo {
+            serial_hex: "00aa11bb".to_string(),
+            common_name: "Иванов Иван Иванович".to_string(),
+            owner_name: "Иванов Иван Иванович".to_string(),
+            title: "Директор".to_string(),
+            organization: "Школа № 7".to_string(),
+            organizational_unit: String::new(),
+            issuer_name: "Школа № 7".to_string(),
+            not_before: "01.01.2026".to_string(),
+            not_after: "01.01.2029".to_string(),
+            validity_gost: "с 01.01.2026 до 01.01.2029".to_string(),
+            issuer_raw_der: Vec::new(),
+            serial_raw_der: Vec::new(),
+        };
+        state.apply_generated_cert_info(&info, ResolvedLanguage::Ru);
+        assert_eq!(state.active_preset, Some(StampPreset::CopyTrue));
+        assert_eq!(state.title_top, "КОПИЯ ВЕРНА");
+        assert_eq!(state.title_sub, "");
+        assert!(!state.include_signed_date);
+        assert_eq!(state.certificate, "00aa11bb");
+        assert_eq!(state.validity, "с 01.01.2026 до 01.01.2029");
     }
 
     #[test]

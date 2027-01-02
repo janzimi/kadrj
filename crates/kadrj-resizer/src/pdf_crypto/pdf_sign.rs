@@ -504,13 +504,24 @@ fn attach_widget_to_page_and_acroform(
     Ok(field_name)
 }
 
+fn effective_base_max_id(doc: &Document) -> u32 {
+    let prev_trailer_max_id = doc
+        .trailer
+        .get(b"Size")
+        .ok()
+        .and_then(|obj| obj.as_i64().ok())
+        .and_then(|val| u32::try_from(val).ok())
+        .map_or(0, |size| size.saturating_sub(1));
+    doc.max_id
+        .max(doc.objects.keys().map(|id| id.0).max().unwrap_or(0))
+        .max(prev_trailer_max_id)
+}
+
 fn prepare_signature_objects(
     doc: &mut Document,
     req: &PdfCryptoSignRequest<'_>,
 ) -> Result<PreparedSigObjects, PdfEditError> {
-    let base_max_id = doc
-        .max_id
-        .max(doc.objects.keys().map(|id| id.0).max().unwrap_or(0));
+    let base_max_id = effective_base_max_id(doc);
     doc.max_id = base_max_id;
 
     let pages = doc.get_pages();
@@ -1129,5 +1140,83 @@ mod tests {
         let signed =
             sign_pdf_bytes_with_progress(&base_pdf, &req, &AtomicBool::new(false), |_| {}).unwrap();
         assert_eq!(signed.signing_date_gost, expected_date);
+    }
+
+    #[test]
+    fn preserves_monotonic_trailer_size_with_trailing_free_entries() {
+        let mut doc = Document::with_version("1.5");
+        let pages_tree_id = doc.new_object_id();
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            Dictionary::new(),
+            b"BT (Sparse xref) Tj ET".to_vec(),
+        )));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_tree_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![0.into(), 0.into(), 595.into(), 842.into()]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        let leaf_page_id = doc.add_object(Object::Dictionary(page));
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Kids", Object::Array(vec![Object::Reference(leaf_page_id)]));
+        pages.set("Count", Object::Integer(1));
+        doc.objects.insert(pages_tree_id, Object::Dictionary(pages));
+        let mut cat = Dictionary::new();
+        cat.set("Type", Object::Name(b"Catalog".to_vec()));
+        cat.set("Pages", Object::Reference(pages_tree_id));
+        let cat_id = doc.add_object(Object::Dictionary(cat));
+
+        let mut sparse_pdf = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for id in [pages_tree_id, content_id, leaf_page_id, cat_id] {
+            let off = write_indirect_object(&mut sparse_pdf, id, doc.objects.get(&id).unwrap());
+            offsets.push((id.0, off));
+        }
+        offsets.sort_by_key(|&(num, _)| num);
+        let xref_offset = sparse_pdf.len();
+        sparse_pdf.extend_from_slice(b"xref\n0 1\n0000000000 65535 f \n");
+        sparse_pdf.extend_from_slice(format!("1 {}\n", offsets.len()).as_bytes());
+        for (_, off) in offsets {
+            sparse_pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        sparse_pdf.extend_from_slice(b"49 1\n0000000000 65535 f \n");
+        sparse_pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size 50 /Root {} 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                cat_id.0
+            )
+            .as_bytes(),
+        );
+
+        let params = SelfSignedCertParams {
+            common_name: "Иванов Иван Иванович".to_string(),
+            ..SelfSignedCertParams::default()
+        };
+        let (_, identity) = generate_pfx_bundle(&params, "pw").unwrap();
+        let spec = sample_vector_spec(&identity.info.owner_name, &identity.info.serial_hex);
+        let req = PdfCryptoSignRequest {
+            identity: &identity,
+            placement: PdfStampPlacement {
+                page_index: 0,
+                left_ratio: 0.5,
+                top_ratio: 0.75,
+                width_ratio: 0.35,
+                height_ratio: 0.14,
+            },
+            visual: PdfCryptoVisual::Vector(&spec),
+            flatten_stamp: false,
+            signing_time_local: None,
+            reason: None,
+            location: None,
+        };
+        let signed =
+            sign_pdf_bytes_with_progress(&sparse_pdf, &req, &AtomicBool::new(false), |_| {})
+                .unwrap();
+        let reloaded = Document::load_mem(&signed.bytes).unwrap();
+        let final_size = reloaded.trailer.get(b"Size").unwrap().as_i64().unwrap();
+        assert!(final_size > 50);
     }
 }

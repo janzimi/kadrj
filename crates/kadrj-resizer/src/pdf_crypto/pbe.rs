@@ -47,6 +47,17 @@ const OID_PBE_SHA1_RC2_128_STR: &str = "1.2.840.113549.1.12.1.5";
 const OID_PBE_SHA1_RC2_40_STR: &str = "1.2.840.113549.1.12.1.6";
 
 const DEFAULT_KDF_ITERATIONS: u32 = 10_000;
+const MAX_KDF_ITERATIONS: u32 = 2_000_000;
+const MAX_PBES2_KEY_LEN: usize = 64;
+
+fn validate_kdf_iterations(iterations: u32) -> Result<u32, CryptoError> {
+    if iterations == 0 || iterations > MAX_KDF_ITERATIONS {
+        return Err(CryptoError::UnsupportedFormat(format!(
+            "KDF iteration count {iterations} exceeds supported limit"
+        )));
+    }
+    Ok(iterations)
+}
 
 pub(super) fn read_asn1_u32(elem: &BerElement<'_>) -> Option<u32> {
     if elem.tag != TAG_INTEGER || elem.content.is_empty() || elem.content.len() > 5 {
@@ -222,7 +233,15 @@ pub(super) fn verify_pfx_mac(
         .ok_or_else(|| CryptoError::InvalidAsn1("missing MAC hash OID".to_string()))?;
     let expected_mac = digest_info[1].content;
     let salt = parts[1].content;
-    let iterations = parts.get(2).and_then(read_asn1_u32).unwrap_or(1);
+    let iterations = match parts.get(2) {
+        Some(iter_elem) => {
+            let raw = read_asn1_u32(iter_elem).ok_or_else(|| {
+                CryptoError::InvalidAsn1("invalid PKCS#12 MAC iteration count".to_string())
+            })?;
+            validate_kdf_iterations(raw)?
+        }
+        None => 1,
+    };
 
     let primary = compute_pfx_mac(&hash_oid, password, salt, iterations, auth_safe_bytes, true)?;
     if primary == expected_mac {
@@ -339,12 +358,16 @@ fn decrypt_pbes2(
         ));
     }
     let salt = pbkdf2_fields[0].content;
-    let iterations = read_asn1_u32(&pbkdf2_fields[1]).unwrap_or(1).max(1);
+    let raw_iterations = read_asn1_u32(&pbkdf2_fields[1])
+        .ok_or_else(|| CryptoError::InvalidAsn1("invalid PBKDF2 iteration count".to_string()))?;
+    let iterations = validate_kdf_iterations(raw_iterations)?;
     let mut explicit_len: Option<usize> = None;
     let mut prf_oid = OID_HMAC_SHA1_STR.to_string();
     for extra in pbkdf2_fields.iter().skip(2) {
         if extra.tag == TAG_INTEGER {
-            explicit_len = read_asn1_u32(extra).map(|v| v as usize);
+            let parsed_len = read_asn1_u32(extra)
+                .ok_or_else(|| CryptoError::InvalidAsn1("invalid PBKDF2 keyLength".to_string()))?;
+            explicit_len = Some(parsed_len as usize);
         } else if extra.tag == TAG_SEQUENCE
             && let Ok(prf_parts) = read_children(extra.content)
             && let Some(oid) = prf_parts.first().and_then(|e| decode_oid(e.content))
@@ -371,6 +394,11 @@ fn decrypt_pbes2(
         }
     };
     let key_len = explicit_len.unwrap_or(default_key_len);
+    if key_len == 0 || key_len > MAX_PBES2_KEY_LEN {
+        return Err(CryptoError::UnsupportedFormat(format!(
+            "unsupported PBES2 derived key length {key_len}"
+        )));
+    }
     let mut derived_key = vec![0u8; key_len];
     match prf_oid.as_str() {
         OID_HMAC_SHA1_STR => {
@@ -452,11 +480,67 @@ pub(super) fn decrypt_with_alg_id(
         ));
     }
     let salt = pbe_parts[0].content;
-    let iterations = read_asn1_u32(&pbe_parts[1]).unwrap_or(1).max(1);
+    let raw_iterations = read_asn1_u32(&pbe_parts[1]).ok_or_else(|| {
+        CryptoError::InvalidAsn1("invalid PKCS#12 PBE iteration count".to_string())
+    })?;
+    let iterations = validate_kdf_iterations(raw_iterations)?;
     let primary = encode_bmp_password(password, true);
     let first_try = decrypt_pkcs12_pbe_once(&alg_oid, salt, iterations, ciphertext, &primary);
     if first_try.is_ok() || !password.is_empty() {
         return first_try;
     }
     decrypt_pkcs12_pbe_once(&alg_oid, salt, iterations, ciphertext, &[])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::CryptoError;
+    use super::super::asn1::{
+        der_integer_u64, der_null, der_octet_string, der_oid, der_seq, read_ber,
+    };
+    use super::{
+        MAX_KDF_ITERATIONS, OID_AES256_CBC, OID_HMAC_SHA256, OID_PBES2, OID_PBKDF2,
+        decrypt_with_alg_id,
+    };
+
+    #[test]
+    fn rejects_excessive_kdf_iterations_and_key_length() {
+        let prf = der_seq(&[&der_oid(OID_HMAC_SHA256), &der_null()]);
+        let cipher = der_seq(&[&der_oid(OID_AES256_CBC), &der_octet_string(&[0u8; 16])]);
+
+        let bad_iter_params = der_seq(&[
+            &der_octet_string(&[1u8; 16]),
+            &der_integer_u64(u64::from(MAX_KDF_ITERATIONS) + 1),
+            &der_integer_u64(32),
+            &prf,
+        ]);
+        let bad_iter_alg = der_seq(&[
+            &der_oid(OID_PBES2),
+            &der_seq(&[&der_seq(&[&der_oid(OID_PBKDF2), &bad_iter_params]), &cipher]),
+        ]);
+        let (iter_alg_elem, _) = read_ber(&bad_iter_alg).unwrap();
+        assert!(matches!(
+            decrypt_with_alg_id(&iter_alg_elem, &[0u8; 16], "pw"),
+            Err(CryptoError::UnsupportedFormat(_))
+        ));
+
+        let bad_keylen_params = der_seq(&[
+            &der_octet_string(&[1u8; 16]),
+            &der_integer_u64(1000),
+            &der_integer_u64(1024),
+            &prf,
+        ]);
+        let bad_keylen_alg = der_seq(&[
+            &der_oid(OID_PBES2),
+            &der_seq(&[
+                &der_seq(&[&der_oid(OID_PBKDF2), &bad_keylen_params]),
+                &cipher,
+            ]),
+        ]);
+        let (keylen_alg_elem, _) = read_ber(&bad_keylen_alg).unwrap();
+        assert!(matches!(
+            decrypt_with_alg_id(&keylen_alg_elem, &[0u8; 16], "pw"),
+            Err(CryptoError::UnsupportedFormat(_))
+        ));
+    }
 }

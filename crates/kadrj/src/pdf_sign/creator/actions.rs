@@ -662,7 +662,7 @@ impl KadrjApp {
         match result {
             Ok(boxed) => {
                 let generated = *boxed;
-                creator.apply_cert_info(&generated.info, lang);
+                creator.apply_generated_cert_info(&generated.info, lang);
                 creator.attached_pfx_bytes = Some(generated.pfx_bytes);
                 creator.attached_pfx_password = Some(generated.password);
                 creator.pending_create_pfx = false;
@@ -740,7 +740,14 @@ impl KadrjApp {
         let lang = self.config.resolved_language();
         match msg {
             PdfSignCreatorMessage::Close => {
-                self.pdf_sign.creator = None;
+                if self
+                    .pdf_sign
+                    .creator
+                    .as_ref()
+                    .is_none_or(|c| !c.generating_pfx)
+                {
+                    self.pdf_sign.creator = None;
+                }
                 Task::none()
             }
             PdfSignCreatorMessage::NextStep => {

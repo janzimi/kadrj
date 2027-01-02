@@ -1,6 +1,7 @@
 //! Main KadrJ application state, non-blocking startup (`Window -> Image -> Navigation`),
 //! worker polling, input dispatch, and window lifecycle.
 
+mod canvas_input;
 mod doc_scrollbar;
 mod media;
 mod navigation;

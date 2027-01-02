@@ -277,6 +277,10 @@ pub fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     } else if len <= 0xFFFF {
         out.push(0x82);
         out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else if len <= 0x00FF_FFFF {
+        out.push(0x83);
+        let bytes = (len as u32).to_be_bytes();
+        out.extend_from_slice(&bytes[1..]);
     } else {
         out.push(0x84);
         out.extend_from_slice(&(len as u32).to_be_bytes());
@@ -526,4 +530,20 @@ pub fn decode_der_or_pem_or_base64(input: &[u8]) -> Result<Vec<u8>, CryptoError>
     let decoded = decode_base64_bytes(trimmed.as_bytes())?;
     read_ber(&decoded)?;
     Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TAG_OCTET_STRING, der_tlv, read_ber};
+
+    #[test]
+    fn der_tlv_uses_minimal_three_byte_length_for_64k_to_16m_payloads() {
+        let payload = vec![0x5Au8; 0x0001_0000];
+        let encoded = der_tlv(TAG_OCTET_STRING, &payload);
+        assert_eq!(&encoded[..5], &[TAG_OCTET_STRING, 0x83, 0x01, 0x00, 0x00]);
+        let (parsed, rest) = read_ber(&encoded).unwrap();
+        assert_eq!(parsed.tag, TAG_OCTET_STRING);
+        assert_eq!(parsed.content.len(), payload.len());
+        assert_eq!(rest, [0u8; 0]);
+    }
 }

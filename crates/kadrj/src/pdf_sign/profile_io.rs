@@ -656,11 +656,18 @@ impl KadrjApp {
         };
         let mut first_id: Option<String> = None;
         let mut loaded_count = 0usize;
+        let mut first_decode_err: Option<String> = None;
         for profile in imported {
             let img_path = self.pdf_sign.store.profile_image_path(&profile);
-            let Ok(frame) = load_signature_png(&img_path) else {
-                let _ = self.pdf_sign.store.remove(&profile.id);
-                continue;
+            let frame = match load_signature_png(&img_path) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    if first_decode_err.is_none() {
+                        first_decode_err = Some(err.to_string());
+                    }
+                    let _ = self.pdf_sign.store.remove(&profile.id);
+                    continue;
+                }
             };
             if let Some(fac_path) = self.pdf_sign.store.profile_facsimile_path(&profile)
                 && let Ok(fac_frame) = load_signature_png(&fac_path)
@@ -685,6 +692,16 @@ impl KadrjApp {
                 ToastTone::Success,
                 format!("{}: {loaded_count}", t!("sign.profile_imported_toast")),
             ));
+        } else {
+            let mut notice = ToastNotice::new(
+                NotificationCategory::Editing,
+                ToastTone::Warning,
+                t!("sign.import_profile_failed"),
+            );
+            if let Some(err) = first_decode_err {
+                notice = notice.with_body(err);
+            }
+            self.notify_toast(notice);
         }
     }
 
